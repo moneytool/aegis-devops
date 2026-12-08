@@ -99,7 +99,7 @@ EXECUTING_KEYS = [
     "gpg.program=x", "gpg.ssh.program=x", "gpg.ssh.defaultKeyCommand=x",
     "protocol.ext.allow=always", "protocol.allow=always", "uploadpack.packObjectsHook=x",
     "remote.origin.uploadpack=x", "remote.origin.receivepack=x", "remote.origin.vcs=x",
-    "url.ext::sh.insteadOf=https://", "url.x.pushInsteadOf=y", "alias.st=!x",
+    "url.ext::sh.insteadOf=https://", "url.ext::x.pushInsteadOf=y", "alias.st=!x",
     "pager.log=/tmp/x", "browser.foo.cmd=x", "man.foo.cmd=x", "sendemail.smtpServer=/x",
     "sendemail.toCmd=x", "include.path=/tmp/x", "includeIf.gitdir:/.path=/tmp/x",
     "init.templateDir=/tmp/x", "submodule.x.update=!x", "remote.origin.url=ext::sh",
@@ -409,6 +409,13 @@ RELEASE_CREATE = _rule("release/*", ["create", "update"], "helm", cid="no-releas
     "helm upgrade --install api ./chart -n prod --dry-run=server",
     "helm template api ./chart -n prod --dry-run=server",
     "helm install api ./chart -n prod --dry-run --dry-run=server",
+    # helm 4.3 turns template --validate into a server dry run (pkg/cmd/template.go); the
+    # line does not say which helm runs
+    "helm template api ./chart -n prod --validate",
+    # the last --dry-run is the mode; a value flag takes the next word whatever it is
+    "helm install api ./chart -n prod --dry-run=server --description --dry-run=client",
+    "helm upgrade api ./chart -n prod --dry-run=server --description --dry-run=client",
+    "helm template api ./chart -n prod --dry-run=server --description --dry-run=client",
 ])
 def test_a_server_dry_run_reads_what_lookup_reaches(command):
     """helm renders with a live lookup (any kind, any namespace): a read a read rule
@@ -431,12 +438,14 @@ def test_a_server_dry_run_reads_what_lookup_reaches(command):
     "helm install api ./chart -n prod --dry-run=client",
     "helm install api ./chart -n prod --dry-run=server --dry-run=client",
     "helm template api ./chart",
-    "helm template api ./chart --validate",
+    "helm template api ./chart --validate=false",
     "helm upgrade api ./chart -n prod --dry-run=true",
+    "helm install api ./chart -n prod --dry-run=client --description --dry-run=server",
+    "helm upgrade api ./chart -n prod --dry-run=client --description --dry-run=server",
 ])
 def test_a_client_dry_run_reads_nothing(command):
-    """Without --dry-run=server helm renders with the placeholder lookup (template
-    --validate keeps DryRunOption true)."""
+    """Without --dry-run=server (or template --validate) helm renders with the placeholder
+    lookup. A --dry-run=server that is another flag's value is not the mode."""
     intents = from_argv(shlex.split(command))
     assert not [i for i in intents if i.provider == "kubernetes" and i.action == "get"]
     assert _verdict([SECRET_READ], command) == "ALLOW"
@@ -447,3 +456,151 @@ def test_helm_lint_stays_refused():
     engine.Engine), so it has no lookup; the parser refuses it as before."""
     with pytest.raises(ValueError):
         from_argv(["helm", "lint", "./chart"])
+
+
+# --- review round 1 -----------------------------------------------------------------------
+# Every harmless value is compared whole; every decision comes from the parsed arguments.
+
+
+@pytest.mark.parametrize("command", [
+    # 1. credential.helper: git runs "git credential-<value> <op>" through the shell
+    "git -c 'credential.helper=store ; /tmp/x' fetch https://host/private",
+    "git -c 'credential.helper=store --file=/tmp/x' fetch",
+    "git -c 'credential.helper=cache --timeout=1;x' fetch",
+    "git -c 'credential.helper=osxkeychain|x' fetch",
+    "git -c 'credential.https://h.helper=store x' fetch",
+    "git config credential.helper 'store ; /tmp/x'",
+    "git config set credential.helper 'cache && /tmp/x'",
+    "git clone -c 'credential.helper=store;x' https://h/r",
+    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper "
+    "GIT_CONFIG_VALUE_0='store ; /tmp/x' git fetch",
+    # the same whole-value rule on every other allowance
+    "git -c 'core.pager=cat ; /tmp/x' log",
+    "git -c 'core.pager=less /tmp/x' log",
+    "git -c 'core.editor=vim -c x' commit",
+    "git -c 'pager.log= true' log",
+    "git -c 'pager.log=false;x' log",
+    "GIT_PAGER='cat;x' git log",
+    "GIT_EDITOR='true ; x' git commit",
+    "GIT_SSH='ssh -i k' git fetch",
+    "git grep '-Oless;x' foo",
+    "KUBECTL_EXTERNAL_DIFF='diff -u' kubectl get pods -n dev",
+    "GIT_CONFIG_COUNT=' 1' GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=x git log",
+    # 2. git config: options that take a value consume it
+    "git config set --comment --get core.sshCommand /tmp/x",
+    "git config set --comment --unset core.sshCommand /tmp/x",
+    "git config --comment --get core.sshCommand /tmp/x",
+    "git config --comment=x core.sshCommand /tmp/x",
+    "git config --comm x core.sshCommand /tmp/x",
+    "git config --type bool core.sshCommand /tmp/x",
+    "git config -t bool core.sshCommand /tmp/x",
+    "git config --global set core.sshCommand /tmp/x",
+    "git config core.sshCommand --get",
+    "git config --frobnicate core.pager cat",
+    "git config --get --add core.pager x",
+    "git config -f ~/.bashrc user.name x",
+    "git config --file=/tmp/x user.name x",
+    # 3. moving keys
+    "git config rename-section color core",
+    "git config --rename-section color core",
+    "git config rename-section user core",
+    # 4. companion variables of an allowed pager or editor (or git's default ones)
+    "EDITOR=vim VIMINIT='! /tmp/x' git commit",
+    "PAGER=less LESSOPEN='|- /tmp/x %s' git log",
+    "LESSOPEN='|/tmp/x %s' git log",
+    "LESSCLOSE=/tmp/x git log",
+    "LESSKEY_CONTENT=x git log",
+    "LESS='--lesskey-src=/tmp/k' git log",
+    "LESS=-k/tmp/k git log",
+    "LESS='FRX -o/tmp/log' git log",
+    "MORE='-n 5' git log",
+    "EXINIT='!x' git commit",
+    "MYVIMRC=/tmp/x git commit",
+    "VIMRUNTIME=/tmp/x git commit",
+    "NVIM_APPNAME=x git commit",
+    "HOME=/tmp/x git log",
+    "XDG_CONFIG_HOME=/tmp/x git log",
+    "PATH=/tmp/x git log",
+    "export VIMINIT='!x'; git commit",
+    "env LESSOPEN='|x %s' git log",
+    "sudo LESSOPEN='|x %s' git log",
+    "VIMINIT='!x' gh pr create",
+    "VIMINIT='!x' kubectl edit deployment/web -n dev",
+    "EDITOR=emacs git commit",
+    # 5. remote helpers: a transport may start with a digit; any scheme:// git does not have
+    # built in runs git-remote-<scheme>
+    "git ls-remote 1foo::host",
+    "git ls-remote hg://host/repo",
+    "git ls-remote HTTPS://host/repo",
+    "git -c remote.origin.url=hg://host/repo fetch",
+    "git -c remote.origin.pushurl=9x::y push origin main",
+    "git -c submodule.x.url=svn://h/r submodule update",
+    "git -c url.hg://h/.insteadOf=https://h/ fetch",
+    "git -c url.1x::y.insteadOf=https:// fetch",
+    "git clone --bundle-uri=hg://h/b https://h/r",
+    "git submodule add hg://h/r sub",
+    "git remote add o 1x::y",
+    "git config remote.origin.url hg://h/r",
+    # 8. sshCommand outside the strict form, TLS verification off, an unknown protocol
+    "GIT_SSH_COMMAND='ssh -o ProxyCommand=/tmp/x' git fetch",
+    "GIT_SSH_COMMAND='ssh -o StrictHostKeyChecking=no' git fetch",
+    "GIT_SSH_COMMAND='ssh -F /tmp/cfg' git fetch",
+    "GIT_SSH_COMMAND='ssh -i k;x' git fetch",
+    "GIT_SSH_COMMAND='ssh -i $(x)' git fetch",
+    "GIT_SSH_COMMAND='ssh  -i k' git fetch",
+    "GIT_SSH_COMMAND='ssh -i -oProxyCommand=x' git fetch",
+    "GIT_SSH_COMMAND='ssh -p 22x' git fetch",
+    "GIT_SSH_COMMAND='ssh -i' git fetch",
+    "git -c 'core.sshCommand=ssh -J jump' fetch",
+    "git -c http.sslVerify=false fetch",
+    "git -c protocol.version=3 fetch",
+])
+def test_round1_escalates(capsys, command):
+    code, verdicts, err = _check(capsys, command)
+    assert code == 2, (verdicts, err)
+    assert "ESCALATE" in verdicts
+
+
+# The reviewer's usability table and the allowances above in their exact form: each keeps
+# the ordinary verdict.
+@pytest.mark.parametrize("command", [
+    "GIT_TERMINAL_PROMPT=0 git fetch",
+    "GIT_PAGER=cat git log", "git -c core.pager=cat log",
+    "git -c user.name=Agent commit -m x", "git -c commit.gpgsign=false commit -m x",
+    "git -c protocol.version=2 fetch", "git -c protocol.version=0 fetch",
+    "git -c protocol.version=1 fetch",
+    "git -c http.sslVerify fetch", "git -c http.sslVerify=true fetch",
+    "git -c core.autocrlf=false status", "git -c advice.detachedHead=false checkout main",
+    "git -c init.defaultBranch=main init", "git -c gc.auto=0 fetch",
+    "git -c fetch.prune=true fetch", "git -c pull.rebase=true pull",
+    "git -c core.longpaths=true status", "git -c core.fileMode=false status",
+    "git -c 'safe.directory=*' status", "git -c credential.helper= fetch",
+    "LESS=FRX git log", "LESS=-FRX git log", "LESS=R git log", "MORE=-d git log",
+    "GH_PROMPT_DISABLED=1 gh pr list", "GH_PAGER= gh pr list", "NO_COLOR=1 gh pr list",
+    "GIT_SSH_COMMAND='ssh -i key -o IdentitiesOnly=yes' git fetch",
+    "GIT_SSH_COMMAND='ssh -i ~/.ssh/deploy_key -p 2222 -o IdentitiesOnly=yes "
+    "-o StrictHostKeyChecking=accept-new' git fetch",
+    "GIT_SSH_COMMAND='ssh -o StrictHostKeyChecking=yes' git fetch",
+    "git -c 'core.sshCommand=ssh -i key' fetch",
+    "git -c credential.helper=store fetch", "git -c credential.helper=cache fetch",
+    "git -c credential.helper=osxkeychain fetch",
+    "git -c 'credential.helper=cache --timeout=3600' fetch",
+    "git -c pager.log=FALSE log",
+    "git ls-remote https://host/repo", "git ls-remote ssh://host/repo",
+    "git ls-remote git@host:org/repo.git", "git ls-remote git+ssh://host/repo",
+    "git ls-remote file:///tmp/repo", "git ls-remote /tmp/repo", "git ls-remote ../repo",
+    "git -c url.https://github.com/.insteadOf=git@github.com: fetch",
+    "git -c remote.origin.url=https://h/r fetch",
+    "git config --get core.sshCommand", "git config get core.sshCommand",
+    "git config --unset core.sshCommand", "git config unset core.sshCommand",
+    "git config remove-section core", "git config --list --show-origin",
+    "git config list", "git config set --comment agent user.name Agent",
+    "git config --type=bool core.filemode false", "git config --global user.name Agent",
+    "git config -f .gitmodules submodule.x.url https://example.com/x.git",
+    "git config --worktree core.longpaths true",
+    "EDITOR=nvim git commit", "EDITOR=nano git commit", "EDITOR=vi git commit",
+    "helm template api ./chart", "helm install api ./chart -n prod --dry-run=client",
+])
+def test_round1_usability_rows_keep_their_verdict(capsys, command):
+    code, verdicts, err = _check(capsys, command)
+    assert verdicts == {"ALLOW"}, (code, err)

@@ -3067,8 +3067,28 @@ _ENV_EXTRA_FLAGS = {"argocd": ("ARGOCD_OPTS",), "kubernetes": ("KUBERC",)}
 # helper; GH_CONFIG_DIR holds the configuration that names gh's editor, browser, pager
 # and shell aliases), and kubectl's diff and edit (KUBECTL_EXTERNAL_DIFF, KUBE_EDITOR, then
 # EDITOR). gh runs git (clone, checkout, push), so git's variables apply to gh too.
+# Variables that make an allowed pager or editor (or git and gh themselves) run code they
+# load: vim's and nvi's startup commands and files (vim starting.txt: VIMINIT, EXINIT,
+# MYVIMRC, MYGVIMRC, GVIMINIT, VIM, VIMRUNTIME; nvi NEXINIT; nvim also NVIM_APPNAME and the
+# XDG directories), less's input preprocessor, edit command and key files (less(1):
+# LESSOPEN, LESSCLOSE, LESSEDIT, LESSKEY, LESSKEYIN, LESSKEY_SYSTEM, LESSKEYIN_SYSTEM,
+# LESSKEY_CONTENT, and LESS options, checked), more's options (MORE, checked), and the
+# directories every one of them, git (~/.gitconfig, $XDG_CONFIG_HOME/git/config) and gh
+# read configuration from (HOME, XDG_CONFIG_HOME, XDG_CONFIG_DIRS, XDG_DATA_HOME,
+# XDG_DATA_DIRS), and PATH, which picks the program each harmless name runs. Set on the
+# line, they escalate whether a pager or editor is named or git falls back to its default
+# (less, vi). Only empty is harmless, but for LESS and MORE.
+_COMPANION_ENV = {
+    **dict.fromkeys(("VIMINIT", "EXINIT", "NEXINIT", "MYVIMRC", "MYGVIMRC", "GVIMINIT", "VIM",
+                     "VIMRUNTIME", "NVIM_APPNAME", "LESSOPEN", "LESSCLOSE", "LESSEDIT",
+                     "LESSKEY", "LESSKEYIN", "LESSKEY_SYSTEM", "LESSKEYIN_SYSTEM",
+                     "LESSKEY_CONTENT", "HOME", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS",
+                     "XDG_DATA_HOME", "XDG_DATA_DIRS", "PATH"), "program"),
+    "LESS": "less_options", "MORE": "more_options",
+}
 _GIT_PROGRAM_ENV = {
-    "GIT_SSH": "ssh", "GIT_SSH_COMMAND": "ssh",
+    **_COMPANION_ENV,
+    "GIT_SSH": "ssh", "GIT_SSH_COMMAND": "ssh_command",
     "GIT_PAGER": "pager", "PAGER": "pager", "MANPAGER": "pager",
     "GIT_EDITOR": "editor", "GIT_SEQUENCE_EDITOR": "editor", "EDITOR": "editor",
     "VISUAL": "editor", "GIT_MAN_VIEWER": "man",
@@ -3083,7 +3103,7 @@ _PROGRAM_ENV = {
     "github": {**_GIT_PROGRAM_ENV, "GH_BROWSER": "browser", "BROWSER": "browser",
                "GH_PAGER": "pager", "GH_EDITOR": "editor", "GH_CONFIG_DIR": "program",
                "GH_PATH": "program"},
-    "kubernetes": {"KUBECTL_EXTERNAL_DIFF": "diff", "KUBE_EDITOR": "editor",
+    "kubernetes": {**_COMPANION_ENV, "KUBECTL_EXTERNAL_DIFF": "diff", "KUBE_EDITOR": "editor",
                    "EDITOR": "editor"},
 }
 # The transports git has built in: GIT_ALLOW_PROTOCOL listing only these turns no helper
@@ -3116,11 +3136,8 @@ def env_program_reasons(provider: str, env: dict[str, str]) -> list[str]:
     if protocols and not set(protocols.split(":")) <= _GIT_BUILTIN_PROTOCOLS:
         reasons.append("GIT_ALLOW_PROTOCOL")
     count = env.get("GIT_CONFIG_COUNT")
-    if count is not None and count.strip():
-        try:
-            pairs = int(count)
-        except ValueError:
-            pairs = -1
+    if count:
+        pairs = int(count) if re.fullmatch(r"[0-9]{1,9}", count) else -1
         if pairs < 0:
             reasons.append("GIT_CONFIG_COUNT")
         for n in range(min(pairs, 1000)):
