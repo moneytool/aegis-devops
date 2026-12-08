@@ -1599,8 +1599,11 @@ def test_a_built_program_given_an_infra_command_asks(opted_in_project, command, 
     f"git config alias.x '!{BLOCK_COMMAND}'",
 ])
 def test_git_configuration_that_runs_an_infra_command_asks(opted_in_project, command):
+    """The policy now escalates any program the line names (unknown-target), which comes
+    before the hook's own check of what that program runs: both ask."""
     code, out, err = run("claude", payload_for("claude", command))
-    assert "runs from its configuration" in _ask_reason(out)
+    reason = _ask_reason(out)
+    assert "runs from its configuration" in reason or "unknown-target" in reason
 
 
 @pytest.mark.parametrize("command", [
@@ -1819,7 +1822,8 @@ def test_a_word_git_or_gh_runs_as_an_alias_or_extension_asks(opted_in_project, c
 ])
 def test_a_command_git_runs_from_configuration_asks(opted_in_project, command):
     code, out, err = run("claude", payload_for("claude", command))
-    assert "runs from its configuration" in _ask_reason(out)
+    reason = _ask_reason(out)
+    assert "runs from its configuration" in reason or "unknown-target" in reason
 
 
 @pytest.mark.parametrize("command", [

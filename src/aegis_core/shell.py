@@ -657,7 +657,7 @@ def _unquoted_glob(raw: str) -> bool:
 
 def _infra_env(name: str) -> bool:
     return (name in _ENV_METADATA_KEYS or name in _INFRA_ENV_NAMES
-            or name.startswith(_INFRA_ENV_PREFIXES))
+            or name in _PROGRAM_ENV_NAMES or name.startswith(_INFRA_ENV_PREFIXES))
 
 
 def runs_expansion(segment: str) -> bool:
@@ -3059,6 +3059,78 @@ _ENV_METADATA_BY_PROVIDER = {
 # any command. Set in front of the command, they are refused.
 _ENV_EXTRA_FLAGS = {"argocd": ("ARGOCD_OPTS",), "kubernetes": ("KUBERC",)}
 
+# Variables whose value is a program the tool runs, a directory of programs or hooks, or a
+# configuration that can name one, with the HARMLESS_PROGRAMS category (parser.py) whose
+# values run nothing a caller chose. From git(1) ENVIRONMENT VARIABLES and git-config(1)
+# (git 2.52), gh help environment and its source (cli v2.103: GH_PATH is the gh program gh
+# runs for `skills search` installs and codespace ssh, and writes into git's credential
+# helper; GH_CONFIG_DIR holds the configuration that names gh's editor, browser, pager
+# and shell aliases), and kubectl's diff and edit (KUBECTL_EXTERNAL_DIFF, KUBE_EDITOR, then
+# EDITOR). gh runs git (clone, checkout, push), so git's variables apply to gh too.
+_GIT_PROGRAM_ENV = {
+    "GIT_SSH": "ssh", "GIT_SSH_COMMAND": "ssh",
+    "GIT_PAGER": "pager", "PAGER": "pager", "MANPAGER": "pager",
+    "GIT_EDITOR": "editor", "GIT_SEQUENCE_EDITOR": "editor", "EDITOR": "editor",
+    "VISUAL": "editor", "GIT_MAN_VIEWER": "man",
+    "GIT_EXTERNAL_DIFF": "program", "GIT_ASKPASS": "program", "SSH_ASKPASS": "program",
+    "GIT_PROXY_COMMAND": "program", "GIT_EXEC_PATH": "program", "GIT_TEMPLATE_DIR": "program",
+    "GIT_CONFIG_PARAMETERS": "program",
+    "GIT_CONFIG_GLOBAL": "config_file", "GIT_CONFIG_SYSTEM": "config_file",
+    "GIT_CONFIG": "config_file",
+}
+_PROGRAM_ENV = {
+    "git": _GIT_PROGRAM_ENV,
+    "github": {**_GIT_PROGRAM_ENV, "GH_BROWSER": "browser", "BROWSER": "browser",
+               "GH_PAGER": "pager", "GH_EDITOR": "editor", "GH_CONFIG_DIR": "program",
+               "GH_PATH": "program"},
+    "kubernetes": {"KUBECTL_EXTERNAL_DIFF": "diff", "KUBE_EDITOR": "editor",
+                   "EDITOR": "editor"},
+}
+# The transports git has built in: GIT_ALLOW_PROTOCOL listing only these turns no helper
+# on (any other name, ext above all, runs a git-remote-<name> program).
+_GIT_BUILTIN_PROTOCOLS = frozenset({"file", "git", "ssh", "http", "https", "ftp", "ftps"})
+# Names the variables above add to the ones the shell reader follows when they are
+# exported earlier on the line (the GIT_ and GH_ ones already are, by prefix).
+_PROGRAM_ENV_NAMES = frozenset(name for table in _PROGRAM_ENV.values() for name in table
+                               if not name.startswith(("GIT_", "GH_", "KUBE")))
+
+
+def env_program_reasons(provider: str, env: dict[str, str]) -> list[str]:
+    """The variables in ``env`` (inline, or exported earlier on the line) that make the
+    ``provider``'s tool run a program a caller chose: one of :data:`_PROGRAM_ENV` whose
+    value is not harmless, ``GIT_ALLOW_PROTOCOL`` naming a transport git does not have built
+    in, and ``GIT_CONFIG_COUNT`` with a ``GIT_CONFIG_KEY_<n>``/``GIT_CONFIG_VALUE_<n>`` pair
+    that ``git -c`` would escalate (or a count that git cannot read, or a pair that is
+    missing). A variable set in an earlier, separate command is not in ``env``: the gate
+    does not see it."""
+    from aegis_core.parser import git_config_runs_program, harmless_program
+
+    table = _PROGRAM_ENV.get(provider)
+    if table is None:
+        return []
+    reasons = [name for name, category in table.items()
+               if name in env and not harmless_program(category, env[name])]
+    if provider not in ("git", "github"):
+        return reasons
+    protocols = env.get("GIT_ALLOW_PROTOCOL")
+    if protocols and not set(protocols.split(":")) <= _GIT_BUILTIN_PROTOCOLS:
+        reasons.append("GIT_ALLOW_PROTOCOL")
+    count = env.get("GIT_CONFIG_COUNT")
+    if count is not None and count.strip():
+        try:
+            pairs = int(count)
+        except ValueError:
+            pairs = -1
+        if pairs < 0:
+            reasons.append("GIT_CONFIG_COUNT")
+        for n in range(min(pairs, 1000)):
+            key = env.get(f"GIT_CONFIG_KEY_{n}")
+            if key is None or git_config_runs_program(key, env.get(f"GIT_CONFIG_VALUE_{n}")):
+                reasons.append(f"GIT_CONFIG_KEY_{n}")
+        if pairs > 1000:
+            reasons.append("GIT_CONFIG_COUNT")
+    return reasons
+
 
 _FIND_EXEC_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
 
@@ -3159,11 +3231,12 @@ def _annotate(
                 for given in {key, *(("github_host",) if var == "GH_REPO" else ())}:
                     if given in metadata:
                         lift_config_mark(intent, given)
-        if intent.provider == "git" and "GIT_EXEC_PATH" in env:
-            # as git --exec-path=<dir> (parser.from_git_multi): git runs its programs from
-            # that directory, so what runs is not in the argv
-            intent.params.pop("dry_run", None)
-            intent.params["unknown_target"] = True
+        if env_program_reasons(intent.provider, env):
+            # as git --exec-path=<dir> or -c core.sshCommand=<cmd> (parser.from_git_multi):
+            # the tool runs a program the variable names, so what runs is not in the argv
+            from aegis_core.parser import escalate_program
+
+            escalate_program([intent])
         if intent.provider == "flux" and env.get("FLUX_NS_FOLLOWS_KUBE_CONTEXT"):
             # flux takes the namespace from the kubeconfig context when no -n is given;
             # resolve_current_context reads this (the namespace stays unresolved anyway)
@@ -3186,7 +3259,8 @@ _ASSIGNING_BUILTINS = frozenset({"unset", "read", "mapfile", "readarray", "getop
 
 
 _INFRA_ENV_ANYWHERE_RE = re.compile("|".join(
-    re.escape(n) for n in (*_INFRA_ENV_PREFIXES, *_INFRA_ENV_NAMES, *_ENV_METADATA_KEYS)))
+    re.escape(n) for n in (*_INFRA_ENV_PREFIXES, *_INFRA_ENV_NAMES, *_ENV_METADATA_KEYS,
+                           *_PROGRAM_ENV_NAMES)))
 
 
 def _may_name_scope_variable(word: str) -> bool:
