@@ -179,17 +179,30 @@ kubectl uses, with the actions `set-image`, `set-resources` and `set-env`: a rul
 or on `"*"`, scoped to a namespace decides them. What they set is in params for a rule's scope:
 `images` (container: image), `limits` and `requests` (resource: quantity, kept as written, so
 `limits.memory: "128Mi"` or a glob such as `"*Gi"` matches, but there is no numeric comparison and
-`0.5Gi` is not `512Mi`), and `variables` (name: value) with `variables_removed`. `set env --from
-secret/x` also reads that secret (a `get` intent on `secret/x`), `--list --resolve` reads the
-secrets and config maps the workload refers to (`get` on `secret/*` and `configmap/*`, marked),
-and the variables `--from` or `-` (standard input) add are unknown, so a rule on `variables`
-escalates. `set selector`, `set serviceaccount` and `set subject` are refused.
+`0.5Gi` is not `512Mi`), and `variables` (name: value) with `variables_removed`, as kubectl
+sets them: `-e` values first, then the words, the first assignment of a name counting, and
+`--prefix` on every name set (`--prefix=APP_ MODE=debug` is `variables.APP_MODE`) but not on a
+removal. `set env --from secret/x` also reads that secret (a `get` intent on `secret/x`), and
+`--list --resolve` reads the secrets and config maps the workload refers to (`get` on `secret/*`
+and `configmap/*`, marked). Those reads are never a rehearsal: kubectl makes them whatever
+`--dry-run` says, so a rule on reading secrets holds on `--dry-run=client` too. The variables
+`--from` or `-` (standard input) add are unknown, so a rule on another `variables.<name>`
+escalates; a name the command line sets before kubectl could read standard input, and any name
+it sets with `--from`, keeps its value. `set selector`, `set serviceaccount` and `set subject`
+are refused.
 
 kubectl runs a first word that is not one of its commands as a `kubectl-<word>` plugin from
 `PATH` or as a kuberc alias, and `create <word>` as a `kubectl-create-<word>` plugin, so what they
-do is not in the argv: the hook refuses them (`kubectl rollback undo deployment/web` exits 65), as
-it refuses an unknown helm, flux, argocd, aws, az or gcloud command. git (aliases, `git-<word>`
-programs) and gh (aliases, extensions) are refused the same way.
+do on the cluster is not in the argv: the hook refuses them (`kubectl rollback undo
+deployment/web` exits 65), as it refuses an unknown helm, flux, argocd, aws, az or gcloud
+command, and `kubectl create nuke -f safe.yaml` is refused too, whatever the manifest holds. git
+runs a word it does not have as an alias (from any configuration, or `-c alias.x=...`, which may
+be a shell command) or a `git-<word>` program (`git lfs`), and gh as an alias or an extension
+(`gh extension exec <name>` too): valid commands whose behaviour is not in the argv. Each is one
+intent that always escalates (`unknown-target`; the agent hook asks) unless a rule blocks it:
+git `history/*` with the word as its action, gh `extension/<name>` with action `exec`. No flag
+among their words makes them a rehearsal. gh's own aliases (`cs`, `at`, `ext`, `rs`, ...) are
+read as their command.
 
 `--as`, `--as-group` and `--as-uid` are recorded in `params.impersonate`, and each impersonated
 identity also becomes an intent of its own, `impersonate` on `user/<name>`, `group/<name>` or

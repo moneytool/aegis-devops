@@ -8,7 +8,7 @@ behaviour.
 
 ## [Unreleased]
 
-Three gaps found by a replay of recorded agent kubectl commands.
+Gaps found by a replay of recorded agent kubectl commands, and by review of the fixes.
 
 ### Added
 
@@ -16,31 +16,51 @@ Three gaps found by a replay of recorded agent kubectl commands.
   exit 65): actions `set-resources` and `set-env` on each workload named, in the namespace kubectl
   uses, so a rule on those actions or on `"*"` scoped to a namespace decides them. `--limits` and
   `--requests` are in `params.limits` / `params.requests` as `{resource: quantity}` (as written; no
-  numeric comparison), the variables in `params.variables` and `params.variables_removed`.
-  `set env --from secret/x` is also a `get` of that secret, `--list --resolve` a `get` of
-  `secret/*` and `configmap/*` (marked), and the variables `--from` or `-` add are unresolved.
-  `set selector`, `set serviceaccount` and `set subject` stay refused. The server-side compiler
-  lists both in client parity; a rule naming them is not compiled (reported `not-enforced`).
+  numeric comparison). The variables set are in `params.variables`, as kubectl 1.36 sets them:
+  `-e` first, then the words; the first assignment of a name counts; `--prefix` is put on every
+  name set (`--prefix=APP_ MODE=debug` is `APP_MODE`) and not on a removal
+  (`params.variables_removed`). Setting and removing one name, or a name kubectl does not accept,
+  is refused. `set env --from secret/x` is also a `get` of that secret, and `--list --resolve` a
+  `get` of `secret/*` and `configmap/*` (marked); these reads are never a rehearsal, since kubectl
+  makes them whatever `--dry-run` says. The variables `--from` or `-` (standard input) add are
+  unresolved (`variables.*`), but a name the command line sets before kubectl could read another
+  is known. `set selector`, `set serviceaccount` and `set subject` stay refused. The server-side
+  compiler lists both in client parity; a rule naming them is not compiled (reported
+  `not-enforced`).
+- gh's own command aliases are read as their command: `cs` (codespace), `at` (attestation),
+  `ext` and `extensions` (extension), `rs` (ruleset), `skill` / `skills`, `agent`, `agents` and
+  `agent-tasks` (agent-task), `a11y` (accessibility).
 
 ### Changed
 
 - `aegis check argv` (and `check <tool>`) read each argv element as one argument: `;`, `|`, `(`,
   `<` or a newline inside an element, as in a JSON patch or a jsonpath filter, no longer makes the
-  argv a compound shell command (it was exit 64). Still exit 64: an element that is a control or
-  redirection operator, one that starts or ends with `;`, `&` or `|`, and `$(` or a backtick
-  anywhere. `sh -c`, `bash -c`, `env`, `xargs`, `sudo` and other wrappers stay refused in argv
-  mode (exit 65). `aegis check command` is unchanged.
+  argv a compound shell command (it was exit 64). Still exit 64: an element that is a control
+  operator or any bash redirection operator alone (`2<<`, `2<>`, `2>&-`, `{fd}>`, ...), one that
+  starts or ends with `;`, `&` or `|`, and command or process substitution (`$(`, a backtick,
+  `<(`, `>(`) anywhere. `sh -c`, `bash -c`, `env`, `xargs`, `sudo` and other wrappers stay refused
+  in argv mode (exit 65). `aegis check command` is unchanged.
+- `flux export` is a read a read rule decides, no longer a rehearsal: it reads the objects from
+  the cluster to print them. With `--with-credentials` it is also a `get` of `secret/*`
+  (provider `kubernetes`, marked), since it reads the secret each source names.
 
 ### Fixed
 
 - An unknown kubectl verb was allowed under a policy with no rule on it (`kubectl rollback undo
   deployment/web -n prod` gave ALLOW), though kubectl runs it as a `kubectl-<verb>` plugin or a
   kuberc alias. It is now refused (exit 65; the agent hook denies it), as unknown helm, flux,
-  argocd, aws, az and gcloud commands already were. So are `kubectl create <word>` for a word that
-  is not a built-in create subcommand (a `kubectl-create-<word>` plugin), `kubectl rollout <word>`
-  for an unknown subcommand, a git command git does not have (an alias, which may run a shell
-  command, or a `git-<word>` program such as `git lfs`; `git filter-repo` is still read), and a gh
-  command gh does not register (an alias or an extension).
+  argocd, aws, az and gcloud commands already were. So are `kubectl create <word>` for any word
+  that is not a built-in create subcommand (a `kubectl-create-<word>` plugin), whatever else the
+  command gives (`kubectl create nuke -f safe.yaml` was read as creating what the manifest holds),
+  and `kubectl rollout <word>` for an unknown subcommand.
+- A git command git does not have (an alias, from any configuration or `-c`, which may run a
+  shell command, or a `git-<word>` program such as `git lfs`) and a gh command gh does not
+  register (an alias or an extension), and `gh extension exec <name>`, kept their own word as an
+  ordinary action, which a policy with no rule on it allowed. They now always escalate
+  (`unknown-target`; the agent hook asks) unless a rule blocks them, and no flag among their words
+  (a `--dry-run`) makes them a rehearsal. The extension is `extension/<name>`, action `exec`
+  (`gh extension exec x` was `extension/exec`). git commands git ships but a build may leave out
+  (`git svn`) are read as git commands.
 
 ## [1.4.0] — 2026-11-08
 

@@ -349,10 +349,13 @@ Anything else is parsed as the command it is: an option before the help flag
 (`kubectl -n --help delete ns prod` deletes namespace `prod`), `--` before it, a plugin,
 extension or unknown subcommand, and `gh extension exec NAME --help`, which passes the flag to
 the extension and runs it. Some real probes are therefore still refused, for example
-`gcloud version --format json` and `alembic -c x.ini upgrade --help`. No parser resolves aliases
-or plugins: a first word that is not one of the tool's own commands is refused (exit 65), since
-kubectl, git and gh would run it as a plugin, an alias or an extension (`kubectl rollback`, `git
-co`, `gh co`), and so is an unknown aws service.
+`gcloud version --format json` and `alembic -c x.ini upgrade --help`. No parser resolves user
+aliases or plugins. A kubectl word that is not one of its commands (`kubectl rollback`, a
+`kubectl-<word>` plugin) is refused (exit 65), as an unknown helm, flux, argocd, aws, az or
+gcloud command or aws service is. A git or gh word that is not one of theirs (`git co`, `git
+lfs`, `gh co`, a gh extension, `gh extension exec <name>`) parses to one intent that always
+escalates (exit 2, `unknown-target`) unless a rule blocks it. gh's own command aliases (`gh cs`,
+`gh ext`, ...) are read as their command.
 
 kubectl, helm, flux and argocd flags, and those of the gh commands that change something: each
 tool has a table of its flags, read from its source (kubectl 1.36's `--help` on every command,
@@ -421,9 +424,9 @@ subshells, here-docs, `eval`/`exec`/`source`/`.`/`xargs`, and unbalanced quotes.
 flag, `aegis check argv` and `aegis check <target>` read each argv element as one argument, as
 the program will get it: `;`, `|`, `(`, `<` or a newline inside an element (a JSON patch, a
 jsonpath filter) is text. What is still a usage error (exit 64) is what splitting a shell line on
-spaces leaves: an element that is a control or redirection operator (`;`, `&&`, `|`, `>`, `2>&1`),
-one that starts or ends with `;`, `&` or `|` (`pods;`), and command substitution (`$(`, a
-backtick) anywhere. A wrapper such as `sh -c`, `bash -c`, `env`, `xargs`, `sudo` or `timeout` is not
+spaces leaves: an element that is a control operator or a bash redirection operator alone (`;`,
+`&&`, `|`, `>`, `2>&1`, `2<<`, `2<>`, `2>&-`, `{fd}>`), one that starts or ends with `;`, `&` or
+`|` (`pods;`), and command or process substitution (`$(`, a backtick, `<(`, `>(`) anywhere. A wrapper such as `sh -c`, `bash -c`, `env`, `xargs`, `sudo` or `timeout` is not
 a CLI the argv parsers read, so it is refused (exit 65); `aegis check command` unwraps them.
 
 ## Dry runs
@@ -436,7 +439,10 @@ would have gotten. When the flag is repeated the last one decides: kubectl `--dr
 --dry-run=none` is a real run, and so is `--dry-run --no-dry-run` on aws and git (and a prefix of
 `--no-dry-run` that the tool takes, such as `--no-dry`). A `--dry-run` the verb does not have is
 not a rehearsal: flux has none on the verbs Aegis reads, argocd has it only on `app sync`, and
-`git commit -n` is `--no-verify`.
+`git commit -n` is `--no-verify`. A read the command makes anyway is never a rehearsal: the
+secrets and config maps `kubectl set env --from` or `--list --resolve` reads under
+`--dry-run=client` are `get` intents a rule decides, and `flux export` (which reads the cluster
+to print it) is a read, not a rehearsal.
 
 ```
 ALLOW: kubernetes scale deployment/api-server (dry-run; would be BLOCK)
