@@ -1393,7 +1393,8 @@ def _bare_flag(tokens: list[str], i: int) -> bool:
 _KUBECTL_SUBCOMMAND_VERBS = frozenset({"create", "set", "rollout", "config", "auth",
                                        "certificate", "top", "apply", "plugin"})
 
-# kubectl 1.36's own commands (`kubectl --help`, with the hidden `options`).
+# kubectl 1.36's own commands (`kubectl --help`, with the hidden `options`). Any other first
+# word runs a kubectl-<word> plugin found on PATH, or a kuberc alias: refused.
 _KUBECTL_COMMANDS = frozenset({
     "create", "expose", "run", "set", "explain", "get", "edit", "delete", "rollout",
     "scale", "autoscale", "certificate", "cluster-info", "top", "cordon", "uncordon",
@@ -1808,6 +1809,11 @@ def _from_kubectl_multi(argv: list[str]) -> list[InfrastructureIntent]:
     # kubectl also accepts global options *between* the verb and its
     # subcommand ("kubectl rollout --as admin restart x"), so those are
     # consumed the same way as leading ones and kept for the flag walker.
+    if verb not in _KUBECTL_COMMANDS:
+        # kubectl runs a word it does not know as a kubectl-<word> plugin from PATH, or as
+        # an alias from kuberc: what it does is not in the argv
+        raise ValueError(f"kubectl: {verb!r} is not a kubectl command (kubectl would run a "
+                         f"kubectl-{verb} plugin or a kuberc alias): {argv!r}")
     subverb = None
     set_subverb = None
     if verb in ("rollout", "set"):
@@ -1821,6 +1827,9 @@ def _from_kubectl_multi(argv: list[str]) -> list[InfrastructureIntent]:
             glued_values=True,
         )
         subverb, after_verb = sub_rest[0], between + sub_rest[1:]
+        if verb == "rollout" and subverb not in _KUBECTL_SUBCOMMANDS[("rollout",)]:
+            # cobra refuses it: nothing runs, so nothing is read as a rollout of that name
+            raise ValueError(f"unsupported 'kubectl rollout' invocation: {argv!r}")
         if verb == "set":
             # selector, serviceaccount and subject stay refused: they change what a
             # Service selects, which identity pods run as and who a binding grants
@@ -1948,6 +1957,13 @@ def _from_kubectl_multi(argv: list[str]) -> list[InfrastructureIntent]:
     # get, describe, delete, scale, patch, cordon, drain, taint, expose, ...
     if verb == "taint":
         positional = [t for t in positional if not _is_taint_operand(t)]
+    if (verb == "create" and positional and "/" not in positional[0]
+            and positional[0] not in _KUBECTL_SUBCOMMANDS[("create",)]):
+        # kubectl runs "create <word>" as a kubectl-create-<word> plugin from PATH when
+        # <word> is not one of its own (a TYPE/NAME word keeps the reading it had)
+        raise ValueError(f"kubectl: 'create {positional[0]}' is not a kubectl command "
+                         f"(kubectl would run a kubectl-create-{positional[0]} plugin): "
+                         f"{argv!r}")
     if (verb == "create" and len(positional) > 1
             and positional[1] in _KUBECTL_SUBCOMMANDS.get(("create", positional[0]), ())):
         # create secret generic NAME, create service clusterip NAME: the second word is
@@ -7455,6 +7471,11 @@ def from_git_multi(argv: list[str]) -> list[InfrastructureIntent]:
     )
     verb = rest[0]
     tokens = rest[1:]
+    if verb not in _GIT_COMMANDS:
+        # git runs a word it does not know as an alias from any config file it reads
+        # (which may be "!<shell command>") or as a git-<word> program from PATH
+        raise ValueError(f"git: {verb!r} is not a git command (git would run an alias or a "
+                         f"git-{verb} program): {argv!r}")
     options: list[tuple[str, Any]] = []
     if verb in _GIT_OPTIONS:
         options, positional = _parse_git_options(verb, tokens)
@@ -7535,10 +7556,45 @@ def from_git_multi(argv: list[str]) -> list[InfrastructureIntent]:
     if verb in _GIT_READ_VERBS or _git_reads_only(verb, positional, tokens):
         return [one("history/*", "read")]
     # Anything else changes the repository (commit, checkout, merge, pull, fetch, clean,
-    # stash, config --set, remote add, update-ref, ...) or is a command the parser does not
-    # know: never a read. Its action is the verb, as kubectl's are.
+    # stash, config --set, remote add, update-ref, ...) or is a git command the parser does
+    # not read: never a read. Its action is the verb, as kubectl's are.
     return [one("history/*", verb)]
 
+
+# git's own commands: every command git 2.52 installs (`git --list-cmds=main`), the git-gui
+# ones and filter-repo, which the parser reads. git runs any other word as an alias or a
+# git-<word> program, so the parser refuses it.
+_GIT_COMMANDS = frozenset({
+    "add", "am", "annotate", "apply", "archimport", "archive", "backfill", "bisect", "blame",
+    "branch", "bugreport", "bundle", "cat-file", "check-attr", "check-ignore", "check-mailmap",
+    "check-ref-format", "checkout", "checkout--worker", "checkout-index", "cherry",
+    "cherry-pick", "citool", "clean", "clone", "column", "commit", "commit-graph",
+    "commit-tree", "config", "count-objects", "credential", "credential-cache",
+    "credential-cache--daemon", "credential-netrc", "credential-osxkeychain",
+    "credential-store", "cvsexportcommit", "cvsimport", "cvsserver", "daemon", "describe",
+    "diagnose", "diff", "diff-files", "diff-index", "diff-pairs", "diff-tree", "difftool",
+    "difftool--helper", "fast-export", "fast-import", "fetch", "fetch-pack", "filter-branch",
+    "filter-repo", "fmt-merge-msg", "for-each-ref", "for-each-repo", "format-patch", "fsck",
+    "fsck-objects", "fsmonitor--daemon", "gc", "get-tar-commit-id", "grep", "gui",
+    "hash-object", "help", "hook", "http-backend", "http-fetch", "http-push", "imap-send",
+    "index-pack", "init", "init-db", "instaweb", "interpret-trailers", "last-modified", "log",
+    "ls-files", "ls-remote", "ls-tree", "mailinfo", "mailsplit", "maintenance", "merge",
+    "merge-base", "merge-file", "merge-index", "merge-octopus", "merge-one-file",
+    "merge-ours", "merge-recursive", "merge-recursive-ours", "merge-recursive-theirs",
+    "merge-resolve", "merge-subtree", "merge-tree", "mergetool", "mktag", "mktree",
+    "multi-pack-index", "mv", "name-rev", "notes", "p4", "pack-objects", "pack-redundant",
+    "pack-refs", "patch-id", "pickaxe", "prune", "prune-packed", "pull", "push",
+    "quiltimport", "range-diff", "read-tree", "rebase", "receive-pack", "reflog", "refs",
+    "remote", "remote-ext", "remote-fd", "remote-ftp", "remote-ftps", "remote-http",
+    "remote-https", "repack", "replace", "replay", "repo", "request-pull", "rerere", "reset",
+    "restore", "rev-list", "rev-parse", "revert", "rm", "send-email", "send-pack",
+    "sh-i18n--envsubst", "shell", "shortlog", "show", "show-branch", "show-index",
+    "show-ref", "sparse-checkout", "stage", "stash", "status", "stripspace", "submodule",
+    "submodule--helper", "subtree", "switch", "symbolic-ref", "tag", "unpack-file",
+    "unpack-objects", "update-index", "update-ref", "update-server-info", "upload-archive",
+    "upload-archive--writer", "upload-pack", "var", "verify-commit", "verify-pack",
+    "verify-tag", "version", "web--browse", "whatchanged", "worktree", "write-tree",
+})
 
 # git commands that change nothing, from their documentation: they read the repository
 # and print. Every other command is a write (see from_git_multi).
@@ -8011,6 +8067,14 @@ def _gh_flag_table() -> dict[str, Any]:
         return json.load(f)
 
 
+@lru_cache(maxsize=1)
+def _gh_groups() -> frozenset[str]:
+    """The first words of the commands gh registers (``gh_flags.json``): gh runs any other
+    first word as an alias or an extension."""
+    return frozenset(key.split()[0] for key in _gh_flag_table()
+                     if key.strip() and not key.startswith("_") and key != "root")
+
+
 @lru_cache(maxsize=512)
 def _gh_command_spec(
     command: tuple[str, ...],
@@ -8330,6 +8394,11 @@ def _from_gh(argv: list[str]) -> InfrastructureIntent:
     )
     group = rest[0]
     tokens = rest[1:]
+    if group not in _gh_groups():
+        # gh runs a word it does not register as an alias (which may be a shell command)
+        # or an extension (a gh-<word> program): what it does is not in the argv
+        raise ValueError(f"gh: {group!r} is not a gh command (gh would run an alias or the "
+                         f"gh-{group} extension): {argv!r}")
     if group in _GH_SUBVERB_GROUPS and tokens:
         leading_2, tokens = _split_leading_globals(
             tokens, value_flags=_GH_GLOBAL_VALUE_FLAGS, bool_flags=set(), tool="gh"

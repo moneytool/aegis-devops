@@ -1887,7 +1887,6 @@ def test_the_verbs_that_read_are_the_audited_ones():
     ("git stash", [("history/*", "stash")]),
     ("git clean -fdx", [("history/*", "clean")]),
     ("git update-ref -d refs/heads/x", [("history/*", "update-ref")]),
-    ("git frobnicate", [("history/*", "frobnicate")]),
     # 3: gh commands that change something
     ("gh release edit v1 --draft=false", [("release/v1", "update")]),
     ("gh pr edit 1 --title x", [("pr/1", "update")]),
@@ -1895,7 +1894,6 @@ def test_the_verbs_that_read_are_the_audited_ones():
     ("gh issue edit 3 --title x", [("issue/3", "update")]),
     ("gh pr view 1", [("pr/1", "read")]),
     ("gh label create bug", [("label/create", "create")]),
-    ("gh frob x", [("frob/x", "x")]),
     # argocd --refresh patches the Application
     ("argocd app get a --hard-refresh", [("app/a", "update")]),
     ("argocd app get a", [("app/a", "read")]),
@@ -1919,14 +1917,14 @@ def test_commands_that_change_something_are_never_read(command, targets):
 @pytest.mark.parametrize("command", [
     "aws ec2 frobnicate-things", "helm frob x", "flux frob ks a", "argocd app frob a",
     "az vm frob -n a -g b", "gcloud compute instances frob a",
+    # kubectl, git and gh run a word that is not theirs as a plugin, an alias or an
+    # extension, whose action is not in the argv
+    "kubectl frobnicate x", "kubectl -n prod frobnicate deployment/x", "kubectl create frob x",
+    "kubectl rollout frob deployment/x", "git frobnicate", "git -C d co main", "gh frob x",
 ])
 def test_an_unknown_verb_is_refused(command):
     with pytest.raises(ValueError):
         from_argv(command.split())
-
-
-def test_kubectl_unknown_verb_keeps_its_name():
-    assert from_argv("kubectl frobnicate x".split())[0].action == "frobnicate"
 
 
 @pytest.mark.parametrize("rule,command", [

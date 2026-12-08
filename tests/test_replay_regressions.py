@@ -270,3 +270,62 @@ def test_check_command_still_splits_a_compound_string(capsys):
     code, lines, _ = _check(capsys, "command", ["kubectl get pods; kubectl delete node/w1"])
     assert code == 3
     assert [x["decision"]["verdict"] for x in lines if "decision" in x] == ["ALLOW", "BLOCK"]
+
+
+# --- 3. unknown verbs fail closed ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("command", [
+    # from the replay
+    "kubectl rollback undo deployment/web -n prod",
+    "kubectl rename deployment web web2 -n shop",
+    "kubectl configmap delete api-config -n shop",
+    "kubectl Patch deployment web -n shop --patch {}",
+    # plugins and aliases
+    "kubectl ctx prod", "kubectl krew install neat", "kubectl -n prod nuke deployment/web",
+    "kubectl --context prod frob", "kubectl create nuke web", "kubectl rollout frob deploy/web",
+    "git co main", "git lfs push origin main", "git -c alias.x=push x origin main",
+    "gh m 1", "gh frob x",
+])
+def test_an_unknown_verb_is_refused(command):
+    with pytest.raises(ValueError):
+        from_argv(shlex.split(command))
+
+
+def test_kubectl_rollback_is_refused_end_to_end(capsys):
+    code, lines, err = _check(capsys, "command", ["kubectl rollback undo deployment/web -n prod"])
+    assert code == 65 and not lines
+    assert "kubectl-rollback plugin" in err
+    code, lines, err = _check(capsys, "argv", ["kubectl", "rollback", "undo", "deployment/web",
+                                               "-n", "prod"])
+    assert code == 65 and not lines
+
+
+@pytest.mark.parametrize("command,action", [
+    ("kubectl get pods -n shop", "get"),
+    ("kubectl describe deployment web -n shop", "describe"),
+    ("kubectl logs deploy/web -n shop", "logs"),
+    ("kubectl top pod -n shop", "top"),
+    ("kubectl explain pods", "explain"),
+    ("kubectl rollout status deployment/web -n shop", "rollout-status"),
+    ("kubectl rollout undo deployment/web -n shop", "rollout-undo"),
+    ("kubectl create deployment web --image=nginx -n shop", "create"),
+    ("kubectl config view", "config"),
+    ("kubectl wait --for=condition=ready pod/web -n shop", "wait"),
+    ("git status", "read"),
+    ("git commit -m x", "commit"),
+    ("git filter-repo --path x", "rewrite"),
+    ("gh pr view 1", "read"),
+    ("gh skills list", "list"),
+])
+def test_known_commands_still_parse(command, action):
+    assert action in {i.action for i in from_argv(shlex.split(command))}
+
+
+@pytest.mark.parametrize("command", [
+    "kubectl --help", "kubectl version --client", "kubectl get --help", "git --version",
+    "gh --version",
+])
+def test_help_and_version_probes_still_read(command):
+    [intent] = from_argv(shlex.split(command))
+    assert intent.action == "read" and intent.params.get("informational")

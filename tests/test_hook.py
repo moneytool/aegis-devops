@@ -1595,13 +1595,27 @@ def test_a_built_program_given_an_infra_command_asks(opted_in_project, command, 
 
 
 @pytest.mark.parametrize("command", [
-    f"git -c alias.x='!{BLOCK_COMMAND}' x",
     f"git -c core.sshCommand='{BLOCK_COMMAND}' fetch",
     f"git config alias.x '!{BLOCK_COMMAND}'",
 ])
 def test_git_configuration_that_runs_an_infra_command_asks(opted_in_project, command):
     code, out, err = run("claude", payload_for("claude", command))
     assert "runs from its configuration" in _ask_reason(out)
+
+
+@pytest.mark.parametrize("command", [
+    f"git -c alias.x='!{BLOCK_COMMAND}' x",
+    f"bash -c \"git -c alias.x='!{BLOCK_COMMAND}' x\"",
+    "git x", "kubectl rollback undo deployment/web -n prod", "gh m 1",
+])
+def test_a_word_the_tool_runs_as_an_alias_or_plugin_is_denied(opted_in_project, command):
+    """git, kubectl and gh run a word that is not one of their commands as an alias or a
+    plugin, whose action is not in the argv: refused as a command that cannot be parsed."""
+    code, out, err = run("claude", payload_for("claude", command))
+    assert code == 2
+    body = json.loads(out)
+    assert body["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "cannot parse" in body["hookSpecificOutput"]["permissionDecisionReason"]
 
 
 @pytest.mark.parametrize("command", [
@@ -1786,7 +1800,6 @@ def test_a_script_rewritten_by_inline_code_asks(opted_in_project):
 
 
 @pytest.mark.parametrize("command", [
-    f"bash -c \"git -c alias.x='!{BLOCK_COMMAND}' x\"",
     f"git bisect run {BLOCK_COMMAND}", f"git submodule foreach '{BLOCK_COMMAND}'",
     f"git rebase -x '{BLOCK_COMMAND}' HEAD~1", f'git difftool -x "{BLOCK_COMMAND}" HEAD~1',
     f"git filter-branch --tree-filter '{BLOCK_COMMAND}' HEAD",
