@@ -167,14 +167,21 @@ _EXIT_CODES = {
     "ci": {"ALLOW": 0, "ESCALATE": 1, "BLOCK": 1},
 }
 
-# Shell metacharacters that mean the argv is really a compound shell command,
-# which the argv parsers cannot evaluate safely; without --split-compound
-# such input is a usage error (use ``aegis check command`` for strings).
-# Checked as substrings, because a plain shlex.split leaves "pods;" as one
-# token, while a punctuation-aware split turns "$(cat x)" into "$", "(", ...
-# -- so the parentheses and redirections are rejected on their own as well.
-_SHELL_CONTROL_TOKENS = {"&"}
-_SHELL_CONTROL_MARKERS = (";", "|", "&&", "$(", "`", "\n", "(", ")", "<", ">")
+# An argv element is one argument: no shell splits it, so ";" or "(" inside a JSON patch or
+# a jsonpath filter is text. What is refused is the shape a shell line split on spaces
+# leaves, where the words after an operator would be read as more arguments of the first
+# command: an element that is a control or redirection operator ("&&", "|", ">"), one that
+# starts or ends with ";", "&" or "|" ("pods;"), and command substitution ("$(", "`"),
+# which only a shell would run. Without --split-compound that is a usage error (use
+# ``aegis check command`` for strings).
+_SHELL_OPERATOR_TOKENS = frozenset({
+    ";", ";;", ";&", ";;&", "&", "&&", "|", "||", "|&", "(", ")", "<", ">", ">>", "<<",
+    "<<<", "<<-", ">|", "<>", "&>", "&>>", ">&", "<&",
+})
+_SHELL_OPERATOR_EDGES = (";", "&", "|")
+_SHELL_SUBSTITUTION_MARKERS = ("$(", "`")
+# an operator after a file descriptor number: 2>, 2>&1, 1>>
+_FD_REDIRECTION_RE = re.compile(r"\d+(?:>|>>|<|>&\d*|<&\d*|>\|)")
 
 # Targets whose argv is parsed straight from the wrapped command line (as
 # opposed to "terraform", which reads a plan JSON file instead). Each maps
@@ -760,13 +767,23 @@ _SCRIPT_ARGUMENT_BINARIES = {"psql", "mysql", "sqlite3", "mongosh", "alembic", "
                              "rails", "prisma"}
 
 
+def _shell_fragment(tok: str) -> bool:
+    """Whether an argv element looks like a piece of a shell line split on spaces (see
+    :data:`_SHELL_OPERATOR_TOKENS`) rather than one argument."""
+    return (tok in _SHELL_OPERATOR_TOKENS
+            or _FD_REDIRECTION_RE.fullmatch(tok) is not None
+            or tok.startswith(_SHELL_OPERATOR_EDGES) or tok.endswith(_SHELL_OPERATOR_EDGES)
+            or any(m in tok for m in _SHELL_SUBSTITUTION_MARKERS))
+
+
 def _reject_compound_argv(argv: list[str]) -> None:
-    """Shell control tokens can't be evaluated by the argv parsers; refuse
-    them as a usage error instead of treating ``;`` as a resource name."""
+    """An argv whose elements look like a split shell line can't be evaluated by the argv
+    parsers; refuse it as a usage error instead of treating ``;`` as a resource name.
+    Metacharacters inside an element (a JSON patch, a jsonpath filter) are its text."""
     if os.path.basename(argv[0]) in _SCRIPT_ARGUMENT_BINARIES:
         return
     for tok in argv:
-        if tok in _SHELL_CONTROL_TOKENS or any(m in tok for m in _SHELL_CONTROL_MARKERS):
+        if _shell_fragment(tok):
             raise UsageError(
                 f"compound shell command not supported (token {tok!r}); "
                 "use 'aegis check command' or --split-compound, or check each simple "
