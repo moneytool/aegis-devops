@@ -101,8 +101,9 @@ def test_set_env_from_a_secret_reads_it_and_leaves_the_variables_unknown():
 def test_set_env_list_resolve_reads_the_secrets_the_workload_names():
     intents = from_argv(shlex.split("kubectl set env deployment/api -n shop --list --resolve"))
     reads = {i.resource: i for i in intents if i.action == "get"}
-    assert set(reads) == {"secret/*", "configmap/*"}
-    assert all("resolved_at_runtime" in i.params for i in reads.values())
+    # --list reads the workload too (a get, not a change)
+    assert set(reads) == {"deployment/api", "secret/*", "configmap/*"}
+    assert all("resolved_at_runtime" in reads[r].params for r in ("secret/*", "configmap/*"))
 
 
 def test_set_env_from_standard_input_leaves_the_variables_unknown():
@@ -405,18 +406,31 @@ def test_the_first_assignment_of_a_variable_counts(command, mode):
     assert _verdict([rule], command) == ("BLOCK" if mode == "debug" else "ALLOW")
 
 
-@pytest.mark.parametrize("command,verdict", [
-    # standard input is read where "-" stands: before it, a value is known
-    ("kubectl set env deploy/api -n prod MODE=debug -", "BLOCK"),
-    ("kubectl set env deploy/api -n prod - MODE=debug", "ESCALATE"),
-    ("kubectl set env deploy/api -n prod -e - MODE=debug", "ESCALATE"),
-    # --from adds its keys after every assignment: a name the command line sets is known
-    ("kubectl set env deploy/api -n prod --from=configmap/c MODE=debug", "BLOCK"),
-    ("kubectl set env deploy/api -n prod --from=configmap/c OTHER=x", "ESCALATE"),
+@pytest.mark.parametrize("command", [
+    # with standard input or --from, any variable may come from a source nobody read: a
+    # rule on variables.* escalates, whatever the command line sets beside it
+    "kubectl set env deploy/api -n prod MODE=debug -",
+    "kubectl set env deploy/api -n prod MODE=normal -",
+    "kubectl set env deploy/api -n prod - MODE=debug",
+    "kubectl set env deploy/api -n prod -e - MODE=debug",
+    "kubectl set env deploy/api -n prod --from=configmap/c MODE=debug",
+    "kubectl set env deploy/api -n prod --from=configmap/c MODE=normal",
+    "kubectl set env deploy/api -n prod --from=configmap/c OTHER=x",
 ])
-def test_variables_from_stdin_or_from_are_unknown_only_where_they_can_win(command, verdict):
+def test_a_variables_rule_escalates_beside_an_unknown_source(command):
     rule = _rule("deployment/*", ["set-env"], {"variables.MODE": "debug"})
-    assert _verdict([rule], command) == verdict
+    assert _verdict([rule], command) == "ESCALATE"
+
+
+@pytest.mark.parametrize("command", [
+    "kubectl set env deploy/api -n prod MODE=debug -",
+    "kubectl set env deploy/api -n prod --from=configmap/c MODE=debug",
+])
+def test_a_rule_that_does_not_look_at_variables_still_decides(command):
+    assert _verdict([_rule("deployment/*", ["set-env"], {"namespace": "prod"})], command) \
+        == "BLOCK"
+    assert _verdict([_rule("deployment/*", ["set-env"], {"namespace": "dev"})], command) \
+        == "ALLOW"
 
 
 def test_the_prefix_is_on_every_assignment_and_not_on_removals():
@@ -518,28 +532,43 @@ def test_unknown_git_and_gh_words_escalate_end_to_end(capsys):
 
 
 @pytest.mark.parametrize("command,verdict", [
-    # SAFE-MODE and SAFE_MODE are two variables: recording one says nothing of the other,
-    # which standard input or the config map may set
+    # whatever the command line sets, standard input or the config map may set SAFE_MODE
+    # or a spelling the rule also matches (SAFE-MODE)
     ("kubectl set env deploy/api -n prod SAFE-MODE=normal -", "ESCALATE"),
     ("kubectl set env deploy/api -n prod --from=configmap/c SAFE-MODE=normal", "ESCALATE"),
     ("kubectl set env deploy/api -n prod --from=configmap/c safe_mode=debug", "ESCALATE"),
-    # the exact name set first is known
-    ("kubectl set env deploy/api -n prod --from=configmap/c SAFE_MODE=debug", "BLOCK"),
-    ("kubectl set env deploy/api -n prod SAFE_MODE=normal -", "ALLOW"),
+    ("kubectl set env deploy/api -n prod --from=configmap/c SAFE_MODE=debug", "ESCALATE"),
+    ("kubectl set env deploy/api -n prod SAFE_MODE=normal -", "ESCALATE"),
+    # without an unknown source the recorded values decide
+    ("kubectl set env deploy/api -n prod SAFE_MODE=normal", "ALLOW"),
+    ("kubectl set env deploy/api -n prod SAFE_MODE=debug", "BLOCK"),
 ])
-def test_only_the_exact_recorded_variable_name_is_known(command, verdict):
+def test_no_recorded_variable_is_known_beside_an_unknown_source(command, verdict):
     rule = _rule("deployment/*", ["set-env"], {"variables.SAFE_MODE": "debug"})
     assert _verdict([rule], command) == verdict
 
 
-@pytest.mark.parametrize("command,verdict", [
-    # helm --set beside a values file: only the exact key --set replaced is known
-    ("helm upgrade r ./c -n prod -f v.yaml --set safe-mode=x", "ESCALATE"),
-    ("helm upgrade r ./c -n prod -f v.yaml --set safe_mode=x", "ALLOW"),
-    ("helm upgrade r ./c -n prod -f v.yaml --set safe_mode=debug", "BLOCK"),
+@pytest.mark.parametrize("command,key,verdict", [
+    # helm --set beside a values file: the file may set the key, or a spelling or path the
+    # rule also matches, so every set.* rule escalates
+    ("helm upgrade r ./c -n prod -f v.yaml --set safe-mode=x", "set.safe_mode", "ESCALATE"),
+    ("helm upgrade r ./c -n prod -f v.yaml --set safe_mode=x", "set.safe_mode", "ESCALATE"),
+    ("helm upgrade r ./c -n prod -f v.yaml --set safe_mode=debug", "set.safe_mode",
+     "ESCALATE"),
+    ("helm upgrade r ./c -n prod -f v.yaml --set safe_mode=normal", "set.safe_mode",
+     "ESCALATE"),
+    ("helm upgrade r ./c -n prod -f v.yaml --set 'a\\.b=normal'", "set.a.b", "ESCALATE"),
+    ("helm upgrade r ./c -n prod -f v.yaml --set safe=false", "set.safe", "ESCALATE"),
+    ("helm upgrade r ./c -n prod --reuse-values --set safe_mode=x", "set.safe_mode",
+     "ESCALATE"),
+    # with no values file nor reused values, --set is all there is
+    ("helm upgrade r ./c -n prod --reset-values --set safe_mode=debug", "set.safe_mode",
+     "BLOCK"),
+    ("helm install r ./c -n prod --set safe_mode=normal", "set.safe_mode", "ALLOW"),
 ])
-def test_helm_values_file_exemption_is_exact_too(command, verdict):
-    rule = _rule("release/*", ["update"], {"set.safe_mode": "debug"}, provider="helm")
+def test_helm_set_rules_escalate_beside_a_values_file(command, key, verdict):
+    expected = True if key == "set.safe" else "debug"
+    rule = _rule("release/*", ["update", "create"], {key: expected}, provider="helm")
     assert _verdict([rule], command) == verdict
 
 
@@ -624,3 +653,33 @@ def test_git_with_an_exec_path_from_the_environment_escalates(capsys, command):
     code, lines, err = _check(capsys, "command", [command])
     assert code == 2, err
     assert {x["decision"]["verdict"] for x in lines if "decision" in x} == {"ESCALATE"}
+
+
+# --- review round 3 ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("command", [
+    "kubectl set env deploy/api -n prod --list",
+    "kubectl set env deploy/api -n prod --list --resolve",
+    # set_env.go: with --list the patches are computed to print, then RunEnv returns before
+    # sending any: the assignments change nothing
+    "kubectl set env deploy/api -n prod --list MODE=debug",
+    "kubectl set env deploy/api -n prod --list --from=secret/db",
+])
+def test_set_env_list_is_a_read_of_the_workload(command):
+    intents = from_argv(shlex.split(command))
+    assert not [i for i in intents if i.action == "set-env"]
+    assert ("deployment/api", "get") in {(i.resource, i.action) for i in intents}
+    assert _verdict([_rule("deployment/*", ["set-env"])], command) == "ALLOW"
+    assert _verdict([_rule("deployment/*", ["get"])], command) == "BLOCK"
+
+
+def test_set_env_list_resolve_still_reads_secrets():
+    command = "kubectl set env deploy/api -n prod --list --resolve"
+    assert _verdict([SECRET_READ], command) == "BLOCK"
+    assert _verdict([SECRET_READ], "kubectl set env deploy/api -n prod --list") == "ALLOW"
+
+
+def test_set_env_list_false_is_a_change():
+    command = "kubectl set env deploy/api -n prod --list=false MODE=debug"
+    assert _verdict([_rule("deployment/*", ["set-env"])], command) == "BLOCK"

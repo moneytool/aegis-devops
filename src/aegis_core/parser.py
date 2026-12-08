@@ -2009,10 +2009,12 @@ def _kubectl_set_intents(
     written), ``variables`` (name: value) and ``variables_removed``.
 
     ``set env --from secret/x`` reads that secret or config map (a ``get`` intent on it), and
-    ``--resolve`` reads the ones the workload refers to (``get`` on ``secret/*`` and
-    ``configmap/*``, marked); those reads are never a rehearsal. The variables ``--from`` or
-    ``-`` (standard input) add are only known when kubectl runs: ``variables.*`` is
-    unresolved, except a name the command line sets before kubectl could read another."""
+    ``--list --resolve`` (both; ``--resolve`` alone reads nothing) reads the ones the
+    workload refers to (``get`` on ``secret/*`` and ``configmap/*``, marked); those reads are
+    never a rehearsal. ``set env --list`` only prints: kubectl returns before any patch, so
+    the workload is a ``get``, not a ``set-env``. The variables ``--from`` or ``-`` (standard
+    input) add are only known when kubectl runs: every ``variables.*`` key is then
+    unresolved, whatever the command line sets beside them."""
     if subverb == "env":
         # SplitEnvironmentFromResources: the resources first, then the KEY=VALUE and KEY-
         # words (and "-", standard input); a resource after them is refused
@@ -2054,7 +2056,6 @@ def _kubectl_set_intents(
                else []), *env_tokens]
     prefix = params.get("prefix") if isinstance(params.get("prefix"), str) else ""
     variables: dict[str, str] = {}
-    uncertain: list[str] = []  # set after a "-": standard input may set it first
     assigned: set[str] = set()
     removed: list[str] = []
     from_stdin = False
@@ -2071,8 +2072,6 @@ def _kubectl_set_intents(
             if full in variables:
                 continue  # the first one counts
             variables[full] = value
-            if from_stdin:
-                uncertain.append(full)
         elif spec.endswith("-"):
             removed.append(spec[:-1])
         else:
@@ -2083,8 +2082,6 @@ def _kubectl_set_intents(
     for name in removed:
         # updateEnv skips a variable of a removed name, a prefixed one included
         variables.pop(name, None)
-        if name in uncertain:
-            uncertain.remove(name)
     reads: list[str] = []
     source = params.get("from")
     if isinstance(source, str) and params.get("local") is not True:
@@ -2099,15 +2096,19 @@ def _kubectl_set_intents(
     read_params.pop("dry_run", None)
     if from_stdin or isinstance(source, str):
         # standard input and the keys of the secret or config map add variables only
-        # kubectl knows; a name the command line sets first is known all the same
+        # kubectl knows. No recorded name is taken as known beside them: scope matching
+        # also meets near spellings (SAFE-MODE for SAFE_MODE), which either source may set
         _mark_unresolved(params, "variables.*")
-        params["unresolved_except_recorded"] = ["variables.*"]
-        for name in uncertain:
-            _mark_unresolved(params, f"variables.{name}")
     params["variables"] = variables
     if removed:
         params["variables_removed"] = removed
-    intents = _mark_open_targets(_make_intents(resources, "set-env", params, metadata))
+    action = "set-env"
+    if params.get("list") is True:
+        # set_env.go RunEnv: with --list the patches are only computed to print, and it
+        # returns before sending any, so the workload is read, whatever else is given
+        action = "get"
+        params.pop("dry_run", None)
+    intents = _mark_open_targets(_make_intents(resources, action, params, metadata))
     intents.extend(_mark_open_targets(_make_intents(list(dict.fromkeys(reads)), "get",
                                                     read_params, metadata)))
     return intents
@@ -5921,12 +5922,10 @@ def _merge_helm_values(params: dict[str, Any], sets: dict[str, list[str]],
         and (params.get("reuse_values") is True or params.get("reset_then_reuse_values") is True
              or (not base and not params.get("values_files"))))
     if params.get("values_files") or reuse:
+        # every set.* key is unresolved, the ones --set gives included: scope matching
+        # also meets near spellings and paths (safe-mode for safe_mode, a nested a.b for a
+        # literal a\.b, no-safe for safe) that a values file may set
         unresolved.append("set.*")
-        # keys --set replaced outright stay known: the store spares recorded keys of this
-        # one prefix mark (store.param_unresolved); the containers it merged into are
-        # marked below
-        if cleaned:
-            params["unresolved_except_recorded"] = ["set.*"]
         # A --set writes into what the files or the reused values hold: a list index
         # keeps the list's other items, a nested key the map's other keys. Those maps and
         # lists, compared whole, are unknown; only a value set whole (a scalar, a {a,b}

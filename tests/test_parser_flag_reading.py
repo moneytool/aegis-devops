@@ -931,7 +931,9 @@ def test_git_branch_rename_takes_at_most_two_names():
     ("--set replicaCount=3 --set-file replicaCount=r.txt", "ESCALATE"),
     ("--set-file replicaCount=r.txt --set-literal replicaCount=3", "ALLOW"),
     ("-f values.yaml", "ESCALATE"),
-    ("-f values.yaml --set replicaCount=3", "ALLOW"),
+    # the file may set the key, or a spelling or path a rule also meets: no set.* key is
+    # known beside a values file, the ones --set gives included
+    ("-f values.yaml --set replicaCount=3", "ESCALATE"),
     ("--reuse-values", "ESCALATE"),
 ])
 def test_a_helm_values_rule_sees_every_way_the_value_is_set(flags, verdict):
@@ -3542,7 +3544,7 @@ def test_helm_set_without_files_is_known():
 @pytest.mark.parametrize("scope,verdict", [
     ({"set.hosts": "forbidden"}, "ESCALATE"),  # the file's other hosts stay
     ({"set.image": {"tag": "v2", "repository": "x"}}, "ESCALATE"),
-    ({"set.image.tag": "v1"}, "BLOCK"),
+    ({"set.image.tag": "v1"}, "ESCALATE"),  # beside -f no set.* key is known
     ({"set.image.repository": "x"}, "ESCALATE"),
 ])
 def test_helm_rules_on_merged_values(scope, verdict):
@@ -3902,7 +3904,7 @@ def test_gh_api_input_fields_go_to_the_query_and_the_body_stays_unknown():
     assert _verdict([rule], command) == "ESCALATE"
 
 
-def test_a_prefix_mark_covers_recorded_keys_except_helms_set():
+def test_a_prefix_mark_covers_recorded_keys_helms_set_included():
     from aegis_core.intent import InfrastructureIntent
     from aegis_core.store import param_unresolved
 
@@ -3910,7 +3912,7 @@ def test_a_prefix_mark_covers_recorded_keys_except_helms_set():
                                  params={"inputs": {"a": 1}, "unresolved_scope": ["inputs.*"]})
     assert param_unresolved("inputs.a", other)
     helm = from_argv("helm upgrade web ./c -f v.yaml --set image.tag=v1".split())[0]
-    assert not param_unresolved("set.image.tag", helm)
+    assert param_unresolved("set.image.tag", helm)
     assert param_unresolved("set.image.repository", helm)
 
 

@@ -510,20 +510,6 @@ def _dig_paths(mapping: dict[str, Any], key: str) -> list[Any]:
     return values
 
 
-def _dig_exact(mapping: dict[str, Any], key: str) -> bool:
-    """Whether ``key`` reaches a value in ``mapping`` written exactly as the rule writes it:
-    every level compared as is (case, ``-`` and ``_`` included; no negated spelling), a
-    level's key may hold dots (``variables.A.B`` -> ``mapping["variables"]["A.B"]``). For a
-    "known because recorded" exemption, where a near spelling is another, unknown key."""
-    if key in mapping:
-        return True
-    for name, inner in mapping.items():
-        if (isinstance(name, str) and isinstance(inner, dict)
-                and key.startswith(name + ".") and _dig_exact(inner, key[len(name) + 1:])):
-            return True
-    return False
-
-
 def _key_spellings(key: str) -> list[tuple[str, bool]]:
     """The spellings of one scope key, with whether the value is the negation: the key
     and a boolean's other side (``no-verify-ssl`` is ``verify-ssl`` negated,
@@ -935,20 +921,13 @@ def param_unresolved(key: str, intent: InfrastructureIntent) -> bool:
     for every key (argocd --file, kubectl run --overrides). An unresolved key is
     unresolved whatever value is recorded for it, in metadata or params: the recorded
     value never decides. A prefix mark (``tags.*``) covers every key under it, recorded or
-    not. The one exception is a prefix mark the parser also lists in
-    ``params["unresolved_except_recorded"]``: helm's ``set.*`` with values files or
-    reused values, which stands for the ``set.`` keys the command line leaves to them, so a
-    key --set replaced outright (recorded) is known, since helm applies --set over every
-    file; and kubectl set env's ``variables.*`` with ``--from`` or standard input, whose
-    variables come after the ones the command line sets first (a name set after standard
-    input is marked on its own). A mark meets every spelling of the key that matching would meet
-    (:func:`canonical_key`, and a boolean's negated side)."""
+    not, with no exception: a recorded key is not proof that the key matching would meet is
+    known, since matching also meets near spellings and paths a file may set. A mark meets
+    every spelling of the key that matching would meet (:func:`canonical_key`, and a
+    boolean's negated side)."""
     marks = intent.params.get("unresolved_scope")
     if not isinstance(marks, list):
         return False
-    excepted = intent.params.get("unresolved_except_recorded")
-    excepted = {canonical_key(m) for m in excepted if isinstance(m, str)} if isinstance(
-        excepted, list) else set()
     spellings = {canonical_key(spelling) for spelling, _ in _key_spellings(key)}
     for mark in marks:
         if not isinstance(mark, str):
@@ -957,11 +936,6 @@ def param_unresolved(key: str, intent: InfrastructureIntent) -> bool:
         if canon in spellings or canon in ("*", "**"):
             return True
         if canon.endswith(".*") and any(s.startswith(canon[:-1]) for s in spellings):
-            if canon in excepted and _dig_exact(intent.params, key):
-                # a key the command line set outright is known (helm --set, kubectl set
-                # env): only that exact key, since SAFE-MODE recorded says nothing of the
-                # SAFE_MODE a values file, a config map or standard input may set
-                continue
             return True
     return _descendant_unresolved(spellings, marks)
 
