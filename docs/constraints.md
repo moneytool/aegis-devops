@@ -186,12 +186,13 @@ removal. `set env --from secret/x` also reads that secret (a `get` intent on `se
 not with `--local`, where kubectl takes it from the `-f` files), and `--list --resolve` reads the
 secrets and config maps the workload refers to (`get` on `secret/*` and `configmap/*`, marked;
 `--resolve` without `--list` reads nothing, as in kubectl). Those reads are never a rehearsal: kubectl makes them whatever
-`--dry-run` says, so a rule on reading secrets holds on `--dry-run=client` too. The variables
-`--from` or `-` (standard input) add are unknown, so a rule on another `variables.<name>`
-escalates; a name the command line sets before kubectl could read standard input, and any name
-it sets with `--from`, keeps its value. Only that exact name: `SAFE-MODE=normal` says nothing of
-`SAFE_MODE`, so a rule on `variables.SAFE_MODE` still escalates. `set selector`, `set serviceaccount` and `set subject`
-are refused.
+`--dry-run` says, so a rule on reading secrets holds on `--dry-run=client` too. With `--from`
+or `-` (standard input) any variable may come from a source nobody read, so every
+`variables.*` key is unresolved and a rule scoped on one escalates, whatever the command line
+sets beside them; a rule that does not look at variables (namespace, action, resource) still
+decides. `set env --list` only prints (kubectl returns before any patch, even with
+assignments), so the workload is a `get`, not a `set-env`: a `set-env` rule does not meet it
+and a read rule does. `set selector`, `set serviceaccount` and `set subject` are refused.
 
 kubectl runs a first word that is not one of its commands as a `kubectl-<word>` plugin from
 `PATH` or as a kuberc alias, and `create <word>` as a `kubectl-create-<word>` plugin, so what they
@@ -297,8 +298,10 @@ A constraint's `scope: {...}` (and a plan selector's `scope`) is matched against
   `scope: {set.replicaCount: 0}`. `--set-json`, `--set-string` and `--set-literal` land there too,
   merged in helm's order. A key set by `--set-file`, or left to a values file (`-f`) or
   `--reuse-values`, comes from a file nobody read, so a rule scoped on it escalates with
-  `set.<key>-unresolved: <id>`; a key `--set` gives outright is known, but only that exact key
-  (`--set safe-mode=x` leaves `set.safe_mode` unresolved). The chart's own defaults are not read either: `set.*` is what the
+  `set.<key>-unresolved: <id>`. Beside a values file or reused values every `set.*` key is
+  unresolved, the ones `--set` gives included, since a rule on `set.safe_mode` also meets the
+  file's `safe-mode`, a nested `a.b` meets a literal `a\.b`, and `set.safe` meets `no-safe`;
+  without them `--set` is all there is and decides. The chart's own defaults are not read either: `set.*` is what the
   command line sets.
 - **`actions: ["*"]`.** A per-intent constraint (or plan selector, where `actions` is already an
   "any of these" list) may include the literal string `"*"` in its `actions` set to mean "any action".
@@ -399,8 +402,9 @@ same: kubeconfig `context` and `cluster`, aws `region` and `profile`, gcloud `pr
 every level of a nested key) and a boolean's negated spelling (`no-verify-ssl: true` is
 `verify-ssl: false`), and an unresolved mark in `params.unresolved_scope` meets every spelling
 the key does (`*` stands for every key). A key marked unresolved is unresolved whatever value
-is recorded for it: the recorded value never decides, and the rule escalates. The one prefix
-mark, helm's `set.*`, stands for the `set.` keys the command line leaves to a values file.
+is recorded for it: the recorded value never decides, and the rule escalates. A prefix mark
+(`set.*` beside a helm values file, `variables.*` beside `kubectl set env --from` or `-`,
+`data.*`, `inputs.*`, ...) covers every key under it, recorded or not.
 
 **Typed values.** A flag's value is recorded by its type (`params.value_types`): a duration
 in seconds (`--timeout 5m` and `--timeout 300s` are both `300`), an integer as Go reads it

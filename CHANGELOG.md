@@ -22,13 +22,13 @@ Gaps found by a replay of recorded agent kubectl commands, and by review of the 
   (`params.variables_removed`). Setting and removing one name, or a name kubectl does not accept,
   is refused. `set env --from secret/x` is also a `get` of that secret (not with `--local`,
   where kubectl takes it from the files), and `--list --resolve` (both; `--resolve` alone reads
-  nothing) a
-  `get` of `secret/*` and `configmap/*` (marked); these reads are never a rehearsal, since kubectl
-  makes them whatever `--dry-run` says. The variables `--from` or `-` (standard input) add are
-  unresolved (`variables.*`), but a name the command line sets before kubectl could read another
-  is known. `set selector`, `set serviceaccount` and `set subject` stay refused. The server-side
-  compiler lists both in client parity; a rule naming them is not compiled (reported
-  `not-enforced`).
+  nothing) a `get` of `secret/*` and `configmap/*` (marked); these reads are never a rehearsal,
+  since kubectl makes them whatever `--dry-run` says. With `--from` or `-` (standard input)
+  every `variables.*` key is unresolved, so a rule scoped on one escalates whatever the command
+  line sets beside them. `set env --list` (with or without assignments) is a `get` of the
+  workload, not a `set-env`: kubectl prints and returns before any patch. `set selector`,
+  `set serviceaccount` and `set subject` stay refused. The server-side compiler lists both in
+  client parity; a rule naming them is not compiled (reported `not-enforced`).
 - gh's own command aliases are read as their command: `cs` (codespace), `at` (attestation),
   `ext` and `extensions` (extension), `rs` (ruleset), `skill` / `skills`, `agent`, `agents` and
   `agent-tasks` (agent-task), `a11y` (accessibility).
@@ -68,11 +68,26 @@ Gaps found by a replay of recorded agent kubectl commands, and by review of the 
   (`git svn`) are read as git commands. Any git command with `--exec-path=<dir>` (or an inline
   `GIT_EXEC_PATH=<dir>`) escalates the same way, since git then runs its programs (a command not
   built in, the remote helper of a push or fetch) from `<dir>`.
-- A scope key a command leaves to a file, a config map or standard input except where the command
-  line sets it outright (helm `--set` beside `-f`, kubectl `set env` beside `--from` or `-`) was
-  taken as known when a key spelled with `-` for `_` was set: `SAFE-MODE=normal` made a rule on
-  `variables.SAFE_MODE` decide on the recorded value, though the source may set `SAFE_MODE`.
-  Only the exact key set (case, `-` and `_` as written) is known now; any other escalates.
+- helm `--set` beside a values file (`-f`) or reused values: a key `--set` gave was taken as known
+  (`unresolved_except_recorded`), but scope matching also meets near spellings and paths the
+  file may set (`safe-mode` for `safe_mode`, a nested `a.b` for a literal `a\.b`, `no-safe` for
+  `safe`), so a rule on `set.safe_mode: debug` could ALLOW `-f v.yaml --set safe_mode=normal`
+  while the file set `safe-mode: debug`. Every `set.*` key is now unresolved beside a values
+  file or reused values, so a rule scoped on `set.*` escalates there; without them `--set`
+  decides as before. The exemption mechanism is removed.
+
+### Known gaps (pre-existing, not addressed here)
+
+- git configuration and options that select a helper program (`-c core.sshCommand=…`,
+  `core.hooksPath`, `core.fsmonitor`, `credential.helper`, `protocol.ext.allow`,
+  `--upload-pack`, `--receive-pack`, `git diff --ext-diff`) leave an ordinary git intent; the
+  agent hook covers some of them separately.
+- git and gh environment variables whose value is a program (`GIT_SSH`, `GIT_SSH_COMMAND`,
+  `GIT_EXTERNAL_DIFF`, `GH_BROWSER`, `GH_PAGER`) are not classified by the gate itself.
+- `GIT_EXEC_PATH` exported earlier in a shell line (rather than given inline before git) is not
+  followed.
+- `helm install|upgrade --dry-run=server` can read cluster objects, secrets included, through a
+  chart's `lookup`; that read is not modelled.
 
 ## [1.4.0] — 2026-11-08
 
