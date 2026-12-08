@@ -212,48 +212,66 @@ run a program or load code it names escalates the same way (`unknown-target`, ev
 the command, never a rehearsal; a rule that blocks still blocks), whatever the command:
 
 - git `--exec-path=<dir>`, and any `-c <key>=<value>`, `--config-env <key>=<var>`, `clone
-  -c`/`--config`, `GIT_CONFIG_COUNT` pair or `git config` write (`<key> <value>`, `set`,
-  `--add`, `--replace-all`, `--edit`) whose key is not on the harmless list. The list is an
-  allowlist (`parser._GIT_HARMLESS_CONFIG`): identity (`user.name`, `user.email`, ...),
-  display (`color.*`, `advice.*`, `core.quotepath`, `log.date`, ...), line endings, signing on
-  or off, `init.defaultBranch`, `safe.directory`, the settings the push and rebase parsers read
-  (`push.followTags`, `rebase.updateRefs`, `remote.<name>.push`, `remote.<name>.mirror`),
-  `remote.<name>.url` and `submodule.<name>.url` unless the URL is `<transport>::…`, and
-  `credential.helper` naming `store`, `cache` or `osxkeychain`. Every other key escalates,
-  `core.sshCommand`, `core.hooksPath`, `core.fsmonitor`, `credential.helper=/path`,
-  `protocol.ext.allow`, `url.<base>.insteadOf`, `include.path` and `http.extraHeader` among
+  -c`/`--config`, `GIT_CONFIG_COUNT` pair or `git config` write whose key is not on the
+  harmless list. The list is an allowlist (`parser._GIT_HARMLESS_CONFIG`): identity
+  (`user.name`, `user.email`, ...), display (`color.*`, `advice.<key>`, `core.quotepath`,
+  `log.date`, ...), line endings, signing on or off, `init.defaultBranch`, `safe.directory`,
+  the settings the push and rebase parsers read (`push.followTags`, `rebase.updateRefs`,
+  `remote.<name>.push`, `remote.<name>.mirror`), `protocol.version` of `0`, `1` or `2`,
+  `http.sslVerify` on (off escalates), `remote.<name>.url`, `submodule.<name>.url` and
+  `url.<base>.insteadOf` unless the URL goes to a remote helper, and `credential.helper` whose
+  whole value is `store`, `cache`, `osxkeychain`, `cache --timeout=<digits>` or empty. Every
+  other key escalates, `core.sshCommand`, `core.hooksPath`, `core.fsmonitor`,
+  `credential.helper=/path`, `protocol.ext.allow`, `include.path` and `http.extraHeader` among
   them. Section and key names are compared without case, a subsection with it, as git does.
+  `git config` is read as its parse-options reads it: an option that takes a value
+  (`--comment`, `--file`, `--type`, ...) consumes it, and an option the reader does not know,
+  two modes or the wrong number of words escalate. `set`, a legacy set, `--add` and
+  `--replace-all` are checked; `edit` and `rename-section` (which could move a harmless key
+  into a section where it runs a program) always escalate, as does a write with `--file` to
+  any file but `.gitmodules`; reads and removals do not.
 - git options that name a program: `--upload-pack` (`clone -u`), `--receive-pack`, `--exec`,
   `clone`/`init --template`, `difftool -x`, `rebase -x`/`--exec`, `grep -O<pager>`, `send-email
   --sendmail-cmd`/`--to-cmd`/`--cc-cmd`/`--header-cmd`/`--smtp-server=<path>`, `instaweb
   --httpd`/`--browser`, `filter-repo --*-callback`; the commands `bisect run`, `submodule
   foreach` (not `foreach git pull` and other git commands that read or sync), `hook run`,
-  `filter-branch` and `for-each-repo`; and a `<transport>::<address>` remote.
-- environment variables, inline, after `env`, or exported earlier on the same line: for git
-  and gh `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_PAGER`, `PAGER`, `MANPAGER`, `GIT_EDITOR`,
+  `filter-branch` and `for-each-repo`; and a remote git hands to a helper program:
+  `<transport>::<address>` (the transport may start with a digit) or a `scheme://` URL whose
+  scheme is not `file`, `git`, `ssh`, `git+ssh`, `ssh+git`, `http`, `https`, `ftp` or `ftps`.
+- environment variables, inline, after `env` or `sudo`, or exported earlier on the same line:
+  for git and gh `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_PAGER`, `PAGER`, `MANPAGER`, `GIT_EDITOR`,
   `GIT_SEQUENCE_EDITOR`, `EDITOR`, `VISUAL`, `GIT_MAN_VIEWER`, `GIT_EXTERNAL_DIFF`,
   `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_PROXY_COMMAND`, `GIT_EXEC_PATH`, `GIT_TEMPLATE_DIR`,
   `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG`,
   `GIT_ALLOW_PROTOCOL` (with a transport git does not have built in); for gh also
   `GH_BROWSER`, `BROWSER`, `GH_PAGER`, `GH_EDITOR`, `GH_CONFIG_DIR` and `GH_PATH`; for kubectl
-  `KUBECTL_EXTERNAL_DIFF`, `KUBE_EDITOR` and `EDITOR`.
+  `KUBECTL_EXTERNAL_DIFF`, `KUBE_EDITOR` and `EDITOR`. For all three, the variables that make
+  a pager or editor, or the tool itself, load code (`shell._COMPANION_ENV`): `VIMINIT`,
+  `EXINIT`, `NEXINIT`, `MYVIMRC`, `MYGVIMRC`, `GVIMINIT`, `VIM`, `VIMRUNTIME`,
+  `NVIM_APPNAME`, the `LESSOPEN`, `LESSCLOSE`, `LESSEDIT` and `LESSKEY*` family, `HOME`, the
+  `XDG_CONFIG_*` and `XDG_DATA_*` directories and `PATH`; `LESS` unless it is only less's
+  switch letters that take no value (`LESS=FRX` is fine), and `MORE` likewise.
 
-A program setting keeps its verdict with a harmless value (`parser.HARMLESS_PROGRAMS`): a pager
-`cat`, `less`, `more` or empty; an editor `true`, `:`, `vi`, `vim`, `nvim`, `nano`, `emacs` or
-empty; ssh `ssh`; kubectl's diff `diff`; git's man viewer `man`; a config file `/dev/null`;
-`pager.<cmd>` as a boolean. A path, a command with arguments (`less -R`) or any other name
-escalates. `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `git -C` and `--git-dir` do not: a
-repository's own configuration and hooks are outside the gate's view for every repository.
-So is a variable set in an earlier, separate command, and a program a configuration file
-names.
+A program setting keeps its verdict with a harmless value (`parser.HARMLESS_PROGRAMS`),
+compared whole: a pager `cat`, `less`, `more` or empty; an editor `true`, `:`, `vi`, `vim`,
+`nvim`, `nano` or empty; `GIT_SSH` `ssh`; `GIT_SSH_COMMAND` and `core.sshCommand` `ssh` with
+only `-i <path>`, `-p <digits>`, `-o IdentitiesOnly=yes|no` and `-o
+StrictHostKeyChecking=yes|accept-new`; kubectl's diff `diff`; git's man viewer `man`; a config
+file `/dev/null`; `pager.<cmd>` as a boolean. A path, a command with other arguments (`less
+-R`), shell syntax or any other name escalates. `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`,
+`git -C` and `--git-dir` do not: a repository's own configuration and hooks are outside the
+gate's view for every repository. So is a variable set in an earlier, separate command, and a
+program a configuration file names.
 
 `helm install|upgrade|template --dry-run=server` renders the chart with a live `lookup` (helm
-3.21: the dry run still talks to the cluster), which can get or list any object the
-credentials read, secrets included, in any namespace. Besides the release change (a rehearsal)
-it is one kubernetes `get` on `*/*` with `all_namespaces`, never a rehearsal: a rule on reads of
-any kind (`secret/*`, `configmap/*`) escalates with `target-unresolved`, since the chart is not
-read, and a rule on `*` decides. A client-side dry run and `helm template` (also with
-`--validate`) read nothing.
+3.21 and 4.3: a server dry run talks to the cluster), and so does `helm template --validate`
+on helm 4.3 (helm 3 keeps it client-side; the line does not say which helm runs). `lookup` can
+get or list any object the credentials read, secrets included, in any namespace. Besides the
+release change (a rehearsal) such a command is one kubernetes `get` on `*/*` with
+`all_namespaces`, never a rehearsal: a rule on reads of any kind (`secret/*`, `configmap/*`)
+escalates with `target-unresolved`, since the chart is not read, and a rule on `*` decides.
+The mode is the value the parse gives the last `--dry-run`. A client-side dry run and `helm
+template` without `--validate` read nothing.
 
 `--as`, `--as-group` and `--as-uid` are recorded in `params.impersonate`, and each impersonated
 identity also becomes an intent of its own, `impersonate` on `user/<name>`, `group/<name>` or

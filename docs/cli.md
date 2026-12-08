@@ -358,11 +358,12 @@ escalates (exit 2, `unknown-target`) unless a rule blocks it. gh's own command a
 `gh ext`, ...) are read as their command. Any git, gh or kubectl command whose line names a
 program the tool runs escalates the same way: a git `-c` setting off the harmless list (`-c core.sshCommand=…`,
 `-c core.hooksPath=…`; `-c user.name=…`, `-c color.ui=false` and `-c core.pager=cat` are
-fine), an option such as `--upload-pack` or `rebase --exec`, `bisect run`, a `<transport>::`
-remote, a `git config` write of such a setting, or a variable such as `GIT_SSH`, `GH_BROWSER`
-or `KUBE_EDITOR` given inline, after `env`, or exported earlier on the same line (`export
-GIT_SSH=…; git push`). The lists and the harmless values (`GIT_PAGER=cat`, `EDITOR=vim`) are in
-[constraints](constraints.md). A variable set in an earlier, separate command is not in the
+fine), an option such as `--upload-pack` or `rebase --exec`, `bisect run`, a remote git hands
+to a helper program (`ext::…`, `hg://…`), a `git config` write of such a setting, or a variable
+such as `GIT_SSH`, `GH_BROWSER`, `KUBE_EDITOR`, `VIMINIT` or `LESSOPEN` given inline, after
+`env`, or exported earlier on the same line (`export GIT_SSH=…; git push`). The lists and the
+harmless values, each compared whole (`GIT_PAGER=cat`, `EDITOR=vim`, `LESS=FRX`,
+`GIT_SSH_COMMAND='ssh -i key -o IdentitiesOnly=yes'`), are in [constraints](constraints.md). A variable set in an earlier, separate command is not in the
 gate's view.
 
 kubectl, helm, flux and argocd flags, and those of the gh commands that change something: each
@@ -463,8 +464,10 @@ to print it) is a read, not a rehearsal. `helm install|upgrade|template --dry-ru
 renders the chart with a live `lookup`, which can read any object (secrets included) in any
 namespace: besides the release change, still a rehearsal, it is a kubernetes `get` on `*/*` in
 every namespace that a rule on any kind's reads escalates (`target-unresolved`) and a rule on
-`*` decides. A bare `--dry-run`, `=client`, and `helm template` with or without `--validate`
-read nothing. A command whose line names a program the tool runs (`git push -n
+`*` decides. `helm template --validate` is read the same way, since helm 4.3 turns it into a
+server dry run (helm 3 does not, and the line does not say which helm runs). The mode is the
+value the parse gives the last `--dry-run`, so a word another flag takes is not one. A bare
+`--dry-run`, `=client`, and `helm template` without `--validate` read nothing. A command whose line names a program the tool runs (`git push -n
 --receive-pack=…`, `GIT_SSH_COMMAND=… git push -n`) is never a rehearsal either: it escalates
 (`unknown-target`), since the program runs whatever `--dry-run` says.
 
