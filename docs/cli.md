@@ -355,15 +355,21 @@ aliases or plugins. A kubectl word that is not one of its commands (`kubectl rol
 gcloud command or aws service is. A git or gh word that is not one of theirs (`git co`, `git
 lfs`, `gh co`, a gh extension, `gh extension exec <name>`) parses to one intent that always
 escalates (exit 2, `unknown-target`) unless a rule blocks it. gh's own command aliases (`gh cs`,
-`gh ext`, ...) are read as their command. Any git, gh or kubectl command whose line names a
-program the tool runs escalates the same way: a git `-c` setting off the harmless list (`-c core.sshCommand=…`,
+`gh ext`, ...) are read as their command. Any git, gh, kubectl or helm command whose line
+names a program, plugin, helper URL or program-selecting setting escalates the same way (`gh
+repo clone … -- --template=…`, `gh config set editor /tmp/x`, `kubectl config set-credentials
+… --exec-command=…`, `kubectl kustomize --enable-helm`, `helm … --post-renderer …`, `helm pull
+x://chart`, `git merge -s custom`): a git `-c` setting off the harmless list (`-c core.sshCommand=…`,
 `-c core.hooksPath=…`; `-c user.name=…`, `-c color.ui=false` and `-c core.pager=cat` are
 fine), an option such as `--upload-pack` or `rebase --exec`, `bisect run`, a remote git hands
 to a helper program (`ext::…`, `hg://…`), a `git config` write of such a setting, or a variable
 such as `GIT_SSH`, `GH_BROWSER`, `KUBE_EDITOR`, `VIMINIT` or `LESSOPEN` given inline, after
 `env`, or exported earlier on the same line (`export GIT_SSH=…; git push`). The lists and the
 harmless values, each compared whole (`GIT_PAGER=cat`, `EDITOR=vim`, `LESS=FRX`,
-`GIT_SSH_COMMAND='ssh -i key -o IdentitiesOnly=yes'`), are in [constraints](constraints.md). A variable set in an earlier, separate command is not in the
+`GIT_SSH_COMMAND='ssh -i key -o IdentitiesOnly=yes'`), are in [constraints](constraints.md).
+The environment is checked by a named list (loader, interpreter and OpenSSL variables, PATH,
+HOME and the tools' own), which is not exhaustive: a hardened deployment runs the agent with a
+fixed environment. A variable set in an earlier, separate command is not in the
 gate's view.
 
 kubectl, helm, flux and argocd flags, and those of the gh commands that change something: each
