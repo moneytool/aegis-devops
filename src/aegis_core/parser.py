@@ -113,6 +113,7 @@ checked) and ``metadata["type_name"]`` — the module-stripped
 address and the short form to try against ``resource_pattern``.
 """
 
+import copy
 import csv
 import hashlib
 import io
@@ -1392,6 +1393,19 @@ def _bare_flag(tokens: list[str], i: int) -> bool:
 _KUBECTL_SUBCOMMAND_VERBS = frozenset({"create", "set", "rollout", "config", "auth",
                                        "certificate", "top", "apply", "plugin"})
 
+# kubectl 1.36's own commands (`kubectl --help`, with the hidden `options`).
+_KUBECTL_COMMANDS = frozenset({
+    "create", "expose", "run", "set", "explain", "get", "edit", "delete", "rollout",
+    "scale", "autoscale", "certificate", "cluster-info", "top", "cordon", "uncordon",
+    "drain", "taint", "describe", "logs", "attach", "exec", "port-forward", "proxy",
+    "cp", "auth", "debug", "events", "diff", "apply", "patch", "replace", "wait",
+    "kustomize", "label", "annotate", "completion", "api-resources", "api-versions",
+    "config", "kuberc", "plugin", "version", "options",
+})
+
+# The `kubectl set` subcommands the parser reads, each its own action (set-image, ...).
+_KUBECTL_SET_SUBCOMMANDS = frozenset({"image", "resources", "env"})
+
 
 def _parse_flags(
     tokens: list[str], *, verb: str | None = None, raw_copy_to: list[str] | None = None,
@@ -1528,6 +1542,14 @@ def _parse_flags(
                 # Only a spelling kubectl reads as false turns the Service off. It
                 # refuses a word like "no", so reading that as on creates nothing.
                 params[key] = val not in _GO_FALSE_WORDS
+            elif ((key == "containers" and letters_command in ("set env", "set resources"))
+                  or (key == "prefix" and letters_command == "set env")):
+                # a boolean on other commands (top pod --containers), a string here: the
+                # containers to change (a glob, "*" by default) and set env's name prefix
+                if val is None:
+                    i += 1
+                    val = _value_at(tokens, i, tok)
+                params[key] = val
             elif ((key in _KNOWN_BOOL_FLAGS and not (key == "command" and verb == "kuberc"))
                   or (key == "raw" and verb == "config")):
                 params[key] = _bool_param(val)
@@ -1787,6 +1809,7 @@ def _from_kubectl_multi(argv: list[str]) -> list[InfrastructureIntent]:
     # subcommand ("kubectl rollout --as admin restart x"), so those are
     # consumed the same way as leading ones and kept for the flag walker.
     subverb = None
+    set_subverb = None
     if verb in ("rollout", "set"):
         if not after_verb:
             raise ValueError(f"kubectl {verb} requires a subcommand: {argv!r}")
@@ -1799,9 +1822,11 @@ def _from_kubectl_multi(argv: list[str]) -> list[InfrastructureIntent]:
         )
         subverb, after_verb = sub_rest[0], between + sub_rest[1:]
         if verb == "set":
-            if subverb != "image":
+            # selector, serviceaccount and subject stay refused: they change what a
+            # Service selects, which identity pods run as and who a binding grants
+            if subverb not in _KUBECTL_SET_SUBCOMMANDS:
                 raise ValueError(f"unsupported 'kubectl set' invocation: {argv!r}")
-            subverb = None
+            set_subverb, subverb = subverb, None
 
     # Global options are parsed by the same flag walker as post-verb flags,
     # so "-n prod delete x" and "delete x -n prod" produce identical intents.
@@ -1810,7 +1835,7 @@ def _from_kubectl_multi(argv: list[str]) -> list[InfrastructureIntent]:
     raw_copy_to: list[str] = []
     metadata, params, positional, manifests, command = _parse_flags(
         tokens, verb=verb, raw_copy_to=raw_copy_to,
-        command_name=f"{verb} {subverb}" if subverb else ("set image" if verb == "set"
+        command_name=f"{verb} {subverb}" if subverb else (f"set {set_subverb}" if verb == "set"
                                                           else None))
     # attach takes at most two words, and a second one after "--" is its NAME.
     attach_name_after_dash = (verb == "attach" and len(positional) == 1
@@ -1917,14 +1942,8 @@ def _from_kubectl_multi(argv: list[str]) -> list[InfrastructureIntent]:
         return _mark_open_targets(_make_intents(resources, verb, params, metadata),
                                   custom_kinds=True)
 
-    if verb == "set":  # "set image"
-        resource_tokens = [t for t in positional if not _is_pair_operand(t)]
-        kv_tokens = [t for t in positional if _is_pair_operand(t)]
-        resources = _expand_categories(_parse_resources(resource_tokens))
-        if not resources:
-            raise ValueError(f"could not find a target resource in: {argv!r}")
-        params["images"] = {k: v for k, _, v in (t.partition("=") for t in kv_tokens)}
-        return _mark_open_targets(_make_intents(resources, "set-image", params, metadata))
+    if verb == "set":
+        return _kubectl_set_intents(argv, set_subverb, positional, params, metadata)
 
     # get, describe, delete, scale, patch, cordon, drain, taint, expose, ...
     if verb == "taint":
@@ -1942,6 +1961,104 @@ def _from_kubectl_multi(argv: list[str]) -> list[InfrastructureIntent]:
         raise ValueError(f"could not find a target resource in: {argv!r}")
     return _kubectl_target_intents(verb, positional, _expand_categories(resources), params,
                                    metadata)
+
+
+def _kubectl_resource_list(flag: str, spec: str, argv: list[str]) -> dict[str, str]:
+    """``--limits`` / ``--requests`` of ``kubectl set resources`` as kubectl reads them
+    (populateResourceListV1): ``name=quantity`` pairs split on commas, the last of a name
+    counting. Each quantity is kept as written: ``512Mi`` and ``0.5Gi`` stay two values."""
+    out: dict[str, str] = {}
+    if spec == "":
+        return out
+    for statement in spec.split(","):
+        parts = statement.split("=")
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise ValueError(f"kubectl set resources: --{flag} {statement!r} is not "
+                             f"<resource>=<quantity>: {argv!r}")
+        out[parts[0]] = parts[1]
+    return out
+
+
+def _kubectl_set_intents(
+    argv: list[str], subverb: str | None, positional: list[str], params: dict[str, Any],
+    metadata: dict[str, Any],
+) -> list[InfrastructureIntent]:
+    """``kubectl set image|resources|env``: one ``set-<subverb>`` intent per workload it
+    changes, in the namespace kubectl uses. What it sets is in params, for a rule's scope:
+    ``images`` (container: image), ``limits`` and ``requests`` (resource: quantity, as
+    written), ``variables`` (name: value) and ``variables_removed``.
+
+    ``set env --from secret/x`` reads that secret or config map (a ``get`` intent on it), and
+    ``--resolve`` reads the ones the workload refers to (``get`` on ``secret/*`` and
+    ``configmap/*``, marked). The variables ``--from`` or ``-`` (standard input) add are
+    only known when kubectl runs: ``variables`` is unresolved."""
+    if subverb == "env":
+        # SplitEnvironmentFromResources: the resources first, then the KEY=VALUE and KEY-
+        # words (and "-", standard input); a resource after them is refused
+        resource_tokens: list[str] = []
+        env_tokens: list[str] = []
+        for token in positional:
+            if "=" in token or token.endswith("-"):
+                env_tokens.append(token)
+            elif env_tokens:
+                raise ValueError(f"kubectl set env: all resources must be specified before "
+                                 f"environment changes: {argv!r}")
+            else:
+                resource_tokens.append(token)
+    else:
+        resource_tokens = [t for t in positional if not _is_pair_operand(t)]
+        env_tokens = [t for t in positional if _is_pair_operand(t)]
+    resources = _expand_categories(_parse_resources(resource_tokens))
+    if not resources:
+        raise ValueError(f"could not find a target resource in: {argv!r}")
+
+    if subverb == "image":
+        params["images"] = {k: v for k, _, v in (t.partition("=") for t in env_tokens)}
+        return _mark_open_targets(_make_intents(resources, "set-image", params, metadata))
+
+    if subverb == "resources":
+        if env_tokens:
+            raise ValueError(f"kubectl set resources takes no KEY=VALUE words: {argv!r}")
+        for flag in ("limits", "requests"):
+            if isinstance(params.get(flag), str):
+                params[flag] = _kubectl_resource_list(flag, params[flag], argv)
+        return _mark_open_targets(_make_intents(resources, "set-resources", params, metadata))
+
+    # set env: -e/--env and the words, in that order (ParseEnv), the last of a name counting
+    given = params.get("env")
+    specs = [*(given if isinstance(given, list) else [given] if isinstance(given, str)
+               else []), *env_tokens]
+    variables: dict[str, str] = {}
+    removed: list[str] = []
+    for spec in specs:
+        if spec == "-":
+            _mark_unresolved(params, "variables")
+            _mark_unresolved(params, "variables.*")
+        elif "=" in spec:
+            name, _, value = spec.partition("=")
+            variables[name] = value
+        elif spec.endswith("-"):
+            removed.append(spec[:-1])
+        else:
+            raise ValueError(f"kubectl set env: {spec!r} is not KEY=VALUE or KEY-: {argv!r}")
+    reads: list[str] = []
+    source = params.get("from")
+    if isinstance(source, str):
+        reads.extend(_parse_resources([source]))
+    if params.get("resolve") is True:
+        reads.extend(["secret/*", "configmap/*"])
+    read_params = copy.deepcopy(params)
+    if isinstance(source, str):
+        # every key of the secret or config map becomes a variable
+        _mark_unresolved(params, "variables")
+        _mark_unresolved(params, "variables.*")
+    params["variables"] = variables
+    if removed:
+        params["variables_removed"] = removed
+    intents = _mark_open_targets(_make_intents(resources, "set-env", params, metadata))
+    intents.extend(_mark_open_targets(_make_intents(list(dict.fromkeys(reads)), "get",
+                                                    read_params, metadata)))
+    return intents
 
 
 def _kubectl_target_intents(
@@ -8646,14 +8763,7 @@ _INFO_BARE_VERSION_TOOLS = {"git", "az", "gcloud", "prisma", "flyway", "rails"}
 # command (plugins, extensions and aliases receive the flag themselves).
 # None: any first word, the tool handles --help before running anything.
 _INFO_VERB_HELP_BUILTINS: dict[str, frozenset[str] | None] = {
-    "kubectl": frozenset({
-        "create", "expose", "run", "set", "explain", "get", "edit", "delete", "rollout",
-        "scale", "autoscale", "certificate", "cluster-info", "top", "cordon", "uncordon",
-        "drain", "taint", "describe", "logs", "attach", "exec", "port-forward", "proxy",
-        "cp", "auth", "debug", "events", "diff", "apply", "patch", "replace", "wait",
-        "kustomize", "label", "annotate", "completion", "api-resources", "api-versions",
-        "config", "kuberc", "plugin", "version", "options",
-    }),
+    "kubectl": _KUBECTL_COMMANDS,
     "helm": frozenset({
         "completion", "create", "dependency", "env", "get", "history", "install", "lint",
         "list", "package", "plugin", "pull", "push", "registry", "repo", "rollback",

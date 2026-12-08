@@ -52,6 +52,128 @@ def _check(capsys, target: str, argv: list[str]) -> tuple[int, list[dict], str]:
     return code, [json.loads(line) for line in out.splitlines() if line.strip()], err
 
 
+# --- 1. kubectl set resources / set env ------------------------------------------------------
+
+
+def test_set_resources_is_an_update_of_the_named_workload():
+    [intent] = from_argv(shlex.split(
+        "kubectl set resources deployment/worker -n shop --limits=memory=128Mi"))
+    assert (intent.resource, intent.action, intent.provider) == (
+        "deployment/worker", "set-resources", "kubernetes")
+    assert intent.metadata["namespace"] == "shop"
+    assert intent.params["limits"] == {"memory": "128Mi"}
+
+
+def test_set_resources_reads_type_name_containers_and_every_quantity():
+    [intent] = from_argv(shlex.split(
+        "kubectl set resources deployment worker -n shop -c worker "
+        "--limits=cpu=200m,memory=512Mi --requests memory=256Mi"))
+    assert intent.resource == "deployment/worker"
+    assert intent.params["containers"] == "worker"
+    assert intent.params["limits"] == {"cpu": "200m", "memory": "512Mi"}
+    assert intent.params["requests"] == {"memory": "256Mi"}
+
+
+def test_set_env_is_an_update_with_its_variables():
+    [intent] = from_argv(shlex.split("kubectl set env deployment/api -n shop MODE=normal"))
+    assert (intent.resource, intent.action) == ("deployment/api", "set-env")
+    assert intent.metadata["namespace"] == "shop"
+    assert intent.params["variables"] == {"MODE": "normal"}
+
+
+def test_set_env_reads_dash_e_pairs_and_removals():
+    [intent] = from_argv(shlex.split(
+        "kubectl set env deployment/api -n shop -e DB_POOL=10 MODE=normal OLD-"))
+    assert intent.params["variables"] == {"DB_POOL": "10", "MODE": "normal"}
+    assert intent.params["variables_removed"] == ["OLD"]
+
+
+def test_set_env_from_a_secret_reads_it_and_leaves_the_variables_unknown():
+    intents = from_argv(shlex.split(
+        "kubectl set env deployment/api -n shop --from=secret/db --prefix=DB_"))
+    by_action = {i.action: i for i in intents}
+    assert by_action["set-env"].resource == "deployment/api"
+    assert {"variables", "variables.*"} <= set(by_action["set-env"].params["unresolved_scope"])
+    assert by_action["get"].resource == "secret/db"
+    assert by_action["get"].metadata["namespace"] == "shop"
+
+
+def test_set_env_list_resolve_reads_the_secrets_the_workload_names():
+    intents = from_argv(shlex.split("kubectl set env deployment/api -n shop --list --resolve"))
+    reads = {i.resource: i for i in intents if i.action == "get"}
+    assert set(reads) == {"secret/*", "configmap/*"}
+    assert all("resolved_at_runtime" in i.params for i in reads.values())
+
+
+def test_set_env_from_standard_input_leaves_the_variables_unknown():
+    [intent] = from_argv(["kubectl", "set", "env", "deployment/api", "-n", "shop", "-"])
+    assert "variables" in intent.params["unresolved_scope"]
+
+
+@pytest.mark.parametrize("command", [
+    "kubectl set selector service/web app=web",
+    "kubectl set serviceaccount deployment/web builder",
+    "kubectl set subject rolebinding/admin --user=agent",
+    "kubectl set frob deployment/web",
+    "kubectl set resources deployment/worker --limits=memory",
+    "kubectl set resources deployment/worker --limits=memory=1Gi=2",
+    "kubectl set env deployment/api MODE=x deployment/other",
+    "kubectl set env deployment/api --env=MODE",
+])
+def test_other_set_commands_and_malformed_ones_are_still_refused(command):
+    with pytest.raises(ValueError):
+        from_argv(shlex.split(command))
+
+
+@pytest.mark.parametrize("command,verdict", [
+    # a rule on every action in a namespace now decides these commands
+    ("kubectl set resources deployment/worker -n prod --limits=memory=128Mi", "BLOCK"),
+    ("kubectl set env deployment/api -n prod MODE=normal", "BLOCK"),
+    ("kubectl set resources deployment/worker -n shop --limits=memory=128Mi", "ALLOW"),
+    ("kubectl set env deployment/api -n shop MODE=normal", "ALLOW"),
+])
+def test_a_namespace_rule_on_updates_decides_set_commands(command, verdict):
+    rule = _rule("deployment/*", ["*"], {"namespace": "prod"})
+    assert _verdict([rule], command) == verdict
+
+
+@pytest.mark.parametrize("command,verdict", [
+    ("kubectl set resources deployment/worker -n shop --limits=memory=128Mi", "BLOCK"),
+    ("kubectl set resources deployment/worker -n shop --limits=cpu=1,memory=128Mi", "BLOCK"),
+    ("kubectl set resources deployment/worker -n shop --limits=memory=512Mi", "ALLOW"),
+    ("kubectl set resources deployment/worker -n shop --requests=memory=128Mi", "ALLOW"),
+])
+def test_a_limit_value_is_a_scope_a_rule_can_name(command, verdict):
+    """An exact (or glob) value, as written: there is no numeric comparison."""
+    rule = _rule("deployment/*", ["set-resources"], {"limits.memory": "128Mi"})
+    assert _verdict([rule], command) == verdict
+
+
+def test_a_variable_is_a_scope_a_rule_can_name():
+    rule = _rule("deployment/*", ["set-env"], {"variables.MODE": "debug"})
+    assert _verdict([rule], "kubectl set env deployment/api -n shop MODE=debug") == "BLOCK"
+    assert _verdict([rule], "kubectl set env deployment/api -n shop MODE=normal") == "ALLOW"
+    # --from adds variables only kubectl knows: the rule cannot be dismissed
+    assert _verdict([rule], "kubectl set env deployment/api -n shop --from=secret/x") \
+        == "ESCALATE"
+
+
+def test_a_rule_on_reading_secrets_holds_on_set_env_from():
+    rule = _rule("secret/*", ["get"])
+    assert _verdict([rule], "kubectl set env deployment/api -n shop --from=secret/db") \
+        == "BLOCK"
+    assert _verdict([rule], "kubectl set env deployment/api -n shop --list --resolve") \
+        == "BLOCK"
+    assert _verdict([rule], "kubectl set env deployment/api -n shop MODE=x") == "ALLOW"
+
+
+def test_set_resources_is_checked_end_to_end(capsys):
+    code, lines, err = _check(capsys, "command", [
+        "kubectl set resources deployment/worker -n shop --limits=memory=128Mi"])
+    assert code == 0, err
+    assert lines[0]["intent"]["action"] == "set-resources"
+
+
 # --- 2. argv mode: an element is one argument -----------------------------------------------
 
 REPLAY_ARGV = [
