@@ -20,7 +20,9 @@ Gaps found by a replay of recorded agent kubectl commands, and by review of the 
   `-e` first, then the words; the first assignment of a name counts; `--prefix` is put on every
   name set (`--prefix=APP_ MODE=debug` is `APP_MODE`) and not on a removal
   (`params.variables_removed`). Setting and removing one name, or a name kubectl does not accept,
-  is refused. `set env --from secret/x` is also a `get` of that secret, and `--list --resolve` a
+  is refused. `set env --from secret/x` is also a `get` of that secret (not with `--local`,
+  where kubectl takes it from the files), and `--list --resolve` (both; `--resolve` alone reads
+  nothing) a
   `get` of `secret/*` and `configmap/*` (marked); these reads are never a rehearsal, since kubectl
   makes them whatever `--dry-run` says. The variables `--from` or `-` (standard input) add are
   unresolved (`variables.*`), but a name the command line sets before kubectl could read another
@@ -33,13 +35,16 @@ Gaps found by a replay of recorded agent kubectl commands, and by review of the 
 
 ### Changed
 
-- `aegis check argv` (and `check <tool>`) read each argv element as one argument: `;`, `|`, `(`,
-  `<` or a newline inside an element, as in a JSON patch or a jsonpath filter, no longer makes the
-  argv a compound shell command (it was exit 64). Still exit 64: an element that is a control
-  operator or any bash redirection operator alone (`2<<`, `2<>`, `2>&-`, `{fd}>`, ...), one that
-  starts or ends with `;`, `&` or `|`, and command or process substitution (`$(`, a backtick,
-  `<(`, `>(`) anywhere. `sh -c`, `bash -c`, `env`, `xargs`, `sudo` and other wrappers stay refused
-  in argv mode (exit 65). `aegis check command` is unchanged.
+- `aegis check argv` (and `check <tool>`) read each argv element as one argument, as an exec
+  passes it: argv mode assumes the caller runs the argv without a shell (use `check command` for
+  a shell line). `;`, `|`, `&`, `(`, `<` or a newline inside an element, or punctuation at its
+  edge (a JSON patch, a jsonpath filter, `jsonpath={.metadata.name}|`, `MODE=debug&`), no
+  longer makes the argv a compound shell command (it was exit 64); `pods;` is a word. Still exit
+  64: an element that is entirely one of bash's control operators (newline included) or a
+  redirection operator (`2<<`, `2<>`, `2>&-`, `{fd}>`, ...), command substitution (`$(`, a
+  backtick) anywhere, and an element starting with process substitution (`<(`, `>(`).
+  `sh -c`, `bash -c`, `env`, `xargs`, `sudo` and other wrappers stay refused in argv mode (exit
+  65). `aegis check command` is unchanged.
 - `flux export` is a read a read rule decides, no longer a rehearsal: it reads the objects from
   the cluster to print them. With `--with-credentials` it is also a `get` of `secret/*`
   (provider `kubernetes`, marked), since it reads the secret each source names.
@@ -60,7 +65,14 @@ Gaps found by a replay of recorded agent kubectl commands, and by review of the 
   (`unknown-target`; the agent hook asks) unless a rule blocks them, and no flag among their words
   (a `--dry-run`) makes them a rehearsal. The extension is `extension/<name>`, action `exec`
   (`gh extension exec x` was `extension/exec`). git commands git ships but a build may leave out
-  (`git svn`) are read as git commands.
+  (`git svn`) are read as git commands. Any git command with `--exec-path=<dir>` (or an inline
+  `GIT_EXEC_PATH=<dir>`) escalates the same way, since git then runs its programs (a command not
+  built in, the remote helper of a push or fetch) from `<dir>`.
+- A scope key a command leaves to a file, a config map or standard input except where the command
+  line sets it outright (helm `--set` beside `-f`, kubectl `set env` beside `--from` or `-`) was
+  taken as known when a key spelled with `-` for `_` was set: `SAFE-MODE=normal` made a rule on
+  `variables.SAFE_MODE` decide on the recorded value, though the source may set `SAFE_MODE`.
+  Only the exact key set (case, `-` and `_` as written) is known now; any other escalates.
 
 ## [1.4.0] — 2026-11-08
 

@@ -422,12 +422,21 @@ running it is refused as a usage error (exit 64, `command rejected: <reason>`) â
 substitution (`$(â€¦)`, backticks), `$VAR` outside single quotes, process substitution,
 subshells, here-docs, `eval`/`exec`/`source`/`.`/`xargs`, and unbalanced quotes. Without the
 flag, `aegis check argv` and `aegis check <target>` read each argv element as one argument, as
-the program will get it: `;`, `|`, `(`, `<` or a newline inside an element (a JSON patch, a
-jsonpath filter) is text. What is still a usage error (exit 64) is what splitting a shell line on
-spaces leaves: an element that is a control operator or a bash redirection operator alone (`;`,
-`&&`, `|`, `>`, `2>&1`, `2<<`, `2<>`, `2>&-`, `{fd}>`), one that starts or ends with `;`, `&` or
-`|` (`pods;`), and command or process substitution (`$(`, a backtick, `<(`, `>(`) anywhere. A wrapper such as `sh -c`, `bash -c`, `env`, `xargs`, `sudo` or `timeout` is not
-a CLI the argv parsers read, so it is refused (exit 65); `aegis check command` unwraps them.
+the program will get it. **argv mode assumes the caller runs the argv without a shell** (exec,
+`subprocess` with a list): a caller that joins it into a shell line must use `aegis check
+command` instead. So `;`, `|`, `&`, `(`, `<` or a newline inside an element, and punctuation at
+its edge (`jsonpath={.metadata.name}|`, `MODE=debug&`, a JSON patch, a jsonpath filter), is
+text, and `kubectl get pods; kubectl delete node/w1` given as the words `pods;`, `kubectl`,
+`delete`, `node/w1` is one `kubectl get` with odd names, which is what an exec runs. Still a
+usage error (exit 64): an element that is, in its entirety (blanks around it aside), one of
+bash's control operators (`;`, `;;`, `;&`, `;;&`, `&`, `&&`, `|`, `||`, `|&`, `(`, `)`, a
+newline) or a redirection operator (`>`, `2>&1`, `2<<`, `2<>`, `2>&-`, `{fd}>`, `&>`, ...), which
+only a shell line cut on spaces produces; command substitution (`$(`, a backtick) anywhere; and
+an element starting with process substitution (`<(`, `>(`). A substitution in an argv means the
+caller expects a shell to expand it, so the argv checked would not be the command meant.
+Reserved words (`!`, `{`, `}`, `if`, ...) are words: they count only where a command starts. A
+wrapper such as `sh -c`, `bash -c`, `env`, `xargs`, `sudo` or `timeout` is not a CLI the argv
+parsers read, so it is refused (exit 65); `aegis check command` unwraps them.
 
 ## Dry runs
 

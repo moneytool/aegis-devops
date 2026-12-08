@@ -182,13 +182,15 @@ or on `"*"`, scoped to a namespace decides them. What they set is in params for 
 `0.5Gi` is not `512Mi`), and `variables` (name: value) with `variables_removed`, as kubectl
 sets them: `-e` values first, then the words, the first assignment of a name counting, and
 `--prefix` on every name set (`--prefix=APP_ MODE=debug` is `variables.APP_MODE`) but not on a
-removal. `set env --from secret/x` also reads that secret (a `get` intent on `secret/x`), and
-`--list --resolve` reads the secrets and config maps the workload refers to (`get` on `secret/*`
-and `configmap/*`, marked). Those reads are never a rehearsal: kubectl makes them whatever
+removal. `set env --from secret/x` also reads that secret (a `get` intent on `secret/x`;
+not with `--local`, where kubectl takes it from the `-f` files), and `--list --resolve` reads the
+secrets and config maps the workload refers to (`get` on `secret/*` and `configmap/*`, marked;
+`--resolve` without `--list` reads nothing, as in kubectl). Those reads are never a rehearsal: kubectl makes them whatever
 `--dry-run` says, so a rule on reading secrets holds on `--dry-run=client` too. The variables
 `--from` or `-` (standard input) add are unknown, so a rule on another `variables.<name>`
 escalates; a name the command line sets before kubectl could read standard input, and any name
-it sets with `--from`, keeps its value. `set selector`, `set serviceaccount` and `set subject`
+it sets with `--from`, keeps its value. Only that exact name: `SAFE-MODE=normal` says nothing of
+`SAFE_MODE`, so a rule on `variables.SAFE_MODE` still escalates. `set selector`, `set serviceaccount` and `set subject`
 are refused.
 
 kubectl runs a first word that is not one of its commands as a `kubectl-<word>` plugin from
@@ -201,7 +203,9 @@ be a shell command) or a `git-<word>` program (`git lfs`), and gh as an alias or
 (`gh extension exec <name>` too): valid commands whose behaviour is not in the argv. Each is one
 intent that always escalates (`unknown-target`; the agent hook asks) unless a rule blocks it:
 git `history/*` with the word as its action, gh `extension/<name>` with action `exec`. No flag
-among their words makes them a rehearsal. gh's own aliases (`cs`, `at`, `ext`, `rs`, ...) are
+among their words makes them a rehearsal. A git command with `--exec-path=<dir>` (or an inline
+`GIT_EXEC_PATH=<dir>`) escalates the same way, whatever the command, since git then runs its
+programs, the remote helper of a push included, from `<dir>`. gh's own aliases (`cs`, `at`, `ext`, `rs`, ...) are
 read as their command.
 
 `--as`, `--as-group` and `--as-uid` are recorded in `params.impersonate`, and each impersonated
@@ -293,7 +297,8 @@ A constraint's `scope: {...}` (and a plan selector's `scope`) is matched against
   `scope: {set.replicaCount: 0}`. `--set-json`, `--set-string` and `--set-literal` land there too,
   merged in helm's order. A key set by `--set-file`, or left to a values file (`-f`) or
   `--reuse-values`, comes from a file nobody read, so a rule scoped on it escalates with
-  `set.<key>-unresolved: <id>`. The chart's own defaults are not read either: `set.*` is what the
+  `set.<key>-unresolved: <id>`; a key `--set` gives outright is known, but only that exact key
+  (`--set safe-mode=x` leaves `set.safe_mode` unresolved). The chart's own defaults are not read either: `set.*` is what the
   command line sets.
 - **`actions: ["*"]`.** A per-intent constraint (or plan selector, where `actions` is already an
   "any of these" list) may include the literal string `"*"` in its `actions` set to mean "any action".
