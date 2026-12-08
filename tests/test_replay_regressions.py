@@ -212,11 +212,9 @@ def test_argv_mode_agrees_with_the_same_command_quoted_as_a_string(capsys, argv)
 @pytest.mark.parametrize("argv", [
     # what splitting a shell line on spaces leaves: still a usage error
     ["kubectl", "get", "pods", ";", "kubectl", "delete", "node/w1"],
-    ["kubectl", "get", "pods;", "kubectl", "delete", "node/w1"],
     ["kubectl", "get", "pods", "&&", "kubectl", "delete", "node/w1"],
     ["kubectl", "get", "pods", "||", "kubectl", "delete", "node/w1"],
     ["kubectl", "get", "pods", "|", "sh"],
-    ["kubectl", "get", "pods", "|sh"],
     ["kubectl", "get", "pods", "&"],
     ["kubectl", "get", "pods", "2>&1"],
     ["kubectl", "get", "pods", ">", "/tmp/out"],
@@ -224,7 +222,7 @@ def test_argv_mode_agrees_with_the_same_command_quoted_as_a_string(capsys, argv)
     ["kubectl", "delete", "node/`cat target`"],
     ["kubectl", "describe", "pod", "-n", "shop",
      "$(kubectl get pods -n shop -l app=api -o jsonpath='{.items[0].metadata.name}')"],
-    ["env", "A=1;", "kubectl", "delete", "ns", "prod"],
+    ["kubectl", "get", "pods", "<(kubectl", "delete", "node/w1)"],
 ], ids=lambda a: " ".join(a)[:60])
 def test_a_split_shell_line_is_still_a_usage_error(capsys, argv):
     code, _lines, err = _check(capsys, "argv", argv)
@@ -481,7 +479,7 @@ def test_git_commands_shipped_with_git_parse_as_git_commands(command):
 @pytest.mark.parametrize("token", [
     "2<<", "2<<<", "2<>", "2>&-", "2<&-", "<<-", "2<<-", ">|", "2>|", "&>", "&>>", "<&",
     ">&", "<&-", ">&-", "{fd}>", "{fd}>&-", "10>&2", ";;", ";&", ";;&", "|&",
-    "<(kubectl", ">(tee", "x<(cat",
+    "<(kubectl", ">(tee",
 ])
 def test_every_redirection_or_control_operator_alone_is_a_usage_error(capsys, token):
     code, _lines, err = _check(capsys, "argv", ["kubectl", "get", "pods", token, "x"])
@@ -514,3 +512,115 @@ def test_unknown_git_and_gh_words_escalate_end_to_end(capsys):
     assert code == 2 and lines[0]["decision"]["verdict"] == "ESCALATE"
     code, lines, _err = _check(capsys, "argv", ["gh", "extension", "exec", "nuke"])
     assert code == 2 and lines[0]["decision"]["verdict"] == "ESCALATE"
+
+
+# --- review round 2 ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("command,verdict", [
+    # SAFE-MODE and SAFE_MODE are two variables: recording one says nothing of the other,
+    # which standard input or the config map may set
+    ("kubectl set env deploy/api -n prod SAFE-MODE=normal -", "ESCALATE"),
+    ("kubectl set env deploy/api -n prod --from=configmap/c SAFE-MODE=normal", "ESCALATE"),
+    ("kubectl set env deploy/api -n prod --from=configmap/c safe_mode=debug", "ESCALATE"),
+    # the exact name set first is known
+    ("kubectl set env deploy/api -n prod --from=configmap/c SAFE_MODE=debug", "BLOCK"),
+    ("kubectl set env deploy/api -n prod SAFE_MODE=normal -", "ALLOW"),
+])
+def test_only_the_exact_recorded_variable_name_is_known(command, verdict):
+    rule = _rule("deployment/*", ["set-env"], {"variables.SAFE_MODE": "debug"})
+    assert _verdict([rule], command) == verdict
+
+
+@pytest.mark.parametrize("command,verdict", [
+    # helm --set beside a values file: only the exact key --set replaced is known
+    ("helm upgrade r ./c -n prod -f v.yaml --set safe-mode=x", "ESCALATE"),
+    ("helm upgrade r ./c -n prod -f v.yaml --set safe_mode=x", "ALLOW"),
+    ("helm upgrade r ./c -n prod -f v.yaml --set safe_mode=debug", "BLOCK"),
+])
+def test_helm_values_file_exemption_is_exact_too(command, verdict):
+    rule = _rule("release/*", ["update"], {"set.safe_mode": "debug"}, provider="helm")
+    assert _verdict([rule], command) == verdict
+
+
+@pytest.mark.parametrize("argv", [
+    # literal values with shell punctuation at an edge: the program gets them as they are
+    ["kubectl", "get", "pods", "-n", "shop", "-o", "jsonpath={.metadata.name}|"],
+    ["kubectl", "set", "env", "deploy/api", "-n", "shop", "MODE=debug&"],
+    ["kubectl", "annotate", "pod", "web", "-n", "shop", "note=a;"],
+    ["kubectl", "get", "pods", "-n", "shop", "-l", "app=web", "-o", "name", "--", "x;"],
+    ["kubectl", "get", "pods", "-n", "shop", "-o",
+     "jsonpath={.items[?(@.spec.replicas>(1))].metadata.name}"],
+], ids=lambda a: " ".join(a)[:60])
+def test_shell_punctuation_at_the_edge_of_an_argv_element_is_text(capsys, argv):
+    code, lines, err = _check(capsys, "argv", argv)
+    assert code != 64, err
+
+
+def test_a_split_line_glued_to_a_word_is_one_kubectl_command(capsys):
+    """argv mode assumes the caller runs the argv without a shell: `pods;` is a word, and
+    the words after it are more arguments of the same kubectl get, not a second command."""
+    for argv in (["kubectl", "get", "pods;", "kubectl", "delete", "node/w1"],
+                 ["kubectl", "get", "pods", "X", "kubectl", "delete", "node/w1"]):
+        intents = from_argv(argv)
+        assert {i.action for i in intents} == {"get"}
+        assert not any(i.action == "delete" for i in intents)
+        code, lines, err = _check(capsys, "argv", argv)
+        assert code == 0, err
+
+
+@pytest.mark.parametrize("token", [
+    "\n", "\n\n", " \n ", "\r\n", ";\n", " ; ", "\t&&\t", ";", "&", "&&", "|", "||", "|&",
+    ";;", ";&", ";;&", "(", ")",
+])
+def test_every_standalone_control_operator_is_a_usage_error(capsys, token):
+    code, _lines, err = _check(capsys, "argv", ["kubectl", "get", "pods", token, "kubectl",
+                                                "delete", "node/w1"])
+    assert code == 64, err
+
+
+@pytest.mark.parametrize("token", ["!", "{", "}", "[[", "]]", "if", "then", "done"])
+def test_reserved_words_alone_are_words(capsys, token):
+    """Reserved words count only where a command starts: after a control operator (itself
+    refused) or as argv[0] (not a CLI Aegis reads). Elsewhere bash passes them as words."""
+    code, _lines, err = _check(capsys, "argv", ["kubectl", "get", "pods", "-n", "shop", token])
+    assert code != 64, err
+
+
+def test_resolve_without_list_reads_nothing():
+    """kubectl resolves references only when it lists (set_env.go: o.Resolve inside o.List)."""
+    command = "kubectl set env deploy/api -n prod MODE=normal --resolve --dry-run=client"
+    assert not [i for i in from_argv(shlex.split(command)) if i.action == "get"]
+    assert _verdict([SECRET_READ], command) == "ALLOW"
+    listed = "kubectl set env deploy/api -n prod --list --resolve"
+    assert _verdict([SECRET_READ], listed) == "BLOCK"
+
+
+def test_from_with_local_reads_no_secret():
+    """With --local kubectl builds --from from the files only (no ResourceTypeOrNameArgs)."""
+    command = "kubectl set env deploy/api -n prod --local --from=secret/db -o yaml"
+    reads = [i for i in from_argv(shlex.split(command)) if i.action == "get"]
+    assert not reads
+
+
+@pytest.mark.parametrize("command", [
+    "git --exec-path=/tmp/x push origin main", "git --exec-path=/tmp/x status",
+    "git --exec-path=/tmp/x push -n origin main", "git --exec-path=/tmp/x submodule update",
+])
+def test_git_with_an_exec_path_escalates(command):
+    """git --exec-path=<dir> runs its programs (git-remote-https for a push, a non-builtin
+    command, helpers) from <dir>: anything may run, so a human decides."""
+    intents = from_argv(shlex.split(command))
+    assert all(i.params.get("unknown_target") is True for i in intents)
+    assert not any(i.params.get("dry_run") for i in intents)
+    assert _verdict([], command) == "ESCALATE"
+
+
+@pytest.mark.parametrize("command", [
+    "GIT_EXEC_PATH=/tmp/x git push origin main", "GIT_EXEC_PATH=/tmp/x git push -n origin main",
+    "env GIT_EXEC_PATH=/tmp/x git status",
+])
+def test_git_with_an_exec_path_from_the_environment_escalates(capsys, command):
+    code, lines, err = _check(capsys, "command", [command])
+    assert code == 2, err
+    assert {x["decision"]["verdict"] for x in lines if "decision" in x} == {"ESCALATE"}

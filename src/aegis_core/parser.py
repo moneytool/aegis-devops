@@ -2087,9 +2087,11 @@ def _kubectl_set_intents(
             uncertain.remove(name)
     reads: list[str] = []
     source = params.get("from")
-    if isinstance(source, str):
+    if isinstance(source, str) and params.get("local") is not True:
+        # with --local kubectl builds --from from the -f files only, and reads nothing
         reads.extend(_parse_resources([source]))
-    if params.get("resolve") is True:
+    if params.get("resolve") is True and params.get("list") is True:
+        # references are resolved only when kubectl lists (o.Resolve inside o.List)
         reads.extend(["secret/*", "configmap/*"])
     # kubectl reads them whatever --dry-run says (it fetches --from before building the
     # patch, and --list prints before any patch): the reads are never a rehearsal
@@ -7487,6 +7489,23 @@ def _git_push_tag(name: str, refspec: str | None, action: str, params: dict[str,
 
 
 def from_git_multi(argv: list[str]) -> list[InfrastructureIntent]:
+    """:func:`_from_git_multi`, and with ``--exec-path=<dir>`` before the command every
+    intent always escalates (``unknown_target``, never a rehearsal): git then runs its
+    programs from ``<dir>`` (a command that is not built in, the remote helper a push or
+    fetch starts, other helpers), so what runs is not in the argv. A bare ``--exec-path``
+    only prints the path."""
+    intents = _from_git_multi(argv)
+    leading, _rest = _split_leading_globals(
+        argv[1:], value_flags=_GIT_GLOBAL_VALUE_FLAGS, bool_flags=_GIT_GLOBAL_BOOL_FLAGS,
+        tool="git")
+    if any(t.startswith("--exec-path=") for t in leading):
+        for intent in intents:
+            intent.params.pop("dry_run", None)
+            intent.params["unknown_target"] = True
+    return intents
+
+
+def _from_git_multi(argv: list[str]) -> list[InfrastructureIntent]:
     """Parses a ``git`` invocation. Only remote-affecting or history-rewriting
     commands produce non-read intents; local reads are ``read``, e.g.:
 

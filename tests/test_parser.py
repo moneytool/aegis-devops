@@ -1372,7 +1372,7 @@ GLOBAL_FLAG_PLACEMENTS = [
         from_argv,
         ["git", "-C", "/repo", "-c", "core.pager=cat", "--git-dir=/repo/.git",
          "--work-tree", "/repo", "--no-pager", "-p", "--no-optional-locks",
-         "--exec-path=/usr/lib/git", "push", "-f", "origin", "main"],
+         "push", "-f", "origin", "main"],  # --exec-path=<dir> escalates (own test)
         ["git", "push", "-f", "origin", "main"],
     ),
     (

@@ -510,6 +510,20 @@ def _dig_paths(mapping: dict[str, Any], key: str) -> list[Any]:
     return values
 
 
+def _dig_exact(mapping: dict[str, Any], key: str) -> bool:
+    """Whether ``key`` reaches a value in ``mapping`` written exactly as the rule writes it:
+    every level compared as is (case, ``-`` and ``_`` included; no negated spelling), a
+    level's key may hold dots (``variables.A.B`` -> ``mapping["variables"]["A.B"]``). For a
+    "known because recorded" exemption, where a near spelling is another, unknown key."""
+    if key in mapping:
+        return True
+    for name, inner in mapping.items():
+        if (isinstance(name, str) and isinstance(inner, dict)
+                and key.startswith(name + ".") and _dig_exact(inner, key[len(name) + 1:])):
+            return True
+    return False
+
+
 def _key_spellings(key: str) -> list[tuple[str, bool]]:
     """The spellings of one scope key, with whether the value is the negation: the key
     and a boolean's other side (``no-verify-ssl`` is ``verify-ssl`` negated,
@@ -943,8 +957,11 @@ def param_unresolved(key: str, intent: InfrastructureIntent) -> bool:
         if canon in spellings or canon in ("*", "**"):
             return True
         if canon.endswith(".*") and any(s.startswith(canon[:-1]) for s in spellings):
-            if canon in excepted and _dig_all(intent.params, key):
-                continue  # helm: a key --set replaced outright is known
+            if canon in excepted and _dig_exact(intent.params, key):
+                # a key the command line set outright is known (helm --set, kubectl set
+                # env): only that exact key, since SAFE-MODE recorded says nothing of the
+                # SAFE_MODE a values file, a config map or standard input may set
+                continue
             return True
     return _descendant_unresolved(spellings, marks)
 

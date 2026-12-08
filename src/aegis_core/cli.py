@@ -167,15 +167,22 @@ _EXIT_CODES = {
     "ci": {"ALLOW": 0, "ESCALATE": 1, "BLOCK": 1},
 }
 
-# An argv element is one argument: no shell splits it, so ";" or "(" inside a JSON patch or
-# a jsonpath filter is text. What is refused is the shape a shell line split on spaces
-# leaves, where the words after an operator would be read as more arguments of the first
-# command: an element that is a control or redirection operator ("&&", "|", ">"), one that
-# starts or ends with ";", "&" or "|" ("pods;"), and command or process substitution ("$(",
-# "`", "<(", ">("), which only a shell would run. Without --split-compound that is a usage
-# error (use ``aegis check command`` for strings).
+# argv mode assumes the caller runs the argv without a shell: an element is one argument,
+# so ";", "|", "&" or "(" anywhere in it, a newline inside it or punctuation at its edge
+# ("jsonpath={.metadata.name}|", "MODE=debug&") is text the program gets as it is. What is
+# refused (a usage error without --split-compound; use ``aegis check command`` for strings):
+# - an element that is, in its entirety (spaces, tabs and newlines around it aside), one of
+#   bash's control operators (bash(1) DEFINITIONS: || & && ; ;; ;& ;;& | |& ( ) and
+#   newline) or a redirection operator: it can only be a shell line cut on spaces, whose
+#   later words would otherwise be read as more arguments of the first command. Reserved
+#   words (! { } [[ if ...) are not refused: they count only where a command starts, which
+#   in a cut line is after a control operator (refused) or argv[0] (not a CLI Aegis reads);
+# - command substitution anywhere ("$(", "`") and an element that starts with process
+#   substitution ("<(", ">("): an argv carrying one is either about to be handed to a
+#   shell after all, or was written by a caller expecting an expansion no exec makes, so
+#   either way the argv checked is not the command meant.
 _SHELL_OPERATOR_TOKENS = frozenset({
-    ";", ";;", ";&", ";;&", "&", "&&", "|", "||", "|&", "(", ")", "&>", "&>>",
+    ";", ";;", ";&", ";;&", "&", "&&", "|", "||", "|&", "(", ")", "&>", "&>>", "",
 })
 # Every bash redirection operator alone (bash(1) REDIRECTION): an optional descriptor
 # number or {varname}, then <, >, >|, >>, <<, <<-, <<<, <>, <& or >&, and for the last two
@@ -183,8 +190,8 @@ _SHELL_OPERATOR_TOKENS = frozenset({
 _REDIRECTION_RE = re.compile(
     r"(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\})?"
     r"(?:<<<|<<-|<<|<>|>>|>\||<&(?:\d+-?|-)?|>&(?:\d+-?|-)?|<|>)")
-_SHELL_OPERATOR_EDGES = (";", "&", "|")
-_SHELL_SUBSTITUTION_MARKERS = ("$(", "`", "<(", ">(")
+_SHELL_SUBSTITUTION_MARKERS = ("$(", "`")
+_PROCESS_SUBSTITUTION_STARTS = ("<(", ">(")
 
 # Targets whose argv is parsed straight from the wrapped command line (as
 # opposed to "terraform", which reads a plan JSON file instead). Each maps
@@ -771,11 +778,16 @@ _SCRIPT_ARGUMENT_BINARIES = {"psql", "mysql", "sqlite3", "mongosh", "alembic", "
 
 
 def _shell_fragment(tok: str) -> bool:
-    """Whether an argv element looks like a piece of a shell line split on spaces (see
-    :data:`_SHELL_OPERATOR_TOKENS`) rather than one argument."""
-    return (tok in _SHELL_OPERATOR_TOKENS
-            or _REDIRECTION_RE.fullmatch(tok) is not None
-            or tok.startswith(_SHELL_OPERATOR_EDGES) or tok.endswith(_SHELL_OPERATOR_EDGES)
+    """Whether an argv element is a shell operator or a substitution rather than one
+    argument (see :data:`_SHELL_OPERATOR_TOKENS`). An element made only of blanks around
+    a newline is the newline control operator; one made only of blanks is an empty word
+    and passes."""
+    bare = tok.strip(" \t\r\n")
+    if bare == "" and "\n" not in tok:
+        return False
+    return (bare in _SHELL_OPERATOR_TOKENS
+            or _REDIRECTION_RE.fullmatch(bare) is not None
+            or tok.startswith(_PROCESS_SUBSTITUTION_STARTS)
             or any(m in tok for m in _SHELL_SUBSTITUTION_MARKERS))
 
 

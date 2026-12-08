@@ -1121,7 +1121,6 @@ def test_no_subcommand_is_usage_error_64(capsys):
     "argv",
     [
         ["kubectl", "get", "pods", ";", "kubectl", "delete", "node/w1"],
-        ["kubectl", "get", "pods;", "kubectl", "delete", "node/w1"],  # plain shlex.split shape
         ["kubectl", "get", "pods", "&&", "kubectl", "delete", "node/w1"],
         ["kubectl", "get", "pods", "&"],
         ["kubectl", "get", "pods", "|", "grep", "x"],
@@ -1416,7 +1415,7 @@ def test_check_command_with_no_string_is_usage_error(capsys):
 def test_argv_split_compound_flag_matches_check_command(capsys):
     argv = ["check", "argv", "--constraints", CONSTRAINTS, "--authority", AUTHORITY,
             "--plan-constraints", ""]
-    code = main([*argv, "--", "kubectl", "get", "pods;", "kubectl", "delete", "node/w1"])
+    code = main([*argv, "--", "kubectl", "get", "pods", ";", "kubectl", "delete", "node/w1"])
     assert code == 64  # without the flag: a compound command is a usage error
     capsys.readouterr()
     code, lines = _run([*argv, "--split-compound", "--", "kubectl", "get", "pods;", "kubectl",
