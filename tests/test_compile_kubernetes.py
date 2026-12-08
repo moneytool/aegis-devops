@@ -376,7 +376,7 @@ _SPELLINGS = {
     "certificate": "certificate approve web",
     "cordon": "cordon web",
     "cp": "cp web:/a b",
-    "create": "create {t}",
+    "create": "create -f web.yaml",
     "debug": "debug web --image=x",
     "delete": "delete {t}",
     "drain": "drain web",

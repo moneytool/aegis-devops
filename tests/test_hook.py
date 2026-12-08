@@ -1604,13 +1604,13 @@ def test_git_configuration_that_runs_an_infra_command_asks(opted_in_project, com
 
 
 @pytest.mark.parametrize("command", [
-    f"git -c alias.x='!{BLOCK_COMMAND}' x",
-    f"bash -c \"git -c alias.x='!{BLOCK_COMMAND}' x\"",
-    "git x", "kubectl rollback undo deployment/web -n prod", "gh m 1",
+    "kubectl rollback undo deployment/web -n prod", "kubectl create nuke -f safe.yaml",
+    "kubectl -n prod nuke deployment/web",
 ])
-def test_a_word_the_tool_runs_as_an_alias_or_plugin_is_denied(opted_in_project, command):
-    """git, kubectl and gh run a word that is not one of their commands as an alias or a
-    plugin, whose action is not in the argv: refused as a command that cannot be parsed."""
+def test_a_word_kubectl_runs_as_a_plugin_is_denied(opted_in_project, command):
+    """kubectl runs a word that is not one of its commands as a plugin or a kuberc alias,
+    whose action on the cluster is not in the argv: refused as a command that cannot be
+    parsed, even with a manifest beside it."""
     code, out, err = run("claude", payload_for("claude", command))
     assert code == 2
     body = json.loads(out)
@@ -1797,6 +1797,18 @@ def test_a_script_rewritten_by_inline_code_asks(opted_in_project):
                "bash benign.sh")
     code, out, err = run("claude", payload_for("claude", command))
     assert "is written by this command" in _ask_reason(out)
+
+
+@pytest.mark.parametrize("command", [
+    "git x", "git lfs pull", "gh m 1", "gh extension exec nuke", "gh ext exec nuke --dry-run",
+    # an alias given inline is one too (it asked before for running from configuration)
+    f"git -c alias.x='!{BLOCK_COMMAND}' x", f"bash -c \"git -c alias.x='!{BLOCK_COMMAND}' x\"",
+])
+def test_a_word_git_or_gh_runs_as_an_alias_or_extension_asks(opted_in_project, command):
+    """git and gh run a word that is not one of their commands as an alias, a git-<word>
+    program or an extension: unknown behaviour, so the agent asks (unknown-target)."""
+    code, out, err = run("claude", payload_for("claude", command))
+    assert "unknown-target" in _ask_reason(out)
 
 
 @pytest.mark.parametrize("command", [

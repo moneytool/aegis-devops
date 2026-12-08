@@ -1081,9 +1081,11 @@ def test_from_flux_get_logs_export_are_read():
         assert from_flux(argv).action == "read"
 
 
-def test_from_flux_export_sets_dry_run():
+def test_from_flux_export_is_a_read_not_a_rehearsal():
+    # flux export reads the objects from the cluster to print them: a read rule decides it
     intent = from_flux(["flux", "export", "kustomization", "podinfo"])
-    assert intent.params["dry_run"] is True
+    assert intent.action == "read"
+    assert "dry_run" not in intent.params
 
 
 def test_from_flux_create_export_is_a_rehearsal():
@@ -3003,10 +3005,11 @@ def test_aws_help_is_never_informational_an_alias_can_replace_it():
 ])
 def test_gh_extension_exec_help_is_still_an_extension_exec(argv):
     """PR #59 review: "extension exec" sets DisableFlagParsing, so --help
-    reaches the extension and runs it. It stays extension/exec, which
-    extension/* constraints match, not a cli/gh read."""
+    reaches the extension and runs it. It is an exec of extension/review-probe, which
+    extension/* constraints match and which escalates otherwise, not a cli/gh read."""
     (intent,) = from_argv(argv.split())
-    assert intent.resource == "extension/exec"
+    assert (intent.resource, intent.action) == ("extension/review-probe", "exec")
+    assert intent.params["unknown_target"] is True
     assert "informational" not in intent.params
 
 

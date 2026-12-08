@@ -1917,14 +1917,23 @@ def test_commands_that_change_something_are_never_read(command, targets):
 @pytest.mark.parametrize("command", [
     "aws ec2 frobnicate-things", "helm frob x", "flux frob ks a", "argocd app frob a",
     "az vm frob -n a -g b", "gcloud compute instances frob a",
-    # kubectl, git and gh run a word that is not theirs as a plugin, an alias or an
-    # extension, whose action is not in the argv
+    # kubectl runs a word that is not its own as a plugin or a kuberc alias, whose action
+    # is not in the argv
     "kubectl frobnicate x", "kubectl -n prod frobnicate deployment/x", "kubectl create frob x",
-    "kubectl rollout frob deployment/x", "git frobnicate", "git -C d co main", "gh frob x",
+    "kubectl rollout frob deployment/x",
 ])
 def test_an_unknown_verb_is_refused(command):
     with pytest.raises(ValueError):
         from_argv(command.split())
+
+
+@pytest.mark.parametrize("command", ["git frobnicate", "git -C d co main", "gh frob x"])
+def test_an_unknown_git_or_gh_word_escalates(command):
+    """git runs it as an alias or a git-<word> program, gh as an alias or an extension:
+    valid syntax with unknown behaviour, so a human decides."""
+    intents = from_argv(command.split())
+    assert all(i.params.get("unknown_target") is True for i in intents)
+    assert _verdict([], command) == "ESCALATE"
 
 
 @pytest.mark.parametrize("rule,command", [

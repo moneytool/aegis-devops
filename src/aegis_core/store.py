@@ -922,10 +922,12 @@ def param_unresolved(key: str, intent: InfrastructureIntent) -> bool:
     unresolved whatever value is recorded for it, in metadata or params: the recorded
     value never decides. A prefix mark (``tags.*``) covers every key under it, recorded or
     not. The one exception is a prefix mark the parser also lists in
-    ``params["unresolved_except_recorded"]``: only helm's ``set.*`` with values files or
+    ``params["unresolved_except_recorded"]``: helm's ``set.*`` with values files or
     reused values, which stands for the ``set.`` keys the command line leaves to them, so a
     key --set replaced outright (recorded) is known, since helm applies --set over every
-    file. A mark meets every spelling of the key that matching would meet
+    file; and kubectl set env's ``variables.*`` with ``--from`` or standard input, whose
+    variables come after the ones the command line sets first (a name set after standard
+    input is marked on its own). A mark meets every spelling of the key that matching would meet
     (:func:`canonical_key`, and a boolean's negated side)."""
     marks = intent.params.get("unresolved_scope")
     if not isinstance(marks, list):

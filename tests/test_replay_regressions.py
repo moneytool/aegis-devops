@@ -93,7 +93,7 @@ def test_set_env_from_a_secret_reads_it_and_leaves_the_variables_unknown():
         "kubectl set env deployment/api -n shop --from=secret/db --prefix=DB_"))
     by_action = {i.action: i for i in intents}
     assert by_action["set-env"].resource == "deployment/api"
-    assert {"variables", "variables.*"} <= set(by_action["set-env"].params["unresolved_scope"])
+    assert "variables.*" in by_action["set-env"].params["unresolved_scope"]
     assert by_action["get"].resource == "secret/db"
     assert by_action["get"].metadata["namespace"] == "shop"
 
@@ -107,7 +107,7 @@ def test_set_env_list_resolve_reads_the_secrets_the_workload_names():
 
 def test_set_env_from_standard_input_leaves_the_variables_unknown():
     [intent] = from_argv(["kubectl", "set", "env", "deployment/api", "-n", "shop", "-"])
-    assert "variables" in intent.params["unresolved_scope"]
+    assert "variables.*" in intent.params["unresolved_scope"]
 
 
 @pytest.mark.parametrize("command", [
@@ -284,10 +284,15 @@ def test_check_command_still_splits_a_compound_string(capsys):
     # plugins and aliases
     "kubectl ctx prod", "kubectl krew install neat", "kubectl -n prod nuke deployment/web",
     "kubectl --context prod frob", "kubectl create nuke web", "kubectl rollout frob deploy/web",
-    "git co main", "git lfs push origin main", "git -c alias.x=push x origin main",
-    "gh m 1", "gh frob x",
+    # an earlier return (manifest, --raw) must not skip the check
+    "kubectl create nuke -f safe.yaml", "kubectl create nuke -k dir",
+    "kubectl create nuke --raw /api/v1/namespaces/n/pods/x -f e.json",
+    "kubectl create nuke/web -f safe.yaml", "kubectl create pod/web",
+    "kubectl nuke -f safe.yaml", "kubectl rollout frob -f safe.yaml",
+    "kubectl nuke --raw /api/v1/namespaces/n/pods/x", "kubectl create nuke --help",
+    "kubectl nuke --help",
 ])
-def test_an_unknown_verb_is_refused(command):
+def test_an_unknown_kubectl_verb_is_refused(command):
     with pytest.raises(ValueError):
         from_argv(shlex.split(command))
 
@@ -316,7 +321,9 @@ def test_kubectl_rollback_is_refused_end_to_end(capsys):
     ("git commit -m x", "commit"),
     ("git filter-repo --path x", "rewrite"),
     ("gh pr view 1", "read"),
-    ("gh skills list", "list"),
+    ("kubectl create -f safe.yaml", "create"),
+    ("kubectl create --raw /api/v1/namespaces/n/pods -f pod.json", "create"),
+    ("git svn info", "svn"),
 ])
 def test_known_commands_still_parse(command, action):
     assert action in {i.action for i in from_argv(shlex.split(command))}
@@ -329,3 +336,181 @@ def test_known_commands_still_parse(command, action):
 def test_help_and_version_probes_still_read(command):
     [intent] = from_argv(shlex.split(command))
     assert intent.action == "read" and intent.params.get("informational")
+
+
+def test_kubectl_create_plugin_with_a_manifest_is_refused_in_every_mode(capsys):
+    """`kubectl create nuke -f safe.yaml` runs a kubectl-create-nuke plugin when one is on
+    PATH: the manifest says nothing about what it does."""
+    code, lines, err = _check(capsys, "command", ["kubectl create nuke -f safe.yaml"])
+    assert code == 65 and not lines, err
+    code, lines, err = _check(capsys, "argv", ["kubectl", "create", "nuke", "-f", "safe.yaml"])
+    assert code == 65 and not lines, err
+    code, lines, err = _check(capsys, "kubectl", ["kubectl", "create", "nuke", "-f",
+                                                  "safe.yaml"])
+    assert code == 65 and not lines, err
+
+
+# --- review round 1 ---------------------------------------------------------------------------
+
+SECRET_READ = _rule("secret/*", ["get"], cid="no-secret-reads")
+
+
+@pytest.mark.parametrize("command", [
+    "kubectl set env deploy/api -n prod --list --resolve --dry-run=client",
+    "kubectl set env deploy/api -n prod --from=secret/db --dry-run=client",
+    "kubectl set env deploy/api -n prod --from=secret/db --dry-run=server",
+    "kubectl set env deploy/api -n prod --from=secret/db --dry-run",
+])
+def test_a_rehearsal_still_reads_the_secret(command):
+    """kubectl fetches the --from object and resolves --list references whatever --dry-run
+    decides about the patch: the read is real."""
+    assert _verdict([SECRET_READ], command) == "BLOCK"
+    reads = [i for i in from_argv(shlex.split(command)) if i.action == "get"]
+    assert reads and not any(i.params.get("dry_run") for i in reads)
+
+
+def test_a_rehearsed_set_env_itself_stays_a_rehearsal():
+    rule = _rule("deployment/*", ["set-env"])
+    assert _verdict([rule], "kubectl set env deploy/api -n prod A=b --dry-run=client") == "ALLOW"
+    assert _verdict([rule], "kubectl set env deploy/api -n prod A=b") == "BLOCK"
+
+
+@pytest.mark.parametrize("command", [
+    "flux export source git app --with-credentials -n flux-system",
+    "flux export source git --all --with-credentials -n flux-system",
+])
+def test_flux_export_with_credentials_reads_secrets(command):
+    """flux export reads the objects from the cluster, and --with-credentials the secrets
+    they name: neither is a rehearsal a read rule cannot see."""
+    assert _verdict([SECRET_READ], command) == "BLOCK"
+    assert not any(i.params.get("dry_run") for i in from_argv(shlex.split(command)))
+
+
+def test_a_read_rule_holds_on_flux_export():
+    rule = _rule("*", ["read"], provider="flux")
+    assert _verdict([rule], "flux export source git app -n flux-system") == "BLOCK"
+    assert _verdict([SECRET_READ], "flux export source git app -n flux-system") == "ALLOW"
+
+
+@pytest.mark.parametrize("command,mode", [
+    # kubectl keeps the first assignment of a name (updateEnv/findEnv), -e before the words
+    ("kubectl set env deploy/api -n prod -e MODE=debug -e MODE=normal", "debug"),
+    ("kubectl set env deploy/api -n prod MODE=debug MODE=normal", "debug"),
+    ("kubectl set env deploy/api -n prod -e MODE=debug MODE=normal", "debug"),
+    ("kubectl set env deploy/api -n prod -e MODE=normal MODE=debug", "normal"),
+    ("kubectl set env deploy/api -n prod MODE=normal -e MODE=debug", "debug"),
+])
+def test_the_first_assignment_of_a_variable_counts(command, mode):
+    [intent] = from_argv(shlex.split(command))
+    assert intent.params["variables"]["MODE"] == mode
+    rule = _rule("deployment/*", ["set-env"], {"variables.MODE": "debug"})
+    assert _verdict([rule], command) == ("BLOCK" if mode == "debug" else "ALLOW")
+
+
+@pytest.mark.parametrize("command,verdict", [
+    # standard input is read where "-" stands: before it, a value is known
+    ("kubectl set env deploy/api -n prod MODE=debug -", "BLOCK"),
+    ("kubectl set env deploy/api -n prod - MODE=debug", "ESCALATE"),
+    ("kubectl set env deploy/api -n prod -e - MODE=debug", "ESCALATE"),
+    # --from adds its keys after every assignment: a name the command line sets is known
+    ("kubectl set env deploy/api -n prod --from=configmap/c MODE=debug", "BLOCK"),
+    ("kubectl set env deploy/api -n prod --from=configmap/c OTHER=x", "ESCALATE"),
+])
+def test_variables_from_stdin_or_from_are_unknown_only_where_they_can_win(command, verdict):
+    rule = _rule("deployment/*", ["set-env"], {"variables.MODE": "debug"})
+    assert _verdict([rule], command) == verdict
+
+
+def test_the_prefix_is_on_every_assignment_and_not_on_removals():
+    [intent] = from_argv(shlex.split(
+        "kubectl set env deploy/api -n prod --prefix=APP_ MODE=debug -e LEVEL=1 OLD-"))
+    assert intent.params["variables"] == {"APP_LEVEL": "1", "APP_MODE": "debug"}
+    assert intent.params["variables_removed"] == ["OLD"]
+    rule = _rule("deployment/*", ["set-env"], {"variables.APP_MODE": "debug"})
+    assert _verdict([rule], "kubectl set env deploy/api -n prod --prefix=APP_ MODE=debug") \
+        == "BLOCK"
+    plain = _rule("deployment/*", ["set-env"], {"variables.MODE": "debug"})
+    assert _verdict([plain], "kubectl set env deploy/api -n prod --prefix=APP_ MODE=debug") \
+        == "ALLOW"
+
+
+def test_a_prefixed_name_that_is_also_removed_is_not_set():
+    [intent] = from_argv(shlex.split(
+        "kubectl set env deploy/api -n prod --prefix=APP_ MODE=debug APP_MODE-"))
+    assert intent.params["variables"] == {}
+    assert intent.params["variables_removed"] == ["APP_MODE"]
+
+
+@pytest.mark.parametrize("command", [
+    "kubectl set env deploy/api -n prod MODE=debug MODE-",  # kubectl refuses both
+    "kubectl set env deploy/api -n prod 1MODE=debug",  # not an environment variable name
+    "kubectl set env deploy/api -n prod 'MO DE=debug'",
+])
+def test_set_env_words_kubectl_refuses_are_refused(command):
+    with pytest.raises(ValueError):
+        from_argv(shlex.split(command))
+
+
+@pytest.mark.parametrize("alias,canonical", [
+    ("gh cs list", "gh codespace list"),
+    ("gh at verify x --owner o", "gh attestation verify x --owner o"),
+    ("gh ext list", "gh extension list"),
+    ("gh extensions list", "gh extension list"),
+    ("gh rs list", "gh ruleset list"),
+    ("gh skill list", "gh skills list"),
+    ("gh agent list", "gh agent-task list"),
+    ("gh agents list", "gh agent-task list"),
+    ("gh agent-tasks list", "gh agent-task list"),
+    ("gh a11y", "gh accessibility"),
+])
+def test_gh_command_aliases_are_their_command(alias, canonical):
+    def shape(command):
+        return [(i.resource, i.action, i.params.get("unknown_target"))
+                for i in from_argv(shlex.split(command))]
+    assert shape(alias) == shape(canonical)
+    assert not any(target for _r, _a, target in shape(alias))
+
+
+@pytest.mark.parametrize("command", [
+    "git svn info", "git svn dcommit", "git sh-setup", "git subtree push --prefix d o main",
+])
+def test_git_commands_shipped_with_git_parse_as_git_commands(command):
+    assert not any(i.params.get("unknown_target") for i in from_argv(shlex.split(command)))
+
+
+@pytest.mark.parametrize("token", [
+    "2<<", "2<<<", "2<>", "2>&-", "2<&-", "<<-", "2<<-", ">|", "2>|", "&>", "&>>", "<&",
+    ">&", "<&-", ">&-", "{fd}>", "{fd}>&-", "10>&2", ";;", ";&", ";;&", "|&",
+    "<(kubectl", ">(tee", "x<(cat",
+])
+def test_every_redirection_or_control_operator_alone_is_a_usage_error(capsys, token):
+    code, _lines, err = _check(capsys, "argv", ["kubectl", "get", "pods", token, "x"])
+    assert code == 64, err
+
+
+@pytest.mark.parametrize("command", [
+    "git lfs pull", "git secrets --scan", "git co main", "git -c alias.x=push x origin main",
+    "git x --dry-run", "gh frob x", "gh m 1", "gh extension exec nuke", "gh ext exec nuke",
+    "gh extensions exec nuke --dry-run",
+])
+def test_an_unknown_git_or_gh_word_escalates(command):
+    """Valid syntax, unknown behaviour (an alias, a git-<word> program, a gh extension):
+    a human decides. Never an ordinary intent that a policy without a rule allows, and no
+    rehearsal flag the extension may not even have makes it one."""
+    intents = from_argv(shlex.split(command))
+    assert intents and all(i.params.get("unknown_target") is True for i in intents)
+    assert not any(i.params.get("dry_run") for i in intents)
+    assert _verdict([], command) == "ESCALATE"
+
+
+def test_a_rule_still_blocks_an_unknown_git_word():
+    assert _verdict([_rule("history/*", ["*"], provider="git")], "git lfs push origin main") \
+        == "BLOCK"
+    assert _verdict([_rule("extension/*", ["*"], provider="github")], "gh frob x") == "BLOCK"
+
+
+def test_unknown_git_and_gh_words_escalate_end_to_end(capsys):
+    code, lines, _err = _check(capsys, "command", ["git lfs pull"])
+    assert code == 2 and lines[0]["decision"]["verdict"] == "ESCALATE"
+    code, lines, _err = _check(capsys, "argv", ["gh", "extension", "exec", "nuke"])
+    assert code == 2 and lines[0]["decision"]["verdict"] == "ESCALATE"

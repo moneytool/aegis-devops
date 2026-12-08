@@ -1846,6 +1846,13 @@ def _from_kubectl_multi(argv: list[str]) -> list[InfrastructureIntent]:
         tokens, verb=verb, raw_copy_to=raw_copy_to,
         command_name=f"{verb} {subverb}" if subverb else (f"set {set_subverb}" if verb == "set"
                                                           else None))
+    if verb == "create" and positional and positional[0] not in _KUBECTL_SUBCOMMANDS[("create",)]:
+        # Checked before any reading of -f, -k or --raw: kubectl runs "create <word>" as a
+        # kubectl-create-<word> plugin from PATH when <word> is not one of its own create
+        # subcommands, whatever else the command says; without one, kubectl refuses it
+        raise ValueError(f"kubectl: 'create {positional[0]}' is not a kubectl command "
+                         f"(kubectl would run a kubectl-create-{positional[0]} plugin): "
+                         f"{argv!r}")
     # attach takes at most two words, and a second one after "--" is its NAME.
     attach_name_after_dash = (verb == "attach" and len(positional) == 1
                               and command is not None and len(command) == 1)
@@ -1957,13 +1964,6 @@ def _from_kubectl_multi(argv: list[str]) -> list[InfrastructureIntent]:
     # get, describe, delete, scale, patch, cordon, drain, taint, expose, ...
     if verb == "taint":
         positional = [t for t in positional if not _is_taint_operand(t)]
-    if (verb == "create" and positional and "/" not in positional[0]
-            and positional[0] not in _KUBECTL_SUBCOMMANDS[("create",)]):
-        # kubectl runs "create <word>" as a kubectl-create-<word> plugin from PATH when
-        # <word> is not one of its own (a TYPE/NAME word keeps the reading it had)
-        raise ValueError(f"kubectl: 'create {positional[0]}' is not a kubectl command "
-                         f"(kubectl would run a kubectl-create-{positional[0]} plugin): "
-                         f"{argv!r}")
     if (verb == "create" and len(positional) > 1
             and positional[1] in _KUBECTL_SUBCOMMANDS.get(("create", positional[0]), ())):
         # create secret generic NAME, create service clusterip NAME: the second word is
@@ -1977,6 +1977,10 @@ def _from_kubectl_multi(argv: list[str]) -> list[InfrastructureIntent]:
         raise ValueError(f"could not find a target resource in: {argv!r}")
     return _kubectl_target_intents(verb, positional, _expand_categories(resources), params,
                                    metadata)
+
+
+# apimachinery validation.IsEnvVarName, which kubectl set env applies to every KEY=VALUE
+_ENV_VAR_NAME_RE = re.compile(r"[-._a-zA-Z][-._a-zA-Z0-9]*")
 
 
 def _kubectl_resource_list(flag: str, spec: str, argv: list[str]) -> dict[str, str]:
@@ -2006,8 +2010,9 @@ def _kubectl_set_intents(
 
     ``set env --from secret/x`` reads that secret or config map (a ``get`` intent on it), and
     ``--resolve`` reads the ones the workload refers to (``get`` on ``secret/*`` and
-    ``configmap/*``, marked). The variables ``--from`` or ``-`` (standard input) add are
-    only known when kubectl runs: ``variables`` is unresolved."""
+    ``configmap/*``, marked); those reads are never a rehearsal. The variables ``--from`` or
+    ``-`` (standard input) add are only known when kubectl runs: ``variables.*`` is
+    unresolved, except a name the command line sets before kubectl could read another."""
     if subverb == "env":
         # SplitEnvironmentFromResources: the resources first, then the KEY=VALUE and KEY-
         # words (and "-", standard input); a resource after them is refused
@@ -2040,34 +2045,63 @@ def _kubectl_set_intents(
                 params[flag] = _kubectl_resource_list(flag, params[flag], argv)
         return _mark_open_targets(_make_intents(resources, "set-resources", params, metadata))
 
-    # set env: -e/--env and the words, in that order (ParseEnv), the last of a name counting
+    # set env, as kubectl 1.36 runs it (set_env.go RunEnv, env_parse.go, helper.go updateEnv):
+    # ParseEnv reads -e/--env, then the words, in order, "-" reading standard input where it
+    # stands; the variables --from adds come after all of them; --prefix goes on every
+    # variable set (not on a removal); and the first variable of a name is the one set.
     given = params.get("env")
     specs = [*(given if isinstance(given, list) else [given] if isinstance(given, str)
                else []), *env_tokens]
+    prefix = params.get("prefix") if isinstance(params.get("prefix"), str) else ""
     variables: dict[str, str] = {}
+    uncertain: list[str] = []  # set after a "-": standard input may set it first
+    assigned: set[str] = set()
     removed: list[str] = []
+    from_stdin = False
     for spec in specs:
         if spec == "-":
-            _mark_unresolved(params, "variables")
-            _mark_unresolved(params, "variables.*")
+            from_stdin = True
         elif "=" in spec:
             name, _, value = spec.partition("=")
-            variables[name] = value
+            if not _ENV_VAR_NAME_RE.fullmatch(name):
+                raise ValueError(f"kubectl set env: {name!r} is not a valid environment "
+                                 f"variable name: {argv!r}")
+            assigned.add(name)
+            full = prefix + name
+            if full in variables:
+                continue  # the first one counts
+            variables[full] = value
+            if from_stdin:
+                uncertain.append(full)
         elif spec.endswith("-"):
             removed.append(spec[:-1])
         else:
             raise ValueError(f"kubectl set env: {spec!r} is not KEY=VALUE or KEY-: {argv!r}")
+    if assigned & set(removed):
+        raise ValueError(f"kubectl set env: can not both modify and remove the same "
+                         f"environment variable: {argv!r}")
+    for name in removed:
+        # updateEnv skips a variable of a removed name, a prefixed one included
+        variables.pop(name, None)
+        if name in uncertain:
+            uncertain.remove(name)
     reads: list[str] = []
     source = params.get("from")
     if isinstance(source, str):
         reads.extend(_parse_resources([source]))
     if params.get("resolve") is True:
         reads.extend(["secret/*", "configmap/*"])
+    # kubectl reads them whatever --dry-run says (it fetches --from before building the
+    # patch, and --list prints before any patch): the reads are never a rehearsal
     read_params = copy.deepcopy(params)
-    if isinstance(source, str):
-        # every key of the secret or config map becomes a variable
-        _mark_unresolved(params, "variables")
+    read_params.pop("dry_run", None)
+    if from_stdin or isinstance(source, str):
+        # standard input and the keys of the secret or config map add variables only
+        # kubectl knows; a name the command line sets first is known all the same
         _mark_unresolved(params, "variables.*")
+        params["unresolved_except_recorded"] = ["variables.*"]
+        for name in uncertain:
+            _mark_unresolved(params, f"variables.{name}")
     params["variables"] = variables
     if removed:
         params["variables_removed"] = removed
@@ -6824,15 +6858,22 @@ def _from_flux_multi(argv: list[str]) -> list[InfrastructureIntent]:
         return intents
 
     if verb in _FLUX_READ_VERBS:
-        if verb == "export":
-            # "flux export ..." dumps resource YAML; it's read-only and
-            # never touches the cluster, same as a dry-run.
-            params["dry_run"] = True
+        # "flux export ..." prints YAML but reads the objects from the cluster to do it
+        # (export.go: kubeClient.Get/List), so it is a read a read rule decides, never a
+        # rehearsal; --with-credentials also reads the secret each source names
+        # (export_secret.go), so it is a kubernetes get on secret/* as well.
         if not positional:
-            return make(["*/*"], "read")
-        kind, names = _flux_read_kind_and_names(verb, positional)
-        return make([f"{kind}/{name}" for name in dict.fromkeys(names)] or [f"{kind}/*"],
-                    "read")
+            intents = make(["*/*"], "read")
+        else:
+            kind, names = _flux_read_kind_and_names(verb, positional)
+            intents = make([f"{kind}/{name}" for name in dict.fromkeys(names)]
+                           or [f"{kind}/*"], "read")
+        if verb == "export" and params.get("with_credentials") is True:
+            secret_params = {k: v for k, v in params.items()
+                             if k not in ("dry_run", "resolved_at_runtime")}
+            intents.extend(_mark_open_targets(_make_intents(
+                ["secret/*"], "get", secret_params, dict(metadata))))
+        return intents
 
     raise ValueError(f"unsupported flux subcommand: {argv!r}")
 
@@ -7472,10 +7513,15 @@ def from_git_multi(argv: list[str]) -> list[InfrastructureIntent]:
     verb = rest[0]
     tokens = rest[1:]
     if verb not in _GIT_COMMANDS:
-        # git runs a word it does not know as an alias from any config file it reads
-        # (which may be "!<shell command>") or as a git-<word> program from PATH
-        raise ValueError(f"git: {verb!r} is not a git command (git would run an alias or a "
-                         f"git-{verb} program): {argv!r}")
+        # git runs a word it does not know as an alias from any config file it reads, or
+        # from -c (which may be "!<shell command>"), or as a git-<word> program from PATH
+        # (git lfs): what it does is not in the argv. One intent that always escalates
+        # (unknown_target) unless a rule blocks it; its words are the alias's or the
+        # program's, so no flag among them (a --dry-run) is read.
+        return [InfrastructureIntent(
+            resource="history/*", action=verb, provider="git",
+            params={"raw_action": verb, "unknown_target": True, "argv": list(argv)},
+            metadata={})]
     options: list[tuple[str, Any]] = []
     if verb in _GIT_OPTIONS:
         options, positional = _parse_git_options(verb, tokens)
@@ -7561,9 +7607,10 @@ def from_git_multi(argv: list[str]) -> list[InfrastructureIntent]:
     return [one("history/*", verb)]
 
 
-# git's own commands: every command git 2.52 installs (`git --list-cmds=main`), the git-gui
-# ones and filter-repo, which the parser reads. git runs any other word as an alias or a
-# git-<word> program, so the parser refuses it.
+# git's own commands: every command git 2.52 installs (`git --list-cmds=main`), every one in
+# its command-list.txt (svn and the others a build may leave out), the git-gui ones and
+# filter-repo, which the parser reads. git has no built-in aliases. It runs any other word
+# as an alias or a git-<word> program, which escalates (from_git_multi).
 _GIT_COMMANDS = frozenset({
     "add", "am", "annotate", "apply", "archimport", "archive", "backfill", "bisect", "blame",
     "branch", "bugreport", "bundle", "cat-file", "check-attr", "check-ignore", "check-mailmap",
@@ -7588,12 +7635,12 @@ _GIT_COMMANDS = frozenset({
     "remote", "remote-ext", "remote-fd", "remote-ftp", "remote-ftps", "remote-http",
     "remote-https", "repack", "replace", "replay", "repo", "request-pull", "rerere", "reset",
     "restore", "rev-list", "rev-parse", "revert", "rm", "send-email", "send-pack",
-    "sh-i18n--envsubst", "shell", "shortlog", "show", "show-branch", "show-index",
-    "show-ref", "sparse-checkout", "stage", "stash", "status", "stripspace", "submodule",
-    "submodule--helper", "subtree", "switch", "symbolic-ref", "tag", "unpack-file",
-    "unpack-objects", "update-index", "update-ref", "update-server-info", "upload-archive",
-    "upload-archive--writer", "upload-pack", "var", "verify-commit", "verify-pack",
-    "verify-tag", "version", "web--browse", "whatchanged", "worktree", "write-tree",
+    "sh-i18n", "sh-i18n--envsubst", "sh-setup", "shell", "shortlog", "show", "show-branch",
+    "show-index", "show-ref", "sparse-checkout", "stage", "stash", "status", "stripspace",
+    "submodule", "submodule--helper", "subtree", "svn", "switch", "symbolic-ref", "tag",
+    "unpack-file", "unpack-objects", "update-index", "update-ref", "update-server-info",
+    "upload-archive", "upload-archive--writer", "upload-pack", "var", "verify-commit",
+    "verify-pack", "verify-tag", "version", "web--browse", "whatchanged", "worktree", "write-tree",
 })
 
 # git commands that change nothing, from their documentation: they read the repository
@@ -8067,6 +8114,27 @@ def _gh_flag_table() -> dict[str, Any]:
         return json.load(f)
 
 
+# The aliases gh registers for its own commands (cobra Aliases in cli/cli pkg/cmd at the
+# pinned commit), to the command's name in gh_flags.json (where `skill` is `skills`).
+_GH_GROUP_ALIASES = {
+    "a11y": "accessibility", "agent": "agent-task", "agents": "agent-task",
+    "agent-tasks": "agent-task", "at": "attestation", "cs": "codespace",
+    "ext": "extension", "extensions": "extension", "rs": "ruleset", "skill": "skills",
+}
+
+
+def _gh_unknown_command(name: str, argv: list[str]) -> InfrastructureIntent:
+    """A gh word gh does not register (a user alias, which may run a shell command, or a
+    ``gh-<name>`` extension), or ``gh extension exec <name>``: what it does is not in the
+    argv. One ``exec`` intent on ``extension/<name>`` that always escalates
+    (``unknown_target``) unless a rule blocks it; its words are the extension's own, so no
+    flag among them (a ``--dry-run``) is read."""
+    return InfrastructureIntent(
+        resource=f"extension/{name}", action="exec", provider="github",
+        params={"raw_action": "extension", "unknown_target": True, "argv": list(argv)},
+        metadata={})
+
+
 @lru_cache(maxsize=1)
 def _gh_groups() -> frozenset[str]:
     """The first words of the commands gh registers (``gh_flags.json``): gh runs any other
@@ -8392,13 +8460,17 @@ def _from_gh(argv: list[str]) -> InfrastructureIntent:
     leading, rest = _split_leading_globals(
         argv[1:], value_flags=_GH_GLOBAL_VALUE_FLAGS, bool_flags=set(), tool="gh"
     )
-    group = rest[0]
+    group = _GH_GROUP_ALIASES.get(rest[0], rest[0])
     tokens = rest[1:]
     if group not in _gh_groups():
-        # gh runs a word it does not register as an alias (which may be a shell command)
-        # or an extension (a gh-<word> program): what it does is not in the argv
-        raise ValueError(f"gh: {group!r} is not a gh command (gh would run an alias or the "
-                         f"gh-{group} extension): {argv!r}")
+        # gh runs a word it does not register as a user alias (which may be a shell
+        # command) or an extension (a gh-<word> program): what it does is not in the argv
+        return _gh_unknown_command(rest[0], argv)
+    if group == "extension" and tokens[:1] == ["exec"]:
+        # runs the extension, every later word its own
+        if len(tokens) < 2:
+            raise ValueError(f"gh extension exec needs an extension name: {argv!r}")
+        return _gh_unknown_command(tokens[1], argv)
     if group in _GH_SUBVERB_GROUPS and tokens:
         leading_2, tokens = _split_leading_globals(
             tokens, value_flags=_GH_GLOBAL_VALUE_FLAGS, bool_flags=set(), tool="gh"
@@ -8633,17 +8705,14 @@ def _from_gh(argv: list[str]) -> InfrastructureIntent:
         )
 
     # every other group: a read only where the table says so
-    if group == "extension" and tokens[:1] == ["exec"]:
-        # extension exec disables flag parsing: every word goes to the extension
-        metadata, params, positional = {}, {}, list(tokens)
-    else:
-        # the command is the first word gh registers under the group (flags may come
-        # before it: cobra reads them with the command's own flag set)
-        sub = next((t for t in tokens if not t.startswith("-")
-                    and _gh_command_spec((group, t)) is not None), None)
-        command = (group, sub) if sub is not None else (
-            (group,) if _gh_command_spec((group,)) is not None else None)
-        metadata, params, positional = _parse_gh_tokens(tokens, command)
+    # (extension exec, which hands every word to the extension, is read above.) The
+    # command is the first word gh registers under the group (flags may come before it:
+    # cobra reads them with the command's own flag set)
+    sub = next((t for t in tokens if not t.startswith("-")
+                and _gh_command_spec((group, t)) is not None), None)
+    command = (group, sub) if sub is not None else (
+        (group,) if _gh_command_spec((group,)) is not None else None)
+    metadata, params, positional = _parse_gh_tokens(tokens, command)
     params["raw_action"] = group
     if group == "cache" and positional[:1] == ["delete"]:
         # cache delete KEY|ID, or --all: every cache of the repository
