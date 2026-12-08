@@ -604,3 +604,166 @@ def test_round1_escalates(capsys, command):
 def test_round1_usability_rows_keep_their_verdict(capsys, command):
     code, verdicts, err = _check(capsys, command)
     assert verdicts == {"ALLOW"}, (code, err)
+
+
+# --- review round 2 -----------------------------------------------------------------------
+# The claim: a program, plugin, helper URL or program-selecting setting named on the checked
+# command line for git, gh, kubectl or helm asks a human; process environment is covered by
+# a named list that is not exhaustive.
+
+
+@pytest.mark.parametrize("command", [
+    # named environment: loaders, interpreters, crypto, man, nano's spell checker
+    "LD_PRELOAD=/tmp/x git status", "LD_LIBRARY_PATH=/tmp/x kubectl get pods -n dev",
+    "LD_AUDIT=/tmp/x git status", "DYLD_INSERT_LIBRARIES=/tmp/x gh pr list",
+    "DYLD_LIBRARY_PATH=/tmp/x helm list -n dev", "DYLD_FRAMEWORK_PATH=/tmp/x git status",
+    "DYLD_FALLBACK_LIBRARY_PATH=/tmp/x git status", "export LD_PRELOAD=/tmp/x; helm list",
+    "env LD_PRELOAD=/tmp/x kubectl get pods -n dev", "sudo LD_PRELOAD=/tmp/x git status",
+    "GIT_DIFFTOOL_EXTCMD=/tmp/x git difftool --no-prompt",
+    "MERGE_TOOLS_DIR=/tmp git mergetool --tool=x",
+    "PYTHONPATH=/tmp/x git p4 sync", "PYTHONSTARTUP=/tmp/x git status",
+    "PYTHONHOME=/tmp/x git status", "PYTHONUSERBASE=/tmp/x git status",
+    "PERL5OPT=-MX PERL5LIB=/tmp git send-email a.patch", "PERLLIB=/tmp git status",
+    "OPENSSL_CONF=/tmp/x git fetch https://h/r", "OPENSSL_MODULES=/tmp/x git fetch https://h/r",
+    "OPENSSL_ENGINES=/tmp/x git fetch", "GCONV_PATH=/tmp/x git log",
+    "MANOPT=-P/tmp/x git help log", "MANPAGER=/tmp/x gh help",
+    "EDITOR=nano SPELL=/tmp/x git commit",
+    # empty PATH searches the current directory; empty HOME moves ~/.gitconfig
+    "PATH= git status", "PATH= git fetch", "HOME= git log", "XDG_CONFIG_HOME= git log",
+    "PATH= kubectl get pods -n dev", "HOME= helm list",
+    # 3. merge strategies git runs as git-merge-<name>
+    "git merge -s custom topic", "git merge --strategy=custom topic",
+    "git merge --strategy custom topic", "git merge -scustom topic",
+    "git merge -qs custom topic", "git rebase --strategy=custom main",
+    "git rebase -s custom main", "git pull -s custom origin main",
+    "git cherry-pick --strategy=custom abc", "git revert --strategy custom abc",
+    # 4. gh forwards git flags to git clone
+    "gh repo clone o/r -- -c core.sshCommand=/tmp/x",
+    "gh repo clone o/r -- --template=/tmp/x", "gh repo clone o/r dir -- --upload-pack=/x",
+    "gh gist clone 123 -- -c core.sshCommand=/tmp/x",
+    "gh repo fork o/r --clone -- --template=/tmp/x",
+    # 5. gh forwards ssh and scp flags
+    "gh codespace ssh -c x -- -F /tmp/x", "gh codespace ssh -c x -- -o ProxyCommand=/tmp/x",
+    "gh codespace ssh -c x -- -oProxyCommand=/tmp/x", "gh codespace ssh -c x -- -J h",
+    "gh codespace cp --codespace=x -- -F /tmp/x a remote:b",
+    "gh codespace cp --codespace=x -- -S /tmp/x a remote:b",
+    # 6. gh configuration that names a program, and shell aliases
+    "gh config set editor /tmp/x", "gh config set pager /tmp/x",
+    "gh config set browser /tmp/x", "gh config set browser firefox",
+    "gh config set editor /tmp/x --host github.com", "gh config set -h h.example pager x",
+    "gh config set pager 'less -R'", "gh alias set co '!rm -rf x'",
+    "gh alias set --shell co 'echo x'", "gh alias set -s co 'echo x'",
+    "gh alias import aliases.yml",
+    # 7. kubectl credential programs
+    "kubectl config set-credentials x --exec-command=/tmp/x",
+    "kubectl config set-credentials x --exec-arg=a", "kubectl config set-credentials x "
+    "--auth-provider=oidc", "kubectl config set users.x.exec.command /tmp/x",
+    "kubectl config set users.x.exec.args a", "kubectl config set users.x.auth-provider.name x",
+    "kubectl config set users.x.exec /tmp/x",
+    # 8. kustomize plugins and helm
+    "kubectl kustomize /tmp/c --enable-helm",
+    "kubectl kustomize /tmp/c --enable-helm --helm-command /tmp/x",
+    "kubectl kustomize /tmp/c --helm-command=/tmp/x",
+    "kubectl kustomize /tmp/c --enable-alpha-plugins",
+    # 9. helm post-renderers
+    "helm template api ./chart --post-renderer /tmp/x",
+    "helm install api ./chart -n dev --dry-run=client --post-renderer /tmp/x",
+    "helm upgrade api ./chart -n dev --post-renderer=x --post-renderer-args a",
+    # 10. helm downloader plugins and plugin directories
+    "helm pull x://chart", "helm repo add r x://h/r", "helm install api x://c -n dev",
+    "helm template api ./chart -f x://h/values.yaml",
+    "helm template api ./chart --values=x://h/values.yaml",
+    "helm template api ./chart --set-file=x=x://h/value",
+    "HELM_PLUGINS=/tmp/x helm list", "HELM_DATA_HOME=/tmp/x helm list",
+    "XDG_DATA_HOME=/tmp/x helm list",
+    # 11. an empty transport is a helper too (git-remote-)
+    "git ls-remote ::host", "git -c remote.origin.url=::host fetch",
+    "git -c url.::host.insteadOf=https:// fetch", "git clone ::host",
+    "git submodule add ::host sub",
+    # 16. near values of the newly allowed keys
+    "git -c core.preloadindex=maybe status", "git -c fetch.parallel=4x fetch",
+    "git -c http.version=HTTP/3 fetch", "git -c 'http.postBuffer=1;x' fetch",
+])
+def test_round2_escalates(capsys, command):
+    code, verdicts, err = _check(capsys, command)
+    assert code == 2, (verdicts, err)
+    assert "ESCALATE" in verdicts
+
+
+@pytest.mark.parametrize("command", [
+    # shipped merge strategies
+    "git merge -s ort topic", "git merge -s recursive topic", "git merge -s resolve topic",
+    "git merge -s octopus a b", "git merge -s ours topic", "git merge -s subtree topic",
+    "git merge -Xtheirs topic", "git merge -X ours topic", "git rebase -s ort main",
+    "git pull -s recursive origin main", "git cherry-pick --strategy=ort abc",
+    "git merge -m 'use -s custom later' topic", "git cherry-pick -s abc",
+    # gh forwarding with ordinary flags
+    "gh repo clone o/r -- --depth=1", "gh repo clone o/r dir -- --branch main",
+    "gh gist clone 123", "gh repo fork o/r --clone",
+    "gh codespace ssh -c x", "gh codespace ssh -c x -- -i key -p 2222",
+    "gh codespace ssh -c x -- -o IdentitiesOnly=yes", "gh codespace ssh -c x ls",
+    "gh config set editor vim", "gh config set pager cat",
+    "gh config set git_protocol ssh", "gh codespace cp --codespace=x -- -P 2222 a remote:b",
+    "gh config get editor", "gh alias set co 'pr checkout'",
+    "gh extension install o/gh-x",
+    # kubectl config without programs
+    "kubectl config set-credentials x --token=t",
+    "kubectl config set users.x.token t", "kubectl config set clusters.c.server https://h",
+    "kubectl kustomize /tmp/c",
+    # helm
+    "helm pull oci://r/c", "helm repo add r https://h/r", "helm install api oci://r/c -n dev",
+    "helm template api ./chart -f values.yaml", "helm template api ./chart -f https://h/v.yaml",
+    "helm template api ./chart --set-file x=file.txt",
+    "helm template api file:///tmp/chart",
+    # 15. --no-<value option>
+    "git config get --no-type user.name", "git config --no-type --get user.name",
+    "git config set --no-type user.name Agent", "git config --no-comment user.name Agent",
+    # 16. everyday keys with exact values
+    "git -c core.preloadindex=false status", "git -c core.preloadindex status",
+    "git -c fetch.parallel=4 fetch", "git -c http.version=HTTP/1.1 fetch",
+    "git -c http.version=HTTP/2 fetch", "git -c submodule.fetchJobs=8 fetch",
+    "git -c merge.ff=only merge topic", "git -c fetch.pruneTags=true fetch",
+    "git -c http.postBuffer=524288000 push origin main", "git -c http.postBuffer=500m fetch",
+    "git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 fetch",
+    "git -c credential.interactive=never fetch", "git -c credential.interactive=false fetch",
+    "git -c feature.manyFiles=true status", "git -c maintenance.auto=false fetch",
+    # 17. a companion of a program that is not reached
+    "GIT_PAGER=cat LESSOPEN=/tmp/x git log", "GIT_PAGER= LESS=-k/tmp/k git log",
+    "LESSOPEN=/tmp/x git --no-pager log", "GH_PAGER=cat LESSOPEN=/tmp/x gh pr list",
+    "GIT_EDITOR=true VIMINIT=x git commit", "GIT_EDITOR=: SPELL=/tmp/x git commit",
+    "VIMINIT=x kubectl get pods -n dev", "LESSOPEN=x kubectl get pods -n dev",
+    "XDG_DATA_HOME=/home/agent/.local/share kubectl get pods -n dev",
+    "VIMINIT=x helm list", "KUBE_EDITOR=true VIMINIT=x kubectl edit deployment/web -n dev",
+    # 18. a clone directory or a remote name is not a URL
+    "git clone https://h/r hg::directory", "git clone -b main https://h/r 1x::dir",
+    "git submodule add https://h/r x::path", "git remote add x::name https://h/r",
+    # remove-section writes nothing that runs
+    "git config remove-section core", "git config --remove-section alias",
+])
+def test_round2_keeps_its_verdict(capsys, command):
+    code, verdicts, err = _check(capsys, command)
+    assert verdicts == {"ALLOW"}, (code, verdicts, err)
+
+
+@pytest.mark.parametrize("command", [
+    "VIMINIT=x git commit", "LESSOPEN=x git log", "VIMINIT=x kubectl edit deployment/web -n d",
+    "GIT_EDITOR=true GIT_SEQUENCE_EDITOR=vim VIMINIT=x git rebase -i main",
+    "GIT_EDITOR=vim VIMINIT=x git commit", "GIT_PAGER=less LESSOPEN=x git log",
+    "GIT_PAGER=cat LESSOPEN=x git help log", "GIT_PAGER=cat LESSOPEN=x git log --help",
+    "GH_PAGER=less LESSOPEN=x gh pr list", "LESSOPEN=x gh pr list",
+    "HOME=/home/agent git status", "XDG_CONFIG_HOME=/home/agent/.config gh pr list",
+    "PATH=/usr/bin git status", "HOME=/home/agent kubectl get pods -n dev",
+    "PATH=/usr/bin helm list", "XDG_DATA_HOME=/home/agent/.local/share git log",
+])
+def test_round2_a_reachable_companion_still_escalates(capsys, command):
+    code, verdicts, err = _check(capsys, command)
+    assert code == 2, (verdicts, err)
+
+
+def test_round2_gh_config_empty_values_are_harmless():
+    """The shell reader refuses an empty word (exit 64), so this is the parser's view:
+    an empty pager or browser runs nothing."""
+    from aegis_core.parser import gh_program_reasons
+    assert gh_program_reasons(["gh", "config", "set", "pager", ""]) == []
+    assert gh_program_reasons(["gh", "config", "set", "browser", ""]) == []
+    assert gh_program_reasons(["gh", "config", "set", "browser", "x"]) != []
