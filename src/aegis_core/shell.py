@@ -3152,14 +3152,44 @@ def _pager_reachable(provider: str, env: dict[str, str], intent: Any,
     if provider == "git":
         if params.get("raw_action") == "help" or params.get("informational") == "help":
             return True
-        verb_at = next((i for i, w in enumerate(argv[1:], 1) if not w.startswith("-")),
-                       len(argv))
-        if any(w in ("--no-pager", "-P") for w in argv[1:verb_at]):
+        if "GIT_PAGER" in env and env["GIT_PAGER"] in ("", "cat"):
             return False
-        return not ("GIT_PAGER" in env and env["GIT_PAGER"] in ("", "cat"))
+        return _git_paginates(argv)
     if provider == "github":
         return not ("GH_PAGER" in env and env["GH_PAGER"] in ("", "cat"))
     return False
+
+
+def _git_paginates(argv: list[str]) -> bool:
+    """Whether git may start its pager, from the options before the command as git.c
+    handle_options reads them in order: ``-p``/``--paginate`` turns it on, ``-P``/
+    ``--no-pager`` off, and the last one wins (a value option's word, ``-C -P``, is its
+    value). True whenever the options cannot be read."""
+    from aegis_core.parser import (
+        _GIT_GLOBAL_BOOL_FLAGS,
+        _GIT_GLOBAL_VALUE_FLAGS,
+        _split_leading_globals,
+    )
+
+    try:
+        leading, _rest = _split_leading_globals(
+            argv[1:], value_flags=_GIT_GLOBAL_VALUE_FLAGS, bool_flags=_GIT_GLOBAL_BOOL_FLAGS,
+            tool="git")
+    except (ValueError, IndexError):
+        return True
+    on = True
+    k = 0
+    while k < len(leading):
+        word = leading[k]
+        name = word.lstrip("-").partition("=")[0]
+        if word in ("-p", "--paginate"):
+            on = True
+        elif word in ("-P", "--no-pager"):
+            on = False
+        elif name in _GIT_GLOBAL_VALUE_FLAGS and "=" not in word:
+            k += 1  # its value is the next word
+        k += 1
+    return on
 
 
 # kubectl commands that open an editor: edit, create --edit, apply edit-last-applied

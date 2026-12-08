@@ -767,3 +767,81 @@ def test_round2_gh_config_empty_values_are_harmless():
     assert gh_program_reasons(["gh", "config", "set", "pager", ""]) == []
     assert gh_program_reasons(["gh", "config", "set", "browser", ""]) == []
     assert gh_program_reasons(["gh", "config", "set", "browser", "x"]) != []
+
+
+# --- review round 3 -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("command", [
+    # B1: remote add --mirror takes an attached value only
+    "git remote add -f --mirror origin x::host",
+    "git remote add --mirror origin x::host",
+    "git remote add --mirror=fetch origin x::host",
+    "git remote add -f --tags origin x::host",
+    "git remote add --no-tags origin x::host",
+    "git submodule add --progress x::host path",
+    "git submodule add --dissociate x::host path",
+    "git clone --recurse-submodules x::host dir",
+    "git clone --recurse-submodules=sub x::host dir",
+    "git clone --mirror x::host dir",
+    "git clone -4 x::host dir",
+    # B2: the last of -p/--paginate and -P/--no-pager wins
+    "LESSOPEN=/tmp/x git --no-pager --paginate log",
+    "LESSOPEN=/tmp/x git -P -p log",
+    "LESSOPEN=/tmp/x git --no-pager -C d --paginate log",
+    "LESSOPEN=/tmp/x git -C -P log",
+    # B3: a string-valued credential flag asks for any value
+    "kubectl config set-credentials x --exec-command=false",
+    "kubectl config set-credentials x --exec-arg=false",
+    "kubectl config set-credentials x --exec-interactive-mode=Never",
+    "kubectl config set-credentials x --auth-provider=false",
+    "kubectl config set-credentials x --exec-provide-cluster-info",
+    # B5: the property path under users.<name>
+    "kubectl config set users.a.b.exec.command /tmp/x",
+    "kubectl config set users.exec.exec.command /tmp/x",
+    "kubectl config set users.x.auth-provider.name oidc",
+    "kubectl config set --kubeconfig f users.x.exec.command /tmp/x",
+    "kubectl config set --set-raw-bytes users.x.exec.command /tmp/x",
+    # B6: a scheme as net/url reads it, with or without //
+    "helm template api ./chart -f x:h/values.yaml",
+    "helm template api ./chart --set-file a=x:h/a",
+    "helm template api ./chart --set-file a=f.txt,b=x:h/b",
+    "helm template api ./chart -f X+y.z:v",
+    "helm template api ./chart -f C:/values.yaml",
+    "helm install api x:c -n dev", "helm repo add r x:h/r",
+    "helm install api ./c --repo x:h/r -n dev",
+    # follow-up: difftool and mergetool name a tool
+    "git difftool --tool=meld", "git mergetool --tool=meld", "git difftool -t meld",
+    "git mergetool -t meld", "git mergetool -tmeld", "git difftool -y -tmeld",
+    "git difftool --extcmd=diff", "git difftool -x diff",
+])
+def test_round3_escalates(capsys, command):
+    code, verdicts, err = _check(capsys, command)
+    assert code == 2, (verdicts, err)
+    assert "ESCALATE" in verdicts
+
+
+@pytest.mark.parametrize("command", [
+    "git remote add -f --mirror origin https://h/r",
+    "git remote add --mirror=push x::name https://h/r",
+    "git submodule add --progress https://h/r x::path",
+    "git clone --recurse-submodules https://h/r hg::dir",
+    "LESSOPEN=/tmp/x git -p -P log", "LESSOPEN=/tmp/x git --paginate --no-pager log",
+    "kubectl config set-credentials x --exec-provide-cluster-info=false",
+    "kubectl config set-credentials x --token=false",
+    "gh config set -hgithub.com git_protocol ssh", "gh config set -hgithub.com pager cat",
+    "gh config set -h=github.com pager cat", "gh config set --host=github.com pager cat",
+    "gh alias set -s=false co 'pr checkout'",
+    "kubectl config set contexts.dev.context.namespace exec",
+    "kubectl config set clusters.exec.server https://h",
+    "kubectl config set users.exec.token t",
+    "kubectl config set users.x.token exec",
+    "helm template api ./chart -f dir/a:b.yaml", "helm template api ./chart -f ./x:y.yaml",
+    "helm template api ./chart --set-file a=dir/x:y", "helm template api ./chart -f 1x:y",
+    "helm template api ./chart -f https://h/v.yaml", "helm template api ./chart -f FILE:v",
+    "git difftool", "git mergetool", "git difftool --tool-help", "git mergetool --tool-help",
+    "git difftool -y", "git difftool --gui", "git difftool --dir-diff",
+])
+def test_round3_keeps_its_verdict(capsys, command):
+    code, verdicts, err = _check(capsys, command)
+    assert verdicts == {"ALLOW"}, (code, verdicts, err)

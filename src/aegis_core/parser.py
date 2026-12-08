@@ -1755,31 +1755,66 @@ def from_kubectl_multi(argv: list[str]) -> list[InfrastructureIntent]:
 # programs (kustomize build: --enable-helm runs helm, --helm-command names it,
 # --enable-alpha-plugins runs exec and container functions). kubectl 1.36 has no
 # --enable-exec or --enable-star: the parser refuses them as unknown flags.
+# The string-valued ones ask whatever their value (an empty or "false" command is still
+# stored); the booleans (kubectl's table: exec-provide-cluster-info, enable-helm,
+# enable-alpha-plugins) only when true.
 _KUBECTL_PROGRAM_FLAGS = frozenset({
     "exec-command", "exec-arg", "exec-env", "exec-api-version", "exec-interactive-mode",
-    "exec-provide-cluster-info", "auth-provider", "auth-provider-arg", "enable-helm",
-    "helm-command", "enable-alpha-plugins"})
-# kubectl config set <property>: users.<name>.exec... and users.<name>.auth-provider...
-_KUBECTL_CONFIG_PROGRAM_RE = re.compile(r"(?:^|\.)(?:exec|auth-provider)(?:\.|$)")
+    "auth-provider", "auth-provider-arg", "helm-command"})
+_KUBECTL_PROGRAM_BOOLS = frozenset({"exec-provide-cluster-info", "enable-helm",
+                                    "enable-alpha-plugins"})
+# kubeconfig AuthInfo fields (client-go v0.36 tools/clientcmd/api/types.go json tags): the
+# words that end a user's name in a `kubectl config set` property path, and the two that
+# hold a program.
+_KUBECONFIG_AUTHINFO_FIELDS = frozenset({
+    "-", "client-certificate", "client-certificate-data", "client-key", "client-key-data",
+    "token", "tokenFile", "act-as", "act-as-uid", "act-as-groups", "act-as-user-extra",
+    "username", "password", "auth-provider", "exec", "extensions"})
+
+
+def _kubeconfig_program_path(path: str) -> bool:
+    """Whether a ``kubectl config set`` property path reaches a user's ``exec`` or
+    ``auth-provider``, as kubectl's navigation_step_parser reads it: split on dots; under
+    ``users`` the map key (the user's name, which may hold dots) runs up to the first part
+    after its first that is an AuthInfo field, and the field after it decides."""
+    parts = path.split(".")
+    if parts[0] != "users" or len(parts) < 3:
+        return False
+    rest = parts[2:]
+    known = next((i for i, part in enumerate(rest) if part in _KUBECONFIG_AUTHINFO_FIELDS),
+                 None)
+    if known is None:
+        return False  # the whole rest is the user's name: no field is set
+    return rest[known] in ("exec", "auth-provider")
 
 
 def kubectl_program_reasons(argv: list[str], intents: list[InfrastructureIntent]) -> list[str]:
-    """Why ``kubectl …`` stores or runs a program its command line names: a flag of
-    :data:`_KUBECTL_PROGRAM_FLAGS` that is set (a boolean only when true), and ``kubectl
-    config set`` of a ``users.<name>.exec…`` or ``…auth-provider…`` property (every word after
-    ``set`` is checked, so a flag value read as the property only costs an escalation)."""
+    """Why ``kubectl …`` stores or runs a program its command line names: a string flag of
+    :data:`_KUBECTL_PROGRAM_FLAGS` given at all, a boolean of
+    :data:`_KUBECTL_PROGRAM_BOOLS` that is true, and ``kubectl config set`` whose property
+    path reaches ``users.<name>.exec`` or ``users.<name>.auth-provider``
+    (:func:`_kubeconfig_program_path`). The path is the first operand after ``set`` when
+    every flag on the line is glued (``--kubeconfig=f``) or ``--set-raw-bytes``; otherwise
+    which word is the path is not certain and every word after ``set`` is read as one."""
     reasons = []
     for intent in intents:
         for key, value in intent.params.items():
             name = canonical_key(key)
-            if name in _KUBECTL_PROGRAM_FLAGS and value not in (None, False, "false"):
+            if (name in _KUBECTL_PROGRAM_FLAGS and value is not None) or (
+                    name in _KUBECTL_PROGRAM_BOOLS and value not in (None, False)):
                 reasons.append(f"--{name}")
-    words = [w for w in argv[1:]]
+    words = argv[1:]
     if "config" in words:
         rest = words[words.index("config") + 1:]
         if "set" in rest:
-            reasons.extend(f"config set {w}" for w in rest[rest.index("set") + 1:]
-                           if _KUBECTL_CONFIG_PROGRAM_RE.search(w))
+            args = rest[rest.index("set") + 1:]
+            operands = [w for w in args if not w.startswith("-")]
+            certain = rest[:1] == ["set"] and all(
+                not w.startswith("-") or w.startswith("--set-raw-bytes")
+                or (w.startswith("--") and "=" in w) for w in args)
+            candidates = operands[:1] if certain else operands
+            reasons.extend(f"config set {w}" for w in candidates
+                           if _kubeconfig_program_path(w))
     return reasons
 
 
@@ -5993,14 +6028,33 @@ def from_helm_multi(argv: list[str]) -> list[InfrastructureIntent]:
 # paths are read from disk. Any other scheme is handed to a downloader plugin (helm
 # plugin.yaml downloaders), a program from HELM_PLUGINS.
 _HELM_BUILTIN_SCHEMES = frozenset({"http", "https", "oci", "file"})
-_URL_SCHEME_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)://")
+
+
+def _go_url_scheme(value: str) -> str | None:
+    """The scheme Go's net/url.Parse finds in ``value`` (getScheme), lower-cased as Parse
+    lowers it: a letter, then letters, digits, ``+``, ``-`` and ``.``, up to the first
+    ``:``, with or without ``//`` after it. None when the first character is not a letter
+    or another character comes before any ``:`` (``dir/a:b``, ``./x:y``, ``1x:y``)."""
+    if not value or not (value[0].isascii() and value[0].isalpha()):
+        return None
+    for i, ch in enumerate(value):
+        if ch == ":":
+            return value[:i].lower()
+        if not (ch.isascii() and (ch.isalnum() or ch in "+-.")):
+            return None
+    return None
 
 
 def _helm_downloader_url(value: str) -> bool:
-    """Whether helm hands ``value`` to a downloader plugin: a ``scheme://`` whose scheme
-    (without case, as Go's url.Parse lowers it) is not one helm fetches itself."""
-    match = _URL_SCHEME_RE.match(value)
-    return match is not None and match.group(1).lower() not in _HELM_BUILTIN_SCHEMES
+    """Whether helm may hand ``value`` to a downloader plugin: it has a scheme as net/url
+    reads it (pkg/cli/values/options.go readFile: url.Parse, then getter.ByScheme, which
+    looks among the plugins' schemes too; ``//`` is not needed) that is not one helm
+    serves itself. A one-letter scheme counts as helm counts it (``C:/values.yaml`` has
+    scheme ``c``, which a plugin could serve), so a Windows drive path escalates. The same
+    reading is used for charts, ``repo add`` and ``--repo``, where helm's chart downloader
+    asks for a host as well: there it can only escalate more often than needed."""
+    scheme = _go_url_scheme(value)
+    return scheme is not None and scheme not in _HELM_BUILTIN_SCHEMES
 
 
 def helm_program_reasons(intents: list[InfrastructureIntent]) -> list[str]:
@@ -7919,7 +7973,10 @@ _GIT_PROGRAM_OPTIONS: dict[str, tuple[tuple[str, ...], str]] = {
     # post-checkout does), -c/--config <key>=<value> (checked per key below)
     "clone": (("upload-pack", "template"), "u"),
     "init": (("template",), ""),
-    "difftool": (("extcmd",), "x"),
+    # difftool and mergetool -t/--tool name the external tool they run (--tool-help only
+    # lists them; a bare run uses the configured one, outside the line)
+    "difftool": (("extcmd", "tool"), "xt"),
+    "mergetool": (("tool",), "t"),
     "rebase": (("exec",), "x"),
     # grep -O<pager> / --open-files-in-pager=<pager> (a bare -O uses core.pager)
     "grep": ((), ""),
@@ -7934,9 +7991,10 @@ _GIT_PROGRAM_OPTIONS: dict[str, tuple[tuple[str, ...], str]] = {
 # is walked as git walks it.
 _GIT_VALUE_LETTERS = {
     "clone": "bojuc", "difftool": "xt", "rebase": "xsXC", "instaweb": "dmpb",
-    "init": "b", "push": "o", "archive": "o", "merge": "sXmF", "pull": "sX",
+    "init": "b", "push": "o", "archive": "o", "merge": "sXmF", "pull": "sX", "mergetool": "t",
 }
-_GIT_OPTIONAL_LETTERS = {"rebase": "Sr", "grep": "O", "merge": "S", "pull": "Sr"}
+_GIT_OPTIONAL_LETTERS = {"rebase": "Sr", "grep": "O", "merge": "S", "pull": "Sr",
+                         "mergetool": "O"}
 # Merge strategies git ships (merge.c and git-merge(1), 2.52); any other name runs a
 # git-merge-<name> program from the exec path or PATH. -s is --strategy on merge, pull and
 # rebase; cherry-pick and revert take only --strategy (their -s is --signoff).
@@ -8103,11 +8161,14 @@ _GIT_URL_POSITION_OPTIONS = {
                    "shallow-exclude", "separate-git-dir", "ref-format", "jobs",
                    "bundle-uri", "server-option", "filter"}),
         "lsnqv", "objucj"),
-    "submodule add": (frozenset({"force", "quiet"}),
+    # git-submodule.sh cmd_add: exact spellings only, no prefixes
+    "submodule add": (frozenset({"force", "quiet", "progress", "dissociate"}),
                       frozenset({"branch", "name", "reference", "ref-format", "depth"}),
                       "fq", "b"),
-    "remote add": (frozenset({"fetch", "tags", "no-tags"}),
-                   frozenset({"track", "master", "mirror"}), "f", "tm"),
+    # builtin/remote.c add: --mirror takes a value only after "=" (PARSE_OPT_OPTARG), so it
+    # is with the options that take no next word
+    "remote add": (frozenset({"fetch", "tags", "no-tags", "mirror"}),
+                   frozenset({"track", "master"}), "f", "tm"),
 }
 
 
@@ -9294,9 +9355,11 @@ def gh_program_reasons(argv: list[str]) -> list[str]:
     if group == "codespace" and sub in ("ssh", "cp"):
         return _ssh_forwarded_reasons(after_dash, port_letter="p" if sub == "ssh" else "P")
     if group == "config" and sub == "set":
-        words = _gh_operands(tokens[1:], {"h", "host"})
-        if words is None:
+        # gh config set: -h/--host <host> (pkg/cmd/config/set/set.go)
+        parsed = _gh_pflags(tokens[1:], values={"host": "h"}, bools={})
+        if parsed is None:
             return ["gh config set (unparsed)"]
+        words, _flags = parsed
         if len(words) >= 2 and words[0] in _GH_PROGRAM_CONFIG and not harmless_program(
                 _GH_PROGRAM_CONFIG[words[0]], words[1]):
             return [f"gh config set {words[0]}"]
@@ -9304,35 +9367,81 @@ def gh_program_reasons(argv: list[str]) -> list[str]:
     if group == "alias" and sub == "import":
         return ["gh alias import"]
     if group == "alias" and sub == "set":
-        flags = [t for t in tokens[1:] if t.startswith("-") and t != "-"]
-        words = _gh_operands(tokens[1:], {"clobber", "shell", "s"}, bools=True)
-        if words is None or any(f in ("--shell", "-s") or f.startswith("--shell=")
-                                for f in flags) or (len(words) >= 2
-                                                    and words[1].startswith("!")):
+        # gh alias set: -s/--shell and --clobber, booleans (pkg/cmd/alias/set/set.go)
+        parsed = _gh_pflags(tokens[1:], values={}, bools={"shell": "s", "clobber": ""})
+        if parsed is None:
+            return ["gh alias set (unparsed)"]
+        words, flags = parsed
+        if flags.get("shell") is True or (len(words) >= 2 and words[1].startswith("!")):
             return ["gh alias set (shell alias)"]
     return []
 
 
-def _gh_operands(tokens: list[str], known: set[str], bools: bool = False) -> list[str] | None:
-    """The operands of a gh command whose only flags are ``known`` (value flags, or
-    booleans with ``bools``); None when another flag is there."""
-    words: list[str] = []
+_GO_TRUE = frozenset({"1", "t", "T", "TRUE", "true", "True"})
+_GO_FALSE = frozenset({"0", "f", "F", "FALSE", "false", "False"})
+
+
+def _gh_pflags(tokens: list[str], values: dict[str, str], bools: dict[str, str]
+               ) -> tuple[list[str], dict[str, Any]] | None:
+    """``tokens`` read as pflag reads them, for a gh command whose only flags are
+    ``values`` (long name to short letter, or "") and ``bools``: ``--name=v``, ``--name v``
+    for a value flag, ``--name[=bool]`` for a boolean; a short cluster letter by letter, a
+    value letter taking ``=v``, the rest of the word (``-hgithub.com``) or the next word;
+    ``--`` ends the flags. Returns ``(operands, flags)``, or None for a flag the table does
+    not have or a boolean value Go's ParseBool refuses."""
+    shorts = {s: n for n, s in {**values, **bools}.items() if s}
+    operands: list[str] = []
+    flags: dict[str, Any] = {}
     k = 0
     while k < len(tokens):
         tok = tokens[k]
         if tok == "--":
-            words.extend(tokens[k + 1:])
+            operands.extend(tokens[k + 1:])
             break
-        if tok.startswith("-") and tok != "-":
-            name, eq, _glued = tok.lstrip("-").partition("=")
-            if name not in known:
+        if tok.startswith("--"):
+            name, eq, value = tok[2:].partition("=")
+            if name in values:
+                if not eq:
+                    if k + 1 >= len(tokens):
+                        return None
+                    k += 1
+                    value = tokens[k]
+                flags[name] = value
+            elif name in bools:
+                if eq and value not in _GO_TRUE | _GO_FALSE:
+                    return None
+                flags[name] = not eq or value in _GO_TRUE
+            else:
                 return None
-            if not bools and not eq:
-                k += 1
+        elif tok.startswith("-") and tok != "-":
+            rest = tok[1:]
+            while rest:
+                letter, rest = rest[0], rest[1:]
+                name = shorts.get(letter)
+                if name is None:
+                    return None
+                if name in bools:
+                    if rest.startswith("="):
+                        if rest[1:] not in _GO_TRUE | _GO_FALSE:
+                            return None
+                        flags[name] = rest[1:] in _GO_TRUE
+                        break
+                    flags[name] = True
+                    continue
+                if rest.startswith("="):
+                    flags[name] = rest[1:]
+                elif rest:
+                    flags[name] = rest
+                elif k + 1 < len(tokens):
+                    k += 1
+                    flags[name] = tokens[k]
+                else:
+                    return None
+                break
         else:
-            words.append(tok)
+            operands.append(tok)
         k += 1
-    return words
+    return operands, flags
 
 
 def _ssh_forwarded_reasons(words: list[str], port_letter: str = "p") -> list[str]:
