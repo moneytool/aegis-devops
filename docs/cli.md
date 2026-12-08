@@ -349,9 +349,10 @@ Anything else is parsed as the command it is: an option before the help flag
 (`kubectl -n --help delete ns prod` deletes namespace `prod`), `--` before it, a plugin,
 extension or unknown subcommand, and `gh extension exec NAME --help`, which passes the flag to
 the extension and runs it. Some real probes are therefore still refused, for example
-`gcloud version --format json` and `alembic -c x.ini upgrade --help`. The git and aws parsers
-do not resolve aliases at all: `git co` is read as a git command, and an unknown aws service
-as that service.
+`gcloud version --format json` and `alembic -c x.ini upgrade --help`. No parser resolves aliases
+or plugins: a first word that is not one of the tool's own commands is refused (exit 65), since
+kubectl, git and gh would run it as a plugin, an alias or an extension (`kubectl rollback`, `git
+co`, `gh co`), and so is an unknown aws service.
 
 kubectl, helm, flux and argocd flags, and those of the gh commands that change something: each
 tool has a table of its flags, read from its source (kubectl 1.36's `--help` on every command,
@@ -417,7 +418,13 @@ the environment map sees them. **Fail closed:** anything whose argv cannot be kn
 running it is refused as a usage error (exit 64, `command rejected: <reason>`) — command
 substitution (`$(…)`, backticks), `$VAR` outside single quotes, process substitution,
 subshells, here-docs, `eval`/`exec`/`source`/`.`/`xargs`, and unbalanced quotes. Without the
-flag, `aegis check <target>` still treats any shell metacharacter in an argv as a usage error.
+flag, `aegis check argv` and `aegis check <target>` read each argv element as one argument, as
+the program will get it: `;`, `|`, `(`, `<` or a newline inside an element (a JSON patch, a
+jsonpath filter) is text. What is still a usage error (exit 64) is what splitting a shell line on
+spaces leaves: an element that is a control or redirection operator (`;`, `&&`, `|`, `>`, `2>&1`),
+one that starts or ends with `;`, `&` or `|` (`pods;`), and command substitution (`$(`, a
+backtick) anywhere. A wrapper such as `sh -c`, `bash -c`, `env`, `xargs`, `sudo` or `timeout` is not
+a CLI the argv parsers read, so it is refused (exit 65); `aegis check command` unwraps them.
 
 ## Dry runs
 

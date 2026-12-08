@@ -8,6 +8,40 @@ behaviour.
 
 ## [Unreleased]
 
+Three gaps found by a replay of recorded agent kubectl commands.
+
+### Added
+
+- `kubectl set resources` and `kubectl set env` are parsed (they were refused as unsupported,
+  exit 65): actions `set-resources` and `set-env` on each workload named, in the namespace kubectl
+  uses, so a rule on those actions or on `"*"` scoped to a namespace decides them. `--limits` and
+  `--requests` are in `params.limits` / `params.requests` as `{resource: quantity}` (as written; no
+  numeric comparison), the variables in `params.variables` and `params.variables_removed`.
+  `set env --from secret/x` is also a `get` of that secret, `--list --resolve` a `get` of
+  `secret/*` and `configmap/*` (marked), and the variables `--from` or `-` add are unresolved.
+  `set selector`, `set serviceaccount` and `set subject` stay refused. The server-side compiler
+  lists both in client parity; a rule naming them is not compiled (reported `not-enforced`).
+
+### Changed
+
+- `aegis check argv` (and `check <tool>`) read each argv element as one argument: `;`, `|`, `(`,
+  `<` or a newline inside an element, as in a JSON patch or a jsonpath filter, no longer makes the
+  argv a compound shell command (it was exit 64). Still exit 64: an element that is a control or
+  redirection operator, one that starts or ends with `;`, `&` or `|`, and `$(` or a backtick
+  anywhere. `sh -c`, `bash -c`, `env`, `xargs`, `sudo` and other wrappers stay refused in argv
+  mode (exit 65). `aegis check command` is unchanged.
+
+### Fixed
+
+- An unknown kubectl verb was allowed under a policy with no rule on it (`kubectl rollback undo
+  deployment/web -n prod` gave ALLOW), though kubectl runs it as a `kubectl-<verb>` plugin or a
+  kuberc alias. It is now refused (exit 65; the agent hook denies it), as unknown helm, flux,
+  argocd, aws, az and gcloud commands already were. So are `kubectl create <word>` for a word that
+  is not a built-in create subcommand (a `kubectl-create-<word>` plugin), `kubectl rollout <word>`
+  for an unknown subcommand, a git command git does not have (an alias, which may run a shell
+  command, or a `git-<word>` program such as `git lfs`; `git filter-repo` is still read), and a gh
+  command gh does not register (an alias or an extension).
+
 ## [1.4.0] — 2026-11-08
 
 Every parser reads a command as its tool does, or refuses it; scope a command leaves to

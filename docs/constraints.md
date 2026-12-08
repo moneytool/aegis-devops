@@ -149,7 +149,8 @@ kubectl hands words after `--` to most verbs as plain operands. `kubectl describ
 payments-0` names two pods, `kubectl delete widgets foo -- bar` names two objects, and `kubectl
 describe pod pay -- other` has three words, so it is exact and takes no prefix. This holds for
 `annotate`, `autoscale`, `certificate`, `cordon`, `cp`, `delete`, `describe`, `drain`, `edit`,
-`expose`, `get`, `label`, `patch`, `rollout`, `scale`, `set image`, `taint`, `uncordon` and `wait`,
+`expose`, `get`, `label`, `patch`, `rollout`, `scale`, `set env`, `set image`, `set resources`,
+`taint`, `uncordon` and `wait`,
 and for `attach` when it gives the second of its two words. `exec`, `run`, `create` and `debug` treat
 them as a command, and `logs`, `port-forward` and `top` take their target from what comes first. With
 nothing before the `--` (`kubectl delete -- pod x`) the hook refuses the command.
@@ -164,13 +165,31 @@ under one on `gadget/*`, since `widgets` could be its short name. When the comma
 the rule must also be able to match that name: `kubectl delete widgets foo` asks under `widget/foo`
 and `widget/*`, and passes `widget/bar`. A rule on a built-in kind is not affected, and neither is
 a rule written in exactly the command's spelling, which decides as usual. `exec`, `logs`, `rollout`,
-`set image` and `taint` stay as they were, since kubectl refuses a custom kind on them. A custom
+`set image`, `set env`, `set resources` and `taint` stay as they were, since kubectl refuses a
+custom kind on them. A custom
 kind's real names stay unresolved, since they are only in the cluster, and a custom resource whose
 name is also in the built-in table counts as the built-in kind.
 
 (Before v0.2.1 these produced `api-0` and `node1/*`, and plural kinds such as `storageclasses`
 were kept plural, so a rule written for the normal form missed them. Rules written against the
 old forms need updating.)
+
+`kubectl set image`, `set resources` and `set env` change the workloads they name, in the namespace
+kubectl uses, with the actions `set-image`, `set-resources` and `set-env`: a rule on those actions,
+or on `"*"`, scoped to a namespace decides them. What they set is in params for a rule's scope:
+`images` (container: image), `limits` and `requests` (resource: quantity, kept as written, so
+`limits.memory: "128Mi"` or a glob such as `"*Gi"` matches, but there is no numeric comparison and
+`0.5Gi` is not `512Mi`), and `variables` (name: value) with `variables_removed`. `set env --from
+secret/x` also reads that secret (a `get` intent on `secret/x`), `--list --resolve` reads the
+secrets and config maps the workload refers to (`get` on `secret/*` and `configmap/*`, marked),
+and the variables `--from` or `-` (standard input) add are unknown, so a rule on `variables`
+escalates. `set selector`, `set serviceaccount` and `set subject` are refused.
+
+kubectl runs a first word that is not one of its commands as a `kubectl-<word>` plugin from
+`PATH` or as a kuberc alias, and `create <word>` as a `kubectl-create-<word>` plugin, so what they
+do is not in the argv: the hook refuses them (`kubectl rollback undo deployment/web` exits 65), as
+it refuses an unknown helm, flux, argocd, aws, az or gcloud command. git (aliases, `git-<word>`
+programs) and gh (aliases, extensions) are refused the same way.
 
 `--as`, `--as-group` and `--as-uid` are recorded in `params.impersonate`, and each impersonated
 identity also becomes an intent of its own, `impersonate` on `user/<name>`, `group/<name>` or
