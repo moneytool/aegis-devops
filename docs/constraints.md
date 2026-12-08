@@ -238,7 +238,8 @@ list is not exhaustive (see the end of this section).
   always escalate, as does a write with `--file` to any file but `.gitmodules`; reads and
   removals (`unset`, `remove-section`) keep their verdict, since a removal writes no program.
 - git options that name a program: `--upload-pack` (`clone -u`), `--receive-pack`, `--exec`,
-  `clone`/`init --template`, `difftool -x`, `rebase -x`/`--exec`, `grep -O<pager>`, `send-email
+  `clone`/`init --template`, `difftool -x`, `difftool`/`mergetool -t`/`--tool`,
+  `rebase -x`/`--exec`, `grep -O<pager>`, `send-email
   --sendmail-cmd`/`--to-cmd`/`--cc-cmd`/`--header-cmd`/`--smtp-server=<path>`, `instaweb
   --httpd`/`--browser`, `filter-repo --*-callback`, a merge strategy git does not ship
   (`-s`/`--strategy` on merge, pull and rebase, `--strategy` on cherry-pick and revert; `ort`,
@@ -256,13 +257,17 @@ list is not exhaustive (see the end of this section).
   StrictHostKeyChecking=yes|accept-new` are fine), `config set editor|pager|browser` with a
   value that is not harmless (no browser but empty is), and `alias set` of a shell alias or
   `alias import`.
-- kubectl: `config set-credentials` with an `--exec-*` or `--auth-provider*` flag, `config set`
-  of a `users.<name>.exec…` or `…auth-provider…` property, and `kustomize` with
+- kubectl: `config set-credentials` with a string `--exec-*` or `--auth-provider*` flag (any
+  value) or a true `--exec-provide-cluster-info`, `config set` whose property path reaches
+  `users.<name>.exec` or `users.<name>.auth-provider` (kubectl's own path reading; values and
+  other maps' names do not count), and `kustomize` with
   `--enable-helm`, `--helm-command` or `--enable-alpha-plugins`.
 - helm: `--post-renderer` and `--post-renderer-args` (also under a client dry run and on
-  `template`), and a URL whose scheme is not `http`, `https`, `oci` or `file` (a downloader
-  plugin serves it) as the chart, `repo add`'s URL, `--repo`, a values file or a `--set-file`
-  path.
+  `template`), and a value whose scheme is not `http`, `https`, `oci` or `file` (a downloader
+  plugin may serve it) as the chart, `repo add`'s URL, `--repo`, a values file or a
+  `--set-file` path. The scheme is read as Go's net/url reads it, with or without `//`
+  (`x:h/values.yaml` has one, `dir/a:b` has none); a one-letter scheme counts, as helm counts
+  it, so `C:/values.yaml` asks.
 - environment variables, inline, after `env` or `sudo`, or exported earlier on the same line
   (`shell._PROGRAM_ENV`): for git and gh `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_PAGER`, `PAGER`,
   `MANPAGER`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`, `EDITOR`, `VISUAL`, `GIT_MAN_VIEWER`,
@@ -278,8 +283,8 @@ list is not exhaustive (see the end of this section).
   `PERL5LIB`, `PERLLIB`, `OPENSSL_CONF`, `OPENSSL_MODULES`, `OPENSSL_ENGINES`, `PATH` and
   `HOME`. A pager's companions (`LESSOPEN`, `LESSCLOSE`, `LESSEDIT`, the `LESSKEY` family,
   `MANOPT`; `LESS` and `MORE` unless only their switch letters, so `LESS=FRX` is fine) count
-  only when a pager can run: git unless `GIT_PAGER` is `cat` or empty or `--no-pager` is given
-  (always for help), gh unless `GH_PAGER` is `cat` or empty, never kubectl or helm. An
+  only when a pager can run: git unless `GIT_PAGER` is `cat` or empty or the last of
+  `-p`/`--paginate` and `-P`/`--no-pager` turns it off (always for help), gh unless `GH_PAGER` is `cat` or empty, never kubectl or helm. An
   editor's companions (`VIMINIT`, `EXINIT`, `NEXINIT`, `MYVIMRC`, `MYGVIMRC`, `GVIMINIT`,
   `VIM`, `VIMRUNTIME`, `NVIM_APPNAME`, nano's `SPELL`, and `XDG_DATA_HOME`/`XDG_DATA_DIRS`
   for git and gh) count only when an editor can run: git unless `GIT_EDITOR` is `true` or

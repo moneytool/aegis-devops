@@ -119,7 +119,8 @@ Gaps found by a replay of recorded agent kubectl commands, and by review of the 
     `remove-section`) keep their verdict, since removing a key writes no program.
   - git options that name a program or a directory of hooks: `--upload-pack` (fetch, pull,
     ls-remote, clone `-u`, fetch-pack), `--receive-pack`/`--exec` (push, send-pack), `archive
-    --exec`, `clone`/`init --template`, `difftool -x`/`--extcmd`, `rebase -x`/`--exec`, `grep
+    --exec`, `clone`/`init --template`, `difftool -x`/`--extcmd`, `difftool` and `mergetool`
+    `-t`/`--tool` (`--tool-help` and a plain run keep the verdict), `rebase -x`/`--exec`, `grep
     -O<pager>`, `send-email --sendmail-cmd`, `--to-cmd`, `--cc-cmd`, `--header-cmd` and
     `--smtp-server=<path>`, `instaweb --httpd`/`--browser`, `filter-repo --*-callback`, also
     as a prefix git accepts (`--upload=`) and inside a short cluster (`clone -qu/tmp/x`).
@@ -134,7 +135,10 @@ Gaps found by a replay of recorded agent kubectl commands, and by review of the 
     the URL settings above. git runs `git-remote-<transport>`, and `ext::` runs the address as
     a command. Paths and `host:path` are unchanged. Only URL positions count where the reader
     knows every option: the clone directory, the submodule path and the remote's name are
-    not URLs (`git clone https://h/r hg::dir` keeps its verdict).
+    not URLs (`git clone https://h/r hg::dir` keeps its verdict). The option tables follow
+    builtin/clone.c, builtin/remote.c and git-submodule.sh exactly (`remote add --mirror` and
+    `clone --recurse-submodules` take a value only after `=`); any other option, a prefix or
+    a `--no-` form makes every operand count.
   - a merge strategy git does not ship: `-s`/`--strategy` on merge, pull and rebase, and
     `--strategy` on cherry-pick and revert (their `-s` is `--signoff`). git runs an unknown
     strategy as a `git-merge-<name>` program; `ort`, `recursive`, `resolve`, `octopus`,
@@ -144,21 +148,30 @@ Gaps found by a replay of recorded agent kubectl commands, and by review of the 
     which are checked as `git clone` is; `codespace ssh` and `codespace cp` pass theirs to ssh
     and scp, where only `-i <path>`, a numeric port and `-o IdentitiesOnly`/`-o
     StrictHostKeyChecking=yes|accept-new` keep the verdict; `config set editor|pager|browser`
+    (its flags read as pflag reads them, `-hgithub.com` included)
     (with or without `--host`) stores a program, harmless only with a whole harmless value (no
     browser but empty is); `alias set` of a shell alias (`!` or `--shell`) and `alias import`
     store a shell command. `extension install` runs nothing when it installs (running the
     extension is an unknown gh word, which escalates already).
   - kubectl: `config set-credentials` with `--exec-command`, `--exec-arg`, `--exec-env`,
-    `--exec-api-version`, `--exec-interactive-mode`, `--exec-provide-cluster-info`,
-    `--auth-provider` or `--auth-provider-arg`, and `config set` of a `users.<name>.exec…` or
-    `…auth-provider…` property, store a credential program; `kustomize` with `--enable-helm`,
+    `--exec-api-version`, `--exec-interactive-mode`, `--auth-provider` or
+    `--auth-provider-arg` (any value, `false` included) or a true
+    `--exec-provide-cluster-info`, and `config set` whose property path reaches
+    `users.<name>.exec` or `users.<name>.auth-provider` (read as kubectl's
+    navigation_step_parser reads it: the user's name runs up to the first AuthInfo field; the
+    value and other maps' names do not count, and the path is the first operand when every
+    flag is glued, otherwise every word after `set` is read as one), store a credential
+    program; `kustomize` with `--enable-helm`,
     `--helm-command` or `--enable-alpha-plugins` lets the unread kustomization run programs
     (kubectl 1.36 has no `--enable-exec` or `--enable-star`; the parser refuses them).
   - helm: `--post-renderer` and `--post-renderer-args` (helm 3 runs the executable, helm 4.3 a
-    plugin; a client dry run and `template` run it too, so it is never a rehearsal), and a URL
-    whose scheme a downloader plugin serves (anything but `http`, `https`, `oci`, `file` and
-    plain paths) as the chart, `repo add`'s URL, `--repo`, a `-f`/`--values` file or a
-    `--set-file` path.
+    plugin; a client dry run and `template` run it too, so it is never a rehearsal), and a
+    value with a scheme a downloader plugin may serve as the chart, `repo add`'s URL,
+    `--repo`, a `-f`/`--values` file or a `--set-file` path. The scheme is read as Go's
+    net/url reads it, as helm's readFile does (`x:h/values.yaml` has scheme `x`; `//` is not
+    needed; `dir/a:b` and `./x:y` have none): any scheme but `http`, `https`, `oci` and `file`
+    asks. A one-letter scheme counts as helm counts it, so a Windows drive path
+    (`C:/values.yaml`) asks.
   - environment variables given inline, after `env` or `sudo`, or exported earlier on the same
     line (`export X=…; git …`, `declare -x`): for git and gh `GIT_SSH`, `GIT_SSH_COMMAND`,
     `GIT_PAGER`, `PAGER`, `MANPAGER`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`, `EDITOR`, `VISUAL`,
@@ -177,8 +190,9 @@ Gaps found by a replay of recorded agent kubectl commands, and by review of the 
     `PYTHONUSERBASE`, `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `OPENSSL_CONF`, `OPENSSL_MODULES`,
     `OPENSSL_ENGINES`, `PATH` and `HOME`, with any value, empty included (an empty PATH
     searches the current directory, an empty HOME moves `~/.gitconfig`). The companions of a
-    pager count only when a pager can run (git unless `GIT_PAGER` is `cat` or empty or
-    `--no-pager` is given, but always for help; gh unless `GH_PAGER` is `cat` or empty; never
+    pager count only when a pager can run (git unless `GIT_PAGER` is `cat` or empty or the
+    last of `-p`/`--paginate` and `-P`/`--no-pager` before the command turns it off, but
+    always for help; gh unless `GH_PAGER` is `cat` or empty; never
     for kubectl and helm): `LESSOPEN`, `LESSCLOSE`, `LESSEDIT`, the `LESSKEY` family and
     `MANOPT`, `LESS` unless it is only less's switch letters that take no value (`LESS=FRX`
     keeps the verdict), and `MORE` likewise. The companions of an editor count only when an
