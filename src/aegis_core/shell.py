@@ -47,7 +47,7 @@ import itertools
 import re
 import shlex
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -97,6 +97,12 @@ class SimpleCommand:
     # the words as written were more than the command itself: a launcher, an assignment,
     # `!`, `{`, a reserved word or `coproc` stood in front and was passed over
     unwrapped: bool = False
+    # the shell `scope` was started from (a child inside a background list)
+    parent_scope: int = 0
+    # the variables the child's launcher was given (`X=1 sh -c '…'`): the child starts
+    # with them once; and the ones written in front of this command itself
+    launch_env: tuple[str, ...] = ()
+    own_env: tuple[str, ...] = ()
 
 
 # --- tokenising --------------------------------------------------------------
@@ -120,6 +126,9 @@ SHELL_OPTIONS_END = frozenset({"--", "-"})
 _LEADING_RESERVED = frozenset({"if", "then", "else", "elif", "do", "while", "until"})
 _CLOSING_RESERVED = frozenset({"fi", "done", "esac"})
 _HEADER_RESERVED = frozenset({"for", "select"})
+
+
+_SCOPES = itertools.count(1)  # names for child shells (SimpleCommand.scope)
 
 
 def _strip_reserved(argv: list[str]) -> list[str]:
@@ -299,6 +308,7 @@ def split_compound(command: str) -> list[SimpleCommand]:
     conditional = False  # after `&&` / `||`
     depth = 0  # open if/while/until/for/select bodies and { … } groups
     loop_names: list[str] = []  # for/select names set before the next command
+    list_start = 0  # where the and/or list (or the group or body around it) began
 
     def flush(pipeline: bool, background: bool = False) -> None:
         nonlocal argv, redirects, depth
@@ -344,6 +354,14 @@ def split_compound(command: str) -> list[SimpleCommand]:
         if tok in _SEPARATORS:
             is_pipe = tok in _PIPE_SEPARATORS
             flush(in_pipeline or is_pipe, tok == "&")
+            if tok == "&":
+                # the whole list runs apart, in a shell of its own: what it exports or
+                # unsets stays there (`export X=1 & wait; git status`)
+                scope = next(_SCOPES)
+                for k in range(list_start, len(commands)):
+                    commands[k] = replace(commands[k], scope=scope)
+            if depth == 0 and not is_pipe and tok not in ("&&", "||"):
+                list_start = len(commands)
             in_pipeline = is_pipe
             conditional = tok in ("&&", "||") or (conditional and is_pipe)
             continue
@@ -3523,9 +3541,6 @@ def find_exec_commands(argv: list[str]) -> list[list[str]]:
     return found
 
 
-_SCOPES = itertools.count(1)  # names for child shells (SimpleCommand.scope)
-
-
 def _expand(
     command: str, depth: int
 ) -> Iterator[tuple[SimpleCommand, dict[str, str], list[str]]]:
@@ -3543,8 +3558,9 @@ def _expand(
         if string is None:
             yield (SimpleCommand(argv, simple.redirects, simple.in_pipeline, simple.stdin_pipe,
                                  bool(argv) and globbed(argv[0], wrappers), simple.unsettled,
-                                 simple.loop_names,
-                                 unwrapped=simple.unwrapped or argv != simple.argv),
+                                 simple.loop_names, simple.scope,
+                                 unwrapped=simple.unwrapped or argv != simple.argv,
+                                 own_env=tuple(env)),
                    env, wrappers)
             for inner_argv in find_exec_commands(argv):
                 # find runs CMD without a shell, but the outer shell has already
@@ -3553,7 +3569,8 @@ def _expand(
                                                                 depth + 1):
                     inner_globbed = inner.globbed or bool(inner.argv) and globbed(
                         inner.argv[0], [])
-                    yield (SimpleCommand(inner.argv, inner.redirects, globbed=inner_globbed),
+                    yield (SimpleCommand(inner.argv, inner.redirects, globbed=inner_globbed,
+                                         scope=simple.scope, unwrapped=True),
                            {**env, **inner_env}, [*wrappers, "find -exec", *inner_wrappers])
             continue
         scope = next(_SCOPES)  # one child shell per command string
@@ -3570,6 +3587,9 @@ def _expand(
                     scope,
                     len(wrappers),
                     inner.unwrapped,
+                    simple.scope,
+                    tuple(env),
+                    tuple(inner_env),
                 ),
                 {**env, **inner_env},
                 [*wrappers, *inner_wrappers],
@@ -3752,8 +3772,16 @@ def intents_from_command(command: str, *,
         if any(_may_name_scope_variable(name) for name in simple.loop_names):
             lost = lost or "for " + simple.loop_names[0]  # a loop sets it: not followed
         if simple.scope not in shells:
-            shells[simple.scope] = tuple(set(part) for part in shells[0])
+            if simple.parent_scope not in shells:
+                shells[simple.parent_scope] = tuple(set(part) for part in shells[0])
+            shells[simple.scope] = tuple(set(part) for part in shells[simple.parent_scope])
+            # what the launcher was given (`X=1 sh -c '…'`) the child starts with, once:
+            # its own `unset X` takes it away for the programs after it
+            given = {k for k in simple.launch_env if not _infra_env(k)}
+            shells[simple.scope][0].update(given)
+            shells[simple.scope][2].update(given)
         variables, functions, assigned = shells[simple.scope]
+        own = {k: env[k] for k in simple.own_env if k in env}
         if exports_functions(simple.argv):
             functions.update(exported_names(simple.argv))
         else:
@@ -3770,12 +3798,12 @@ def intents_from_command(command: str, *,
                 lost = lost or shlex.join(simple.argv) or " ".join(f"{k}=" for k in values)
             else:
                 exported.update(values)
-        if simple.argv and env and _basename(simple.argv[0]) in _SPECIAL_BUILTINS:
+        if simple.argv and own and _basename(simple.argv[0]) in _SPECIAL_BUILTINS:
             # POSIX sh keeps an assignment in front of a special builtin (bash outside POSIX
             # mode does not, and the line does not say which runs): a later git, gh, kubectl
             # or helm checks a name off the watched list against its allowlist
-            variables.update(k for k in env if not _infra_env(k))
-            assigned.update(k for k in env if not _infra_env(k))
+            variables.update(k for k in own if not _infra_env(k))
+            assigned.update(k for k in own if not _infra_env(k))
         if simple.argv and (_basename(simple.argv[0]) in ("readonly", "alias", "enable")
                             or _basename(simple.argv[0]) in _DECLARATION_BUILTINS and any(
                                 w.startswith("-") and "r" in w[1:]
@@ -3785,7 +3813,7 @@ def intents_from_command(command: str, *,
             # earlier): no removal is trusted after one, in this shell or the line's own
             frozen.add(simple.scope)
         if (len(wrappers) == simple.launch_wrappers and not simple.in_pipeline
-                and not simple.unsettled and not env and not simple.redirects
+                and not simple.unsettled and not own and not simple.redirects
                 and not simple.unwrapped
                 and simple.scope not in frozen and 0 not in frozen
                 and simple.argv and "/" not in simple.argv[0]):
@@ -3803,7 +3831,8 @@ def intents_from_command(command: str, *,
             # variables, `export SHELLOPTS; unset SHELLOPTS`, cannot be unset)
             gone, are_functions = unexported_names(simple.argv)
             if simple.argv[0] == "export" and simple.scope and (
-                    wrappers[simple.launch_wrappers - 1] != "bash -c"):
+                    not simple.launch_wrappers
+                    or wrappers[simple.launch_wrappers - 1] != "bash -c"):
                 gone = []
             if are_functions:
                 functions.difference_update(gone)
@@ -3833,7 +3862,11 @@ def intents_from_command(command: str, *,
             raise ShellRejected(ENV_CHANGE_REASON, shlex.join(simple.argv))
         if exported:
             env = {**exported, **env}
-        if (variables or functions) and name in _ENV_ALLOWLIST:
+        if name in _ENV_ALLOWLIST:
+            # a variable only the launcher gave, which the child has since removed
+            env = {k: v for k, v in env.items()
+                   if k in own or k not in simple.launch_env or _infra_env(k)
+                   or k in variables or k in functions}
             env = {**dict.fromkeys(sorted(variables | functions), ""), **env}
         destroy = (
             from_terraform_argv(simple.argv) if name in ("terraform", "tofu") else None

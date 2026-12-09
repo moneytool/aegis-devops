@@ -1324,6 +1324,19 @@ def test_round2_a_selector_is_allowed_only_where_its_flag_is(variable, flag, rul
     "sh -c 'BUILD_LABEL=test :'; {cmd}",
     "sh -c 'export BUILD_LABEL=test'; sh -c '{cmd}'",
     "sudo sh -c 'export BUILD_LABEL=test'; {cmd}",
+    # second maintainer recheck: the launcher gives the child a variable once and the child
+    # removes it; an export in a background list stays in that list
+    "BUILD_LABEL=test sh -c 'unset BUILD_LABEL; {cmd}'",
+    "env BUILD_LABEL=test sh -c 'unset BUILD_LABEL; {cmd}'",
+    "BUILD_LABEL=test bash -c 'export -n BUILD_LABEL; {cmd}'",
+    "BUILD_LABEL=test sh -c 'unset BUILD_LABEL; set -e; {cmd}'",
+    "BUILD_LABEL=test sh -c 'unset BUILD_LABEL'; {cmd}",
+    "export BUILD_LABEL=test & wait; {cmd}",
+    "export BUILD_LABEL=test & {cmd}",
+    "true; export BUILD_LABEL=test && true & wait; {cmd}",
+    "{{ export BUILD_LABEL=test; }} & {cmd}",
+    "if true; then export BUILD_LABEL=test; fi & {cmd}",
+    "sh -c 'export BUILD_LABEL=test' & {cmd}",
     # removed inside the child, before the tool the child runs
     "export BUILD_LABEL=test; sh -c 'unset BUILD_LABEL; {cmd}'",
     "sh -c 'export BUILD_LABEL=test; unset BUILD_LABEL; {cmd}'",
@@ -1407,6 +1420,23 @@ def test_a_removed_or_child_shell_export_keeps_the_verdict(tool, form):
     "export BUILD_LABEL=test; typeset +x BUILD_LABEL; {cmd}",
     "sh -c 'export BUILD_LABEL=test; export -n BUILD_LABEL; {cmd}'",
     "dash -c 'export BUILD_LABEL=test; export -n BUILD_LABEL; {cmd}'",
+    # second maintainer recheck: the launcher's variable still reaches the tool, and a
+    # background list's export reaches the tools of that list
+    "BUILD_LABEL=test sh -c '{cmd}'",
+    "BUILD_LABEL=test sh -c '{cmd}; unset BUILD_LABEL'",
+    "BUILD_LABEL=test sh -c 'unset OTHER; {cmd}'",
+    "BUILD_LABEL=test sh -c 'true && unset BUILD_LABEL; {cmd}'",
+    "BUILD_LABEL=test sh -c 'unset BUILD_LABEL; BUILD_LABEL=2 {cmd}'",
+    "BUILD_LABEL=test sh -c 'BUILD_LABEL=2 true; {cmd}'",
+    "BUILD_LABEL=test sh -c 'unset BUILD_LABEL >/dev/null; {cmd}'",
+    "BUILD_LABEL=test sh -c 'export -n BUILD_LABEL; {cmd}'",
+    "SHELLOPTS=x bash -c 'unset SHELLOPTS; {cmd}'",
+    "export BUILD_LABEL=test && {cmd} &",
+    "export BUILD_LABEL=test && sh -c '{cmd}' &",
+    "{{ export BUILD_LABEL=test; {cmd}; }} &",
+    "export BUILD_LABEL=test; true & {cmd}",
+    "export BUILD_LABEL=test; {cmd} &",
+    "export BUILD_LABEL=test; sh -c '{cmd}' &",
     # round 6: a reserved word split over a line continuation
     'export BUILD_LABEL=test; i\\\nf false; th\\\nen "f\\\ni"; unset BUILD_LABEL; f\\\ni; {cmd}',
     # round 4: a quoted word that ends a body, and a plain name next to an assigning one
