@@ -3367,8 +3367,10 @@ def unexported_names(words: list[str]) -> tuple[list[str], bool]:
             return [], False
         functions = False
     names = [word.partition("=")[0] for word in operands]
-    if head == "unset":
-        names = list(operands)  # unset takes names only: `unset A=1` removes nothing
+    if head == "unset" or functions:
+        # unset and the function forms take names only: `unset A=1` and `export -nf
+        # f=x` fail for that word and remove nothing
+        names = list(operands)
     return [n for n in names if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n)], functions
 
 
@@ -3694,6 +3696,10 @@ def _env_change(argv: list[str], env: dict[str, str]) -> tuple[dict[str, str], b
     return None
 
 
+# A lone `&` (not `&&`, `>&`, `&>`, `<&`, `|&`) or the word coproc, anywhere in the text.
+_RUNS_APART_RE = re.compile(r"(?<![&><|])&(?![&>])|\bcoproc\b")
+
+
 def intents_from_command(command: str, *,
                          keep_pipeline_stages: bool = False) -> list[InfrastructureIntent]:
     """Every InfrastructureIntent a shell command string would give rise
@@ -3726,6 +3732,11 @@ def intents_from_command(command: str, *,
     # variable, a function or both: `unset NAME` removes the variable only
     shells: dict[int, tuple[set[str], set[str]]] = {0: (set(), set())}
     frozen: set[int] = set()  # shells where a removal is no longer trusted
+    if _RUNS_APART_RE.search(command):
+        # a background list (`unset X && true & git status` runs the whole list apart,
+        # and only its last command is marked) or a coproc anywhere on the line, quoted
+        # or not: no removal is trusted on it
+        frozen.add(0)
     lost: str | None = None  # a change that cannot be followed came first
     for simple, env, wrappers in _expand(command, 0):
         if any(_may_name_scope_variable(name) for name in simple.loop_names):

@@ -1380,6 +1380,14 @@ def test_a_removed_or_child_shell_export_keeps_the_verdict(tool, form):
     "export BUILD_LABEL=test; /does/not/exist/unset BUILD_LABEL; {cmd}",
     "export BUILD_LABEL=test; ./unset BUILD_LABEL; {cmd}",
     "alias unset=:; export BUILD_LABEL=test; unset BUILD_LABEL; {cmd}",
+    # round 2: a background list runs whole apart, a coproc too, a function operand
+    # with a value fails
+    "export BUILD_LABEL=test; unset BUILD_LABEL && true & {cmd}",
+    "export BUILD_LABEL=test; unset BUILD_LABEL || true & {cmd}",
+    "export BUILD_LABEL=test; coproc unset BUILD_LABEL; {cmd}",
+    "export -f build_label; export -nf build_label=foo; {cmd}",
+    "export -f build_label; unset -f build_label=foo; {cmd}",
+    "sh -c 'export BUILD_LABEL=test; unset BUILD_LABEL && true & {cmd}'",
     "export BUILD_LABEL=test; enable -n unset; unset BUILD_LABEL; {cmd}",
     # a function of that name stays exported when the variable goes
     "export -f build_label; unset build_label; {cmd}",
@@ -1402,6 +1410,7 @@ def test_unexported_names_reads_the_removal():
     assert gone(["unset", "A=1", "$N", "B[0]", "C"]) == (["C"], False)
     assert gone(["export", "-n", "A", "B=2"]) == (["A", "B"], False)
     assert gone(["export", "-nf", "A"]) == (["A"], True)
+    assert gone(["export", "-nf", "A=x", "B"]) == (["B"], True)
     assert gone(["export", "A"]) == ([], False)
     assert gone(["declare", "+x", "A"]) == (["A"], False)
     assert gone(["declare", "-g", "+x", "A"]) == ([], False)

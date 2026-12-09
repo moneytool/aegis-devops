@@ -391,7 +391,8 @@ child starts with what the line had exported by then. A literal `unset X`, `expo
 shell (`export X=1; unset X; git status` keeps its verdict); one that may be skipped, may
 fail or runs apart (after `&&` or `||`, in a loop or `if` body, a pipeline, the background or
 behind a launcher, with a redirection or an assignment in front of it, written as a path,
-or after a `readonly`, `alias` or `enable` on the line) leaves the name in place, and
+after a `readonly`, `alias` or `enable`, or on a line with a background `&` or a
+`coproc` anywhere) leaves the name in place, and
 `unset X` leaves an exported function of that name.
 A bare assignment (`X=1; git status`), a loop variable, `read` and `env -u X` of a name
 outside the watched list set nothing a later program starts with on their own, so they are
