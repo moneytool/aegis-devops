@@ -24,8 +24,8 @@ behaviour.
   or `typeset -x`, `-p` with operands included, or assigned in front of a special builtin, `X=1
   export Y=2`, which POSIX sh keeps) escalates (`unknown-target`) unless the tool's allowlist
   names it or it is checked by value as before. An export counts in the shell it runs in (one
-  inside `sh -c '…'` stays in that child) and until a literal `unset`, `export -n` or `declare
-  +x` that always runs removes it. The allowlist has two groups. Inert names load
+  inside `sh -c '…'` stays in that child) and until a literal `unset` or `export -n` that
+  always runs removes it. The allowlist has two groups. Inert names load
   or run nothing and move no credentials: the locale, time zone, terminal and colour switches,
   `CI`, the user name, and names from git(1), `gh help environment` and `helm --help` such as
   `GIT_TERMINAL_PROMPT`, `GIT_AUTHOR_NAME` and `GH_TOKEN`. Selectors with an accepted flag stand

@@ -1313,8 +1313,7 @@ def test_round2_a_selector_is_allowed_only_where_its_flag_is(variable, flag, rul
     "export BUILD_LABEL=test; unset -v BUILD_LABEL; {cmd}",
     "export BUILD_LABEL=test; unset OTHER BUILD_LABEL; {cmd}",
     "export BUILD_LABEL=test; export -n BUILD_LABEL; {cmd}",
-    "export BUILD_LABEL=test; declare +x BUILD_LABEL; {cmd}",
-    "export BUILD_LABEL=test; typeset +x BUILD_LABEL; {cmd}",
+    "bash -c 'export BUILD_LABEL=test; export -n BUILD_LABEL; {cmd}'",
     "declare -x BUILD_LABEL=test; unset BUILD_LABEL; {cmd}",
     "export -f build_label; unset -f build_label; {cmd}",
     "export -f build_label; export -nf build_label; {cmd}",
@@ -1397,6 +1396,17 @@ def test_a_removed_or_child_shell_export_keeps_the_verdict(tool, form):
     "set -a; export BUILD_LABEL=test; typeset +x BUILD_LABEL=other; {cmd}",
     "set -a; export BUILD_LABEL=test; export -n BUILD_LABEL=other; {cmd}",
     "export BUILD_LABEL=test; export -n BUILD_LABEL=other; {cmd}",
+    # round 5: a shell's own readonly variables, a name the line gave no value, and
+    # removals a POSIX sh does not have
+    "bash -c 'export SHELLOPTS; unset SHELLOPTS; {cmd}'",
+    "export SHELLOPTS=x; unset SHELLOPTS; {cmd}",
+    "export UID=1 EUID=1 PPID=1; unset UID EUID PPID; {cmd}",
+    "export BUILD_LABEL; unset BUILD_LABEL; {cmd}",
+    "dash -c 'export BUILD_LABEL=test; declare +x BUILD_LABEL; {cmd}'",
+    "export BUILD_LABEL=test; declare +x BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; typeset +x BUILD_LABEL; {cmd}",
+    "sh -c 'export BUILD_LABEL=test; export -n BUILD_LABEL; {cmd}'",
+    "dash -c 'export BUILD_LABEL=test; export -n BUILD_LABEL; {cmd}'",
     # round 4: a quoted word that ends a body, and a plain name next to an assigning one
     'export BUILD_LABEL=test; if false; then "fi"; unset BUILD_LABEL; fi; {cmd}',
     'export BUILD_LABEL=test; if false; then f"i"; unset BUILD_LABEL; fi; {cmd}',
@@ -1425,10 +1435,9 @@ def test_unexported_names_reads_the_removal():
     assert gone(["unset", "-n", "A"]) == ([], False)
     assert gone(["unset", "A=1", "$N", "B[0]", "C"]) == ([], False)
     assert gone(["export", "-n", "A", "B=2"]) == ([], False)
-    assert gone(["declare", "+x", "A=2"]) == ([], False)
     assert gone(["export", "-nf", "A"]) == (["A"], True)
     assert gone(["export", "-nf", "A=x", "B"]) == ([], True)
     assert gone(["export", "A"]) == ([], False)
-    assert gone(["declare", "+x", "A"]) == (["A"], False)
-    assert gone(["declare", "-g", "+x", "A"]) == ([], False)
+    assert gone(["declare", "+x", "A"]) == ([], False)
+    assert gone(["/bin/unset", "A"]) == ([], False)
     assert gone(["echo", "unset", "A"]) == ([], False)

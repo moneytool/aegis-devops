@@ -386,9 +386,10 @@ What the environment check sees is the line: a variable set inline, after `env` 
 exported earlier on it (`export`, `declare -x`, `typeset -x`; an export whose value the hook
 cannot read, `export X=$Y`, keeps its name). An export belongs to the shell it runs in: one
 inside `sh -c '…'` reaches the programs of that child and nothing after it on the line, and a
-child starts with what the line had exported by then. A literal `unset X`, `export -n X` or
-`declare +x X` that always runs takes the name away again for the programs after it in that
-shell (`export X=1; unset X; git status` keeps its verdict); one that may be skipped, may
+child starts with what the line had exported by then. A literal `unset X` or bash's
+`export -n X` that always runs takes a name the line exported with a value away again for
+the programs after it in that shell (`export X=1; unset X; git status` keeps its verdict;
+`export -n` counts in the line's own shell and under `bash -c`, `declare +x` does not count); one that may be skipped, may
 fail or runs apart (after `&&` or `||`, in a loop or `if` body, a pipeline, the background or
 behind a launcher, with a redirection or any word in front of it, with a `NAME=value`
 operand, written as a path,

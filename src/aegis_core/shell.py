@@ -3343,37 +3343,33 @@ def exports_functions(words: list[str]) -> bool:
     return any(w.startswith("-") and "f" in w[1:] for w in _declaration_flags(words)[0])
 
 
+# Variables bash itself keeps readonly: `unset` of one fails and it stays exported.
+_SHELL_READONLY = frozenset({"SHELLOPTS", "BASHOPTS", "BASH_VERSINFO", "EUID", "PPID", "UID"})
+
+
 def unexported_names(words: list[str]) -> tuple[list[str], bool]:
     """``(names, functions)``: the literal names a command (``words``, the program first)
     takes out of what later programs start with, and whether they are functions --
-    ``unset NAME`` and ``unset -v NAME`` (variables), ``unset -f NAME`` (functions),
-    ``export -n NAME`` (``-nf``: functions) and ``declare +x NAME`` / ``typeset +x NAME``.
-    Any other option (``unset -n``, ``declare -g +x``) or a word that is not a plain
-    literal name (``$N``, ``A[0]``, ``A=1``) gives nothing for the whole command (``declare
-    +x A A=1`` exports A again under ``set -a``): the names stay, which only
+    ``unset NAME`` and ``unset -v NAME`` (variables), ``unset -f NAME`` (functions) and
+    bash's ``export -n NAME`` (``-nf``: functions). Any other option (``unset -n``), any
+    other builtin (``declare +x``, which a POSIX sh does not have) or a word that is not a
+    plain literal name (``$N``, ``A[0]``, ``A=1``) gives nothing for the whole command
+    (``export -n A A=1`` exports A again under ``set -a``): the names stay, which only
     keeps a later git, gh, kubectl or helm asking."""
-    if not words:
-        return [], False
-    head = _basename(words[0])
-    if head not in ("unset", "export", "declare", "typeset"):
+    if not words or words[0] not in ("unset", "export"):
         return [], False
     flags, operands = _declaration_flags(words)
     letters = "".join(w[1:] for w in flags)
-    plus = any(w.startswith("+") for w in flags)
-    if head == "unset":
-        if plus or letters not in ("", "v", "f"):
+    if any(w.startswith("+") for w in flags):
+        return [], False
+    if words[0] == "unset":
+        if letters not in ("", "v", "f"):
             return [], False
         functions = letters == "f"
-    elif head == "export":
-        if plus or "n" not in letters or set(letters) - set("nf"):
+    else:
+        if "n" not in letters or set(letters) - set("nf"):
             return [], False
         functions = "f" in letters
-    else:
-        if flags != ["+x"]:
-            return [], False
-        functions = False
-    # names only: `unset A=1` and `export -nf f=x` fail for that word, and `export -n
-    # A=1` or `declare +x A=1` assigns, which exports again under `set -a`
     if not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", word) for word in operands):
         return [], functions  # one word that is not a plain name: nothing is trusted
     return list(operands), functions
@@ -3741,8 +3737,9 @@ def intents_from_command(command: str, *,
     # against their allowlist (env_unlisted); the value does not matter there. Kept per
     # shell: the line's own (scope 0) and each `sh -c STRING` child, which starts with what
     # the line had exported by then and takes nothing back to it. A name is held as a
-    # variable, a function or both: `unset NAME` removes the variable only
-    shells: dict[int, tuple[set[str], set[str]]] = {0: (set(), set())}
+    # variable, a function or both (`unset NAME` removes the variable only); the third set
+    # holds the variables exported with a value
+    shells: dict[int, tuple[set[str], ...]] = {0: (set(), set(), set())}
     frozen: set[int] = set()  # shells where a removal is no longer trusted
     if _RUNS_APART_RE.search(_QUOTING_RE.sub("", command)):
         # a background list (`unset X && true & git status` runs the whole list apart,
@@ -3755,10 +3752,17 @@ def intents_from_command(command: str, *,
         if any(_may_name_scope_variable(name) for name in simple.loop_names):
             lost = lost or "for " + simple.loop_names[0]  # a loop sets it: not followed
         if simple.scope not in shells:
-            shells[simple.scope] = (set(shells[0][0]), set(shells[0][1]))
-        variables, functions = shells[simple.scope]
-        (functions if exports_functions(simple.argv) else variables).update(
-            exported_names(simple.argv))
+            shells[simple.scope] = tuple(set(part) for part in shells[0])
+        variables, functions, assigned = shells[simple.scope]
+        if exports_functions(simple.argv):
+            functions.update(exported_names(simple.argv))
+        else:
+            names = exported_names(simple.argv)
+            variables.update(names)
+            # given a value here, so not one of a shell's own readonly variables
+            assigned.update(
+                {w.partition("=")[0].rstrip("+") for w in simple.argv[1:] if "=" in w}
+                & set(names))
         change = _env_change(simple.argv, env)
         if change is not None:
             values, unsure = change
@@ -3771,6 +3775,7 @@ def intents_from_command(command: str, *,
             # mode does not, and the line does not say which runs): a later git, gh, kubectl
             # or helm checks a name off the watched list against its allowlist
             variables.update(k for k in env if not _infra_env(k))
+            assigned.update(k for k in env if not _infra_env(k))
         if simple.argv and (_basename(simple.argv[0]) in ("readonly", "alias", "enable")
                             or _basename(simple.argv[0]) in _DECLARATION_BUILTINS and any(
                                 w.startswith("-") and "r" in w[1:]
@@ -3784,16 +3789,28 @@ def intents_from_command(command: str, *,
                 and not simple.unwrapped
                 and simple.scope not in frozen and 0 not in frozen
                 and simple.argv and "/" not in simple.argv[0]):
-            # a literal `unset NAME`, `export -n NAME` or `declare +x NAME` that always
+            # a literal `unset NAME` or `export -n NAME` that always
             # runs, in this shell: the name no longer reaches the programs after it. One
             # that may be skipped, may fail or runs apart leaves the name in place: after
             # && or ||, in a body, a pipeline or the background, behind a launcher, with a
             # redirection (the builtin is skipped when it fails), an assignment in front
             # (bash restores the exported value afterwards) or any other word passed over
             # in front (`!`, `{`, coproc, however spelt), written as a path (a program,
-            # which cannot change the shell), or after a readonly, an alias or an enable
+            # which cannot change the shell), or after a readonly, an alias or an enable.
+            # `export -n` is bash's: trusted in the line's own shell and under `bash -c`,
+            # not in a child another shell runs (dash rejects it and the name stays). A
+            # variable goes only when the line gave it a value (a shell's own readonly
+            # variables, `export SHELLOPTS; unset SHELLOPTS`, cannot be unset)
             gone, are_functions = unexported_names(simple.argv)
-            (functions if are_functions else variables).difference_update(gone)
+            if simple.argv[0] == "export" and simple.scope and (
+                    wrappers[simple.launch_wrappers - 1] != "bash -c"):
+                gone = []
+            if are_functions:
+                functions.difference_update(gone)
+            else:
+                gone = [n for n in gone if n in assigned and n not in _SHELL_READONLY]
+                variables.difference_update(gone)
+                assigned.difference_update(gone)
         if simple.argv and env and _basename(simple.argv[0]) in _SPECIAL_BUILTINS and any(
                 _infra_env(k) for k in env):
             # POSIX sh keeps an assignment in front of a special builtin (`AWS_PROFILE=x :`)
