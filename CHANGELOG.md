@@ -50,6 +50,32 @@ Gaps found by a replay of recorded agent kubectl commands, and by review of the 
 - `flux export` is a read a read rule decides, no longer a rehearsal: it reads the objects from
   the cluster to print them. With `--with-credentials` it is also a `get` of `secret/*`
   (provider `kubernetes`, marked), since it reads the secret each source names.
+- A real (not dry-run) `helm install` and `helm upgrade` (`upgrade --install` too, and
+  `--dry-run=none` or `=false`) now carry the read the chart's `lookup` makes, as a server dry
+  run already did: a kubernetes `get` on `*/*` in every namespace beside the release change.
+  Every real install or upgrade now escalates under a rule on reads it cannot rule out
+  (`secret/*`, `configmap/*`; `target-unresolved`), and decides under a rule on `*`. Without a
+  rule on reads the verdict is unchanged. `rollback` and `test` use the stored release, `lint`
+  has no cluster client and `diff` is a plugin the parser refuses, so no other helm command
+  carries it; a client dry run and `helm template` without `--validate` still read nothing.
+  `parser.from_helm` still returns the one release, without the read.
+- For git, gh, kubectl and helm the environment check is now an allowlist: a variable set on
+  the checked line (inline, after `env` or `sudo`, or exported earlier with `export`, `declare
+  -x` or `typeset -x`) escalates (`unknown-target`) unless the tool's allowlist names it or it
+  is checked by value as before. The allowlist holds the locale, time zone, terminal and colour
+  switches, `CI`, the user name, and names from git(1), `gh help environment` and `helm --help`
+  that load and run nothing (`GIT_DIR`, `GIT_TERMINAL_PROMPT`, `GIT_AUTHOR_NAME`, `GH_TOKEN`,
+  `GH_REPO`, `KUBECONFIG`, `HELM_NAMESPACE`, ...); it is printed in
+  [constraints](docs/constraints.md). Newly asking: every other name, `AWS_PROFILE=dev kubectl
+  get pods` and `SSH_AUTH_SOCK=… git fetch` among them, `GIT_TRACE`, `GIT_SSL_NO_VERIFY`, the
+  proxy variables, helm's cache, configuration, registry and repository paths
+  (`HELM_CONFIG_HOME`, `HELM_CACHE_HOME`, `HELM_REGISTRY_CONFIG`, `HELM_REPOSITORY_CONFIG`,
+  `HELM_REPOSITORY_CACHE`), `HELM_KUBEAPISERVER`, `HELM_KUBECAFILE`, `HELM_KUBEASUSER`,
+  `HELM_KUBEASGROUPS`, `HELM_KUBETOKEN`, `HELM_KUBEINSECURE_SKIP_TLS_VERIFY`,
+  `HELM_KUBETLS_SERVER_NAME`, `HELM_DRIVER_SQL_CONNECTION_STRING`, and `XDG_CACHE_HOME` and
+  `XDG_CONFIG_HOME` for helm and kubectl. The agent hook keeps the name of an export whose
+  value it cannot read (`export X=$Y; git status` asks). Nothing that asked before stops
+  asking; the value-checked names keep their harmless values. Other tools keep the named list.
 
 ### Fixed
 
@@ -83,8 +109,9 @@ Gaps found by a replay of recorded agent kubectl commands, and by review of the 
   ls-remote …`, `git fetch --upload-pack=/tmp/x …`, `GIT_SSH=/tmp/x git …`,
   `GH_BROWSER=/tmp/x gh browse`, `helm template … --post-renderer /tmp/x`). The claim is
   now: a program, plugin, helper URL or program-selecting setting named on the checked
-  command line for git, gh, kubectl or helm asks a human; the process environment is covered
-  by a named list that is not exhaustive. Every intent of such a command always escalates
+  command line for git, gh, kubectl or helm asks a human; for these four tools the environment
+  set on the line is an allowlist (see Changed), for other tools a named list that is not
+  exhaustive. Every intent of such a command always escalates
   (`unknown-target`; the agent hook asks) unless a rule blocks it, and no `--dry-run` makes
   it a rehearsal (a push dry run still connects). This covers:
   - git `-c <key>=<value>`, `--config-env <key>=<var>`, `GIT_CONFIG_COUNT` with its
@@ -203,7 +230,8 @@ Gaps found by a replay of recorded agent kubectl commands, and by review of the 
     --edit` and `edit-last-applied`, unless the editor it takes is; never for helm):
     `VIMINIT`, `EXINIT`, `NEXINIT`, `MYVIMRC`, `MYGVIMRC`, `GVIMINIT`, `VIM`, `VIMRUNTIME`,
     `NVIM_APPNAME`, nano's `SPELL`, and for git and gh `XDG_DATA_HOME` and `XDG_DATA_DIRS`.
-    This list is by name and not exhaustive.
+    These names are checked by value; for git, gh, kubectl and helm any other name off their
+    allowlist asks (see Changed).
   Harmless values keep the verdict, each compared whole, never by its first word: a pager of
   `cat`, `less`, `more` or empty; an editor of `true`, `:`, `vi`, `vim`, `nvim`, `nano` or empty
   (emacs is not on the list: it loads Lisp from places a short check cannot cover); `GIT_SSH`
@@ -232,12 +260,15 @@ Gaps found by a replay of recorded agent kubectl commands, and by review of the 
 
 ### Known gaps (pre-existing, not addressed here)
 
-- The environment check is a list of names, and it is not exhaustive: a variable the list
-  does not name that changes what a tool or a library it loads runs (another loader, another
-  interpreter's startup variable) is not seen. A hardened deployment should run the agent
-  with a fixed environment instead of relying on this list. PATH, HOME and `XDG_CONFIG_*`
-  ask for git and gh with any value, a deliberate choice (`HOME=/home/agent git status`
-  asks); a trusted baseline for them is future work.
+- The environment check sees only the line. For git, gh, kubectl and helm it is an allowlist
+  of names set there; a bare assignment, a loop variable, `read` and a removal of a name
+  outside the watched list are not followed (such a name reaches the tool only when it is
+  already exported), and the environment the agent inherits is not seen. For other tools it
+  is a list of names, and it is not exhaustive: a variable the list does not name that
+  changes what a tool or a library it loads runs is not seen. A hardened deployment should
+  run the agent with a fixed environment. PATH, HOME and `XDG_CONFIG_*` ask for git and gh
+  with any value, a deliberate choice (`HOME=/home/agent git status` asks); a trusted
+  baseline for them is future work.
 - A variable set in an earlier, separate command (another tool call, a profile, a sourced
   file) is out of the gate's view; so is a program a configuration file names (`core.pager` in
   `~/.gitconfig`, a repository's `.git/config` edited by other means, diff and filter drivers
@@ -245,8 +276,6 @@ Gaps found by a replay of recorded agent kubectl commands, and by review of the 
   `git diff --ext-diff` escalates only when the line sets the external diff. A bare
   assignment alone in its own part (`GIT_SSH=/tmp/x; export GIT_SSH; git …`) is refused (exit
   64), as before.
-- A real (not dry-run) `helm install|upgrade` also runs a chart's `lookup`; that read is not
-  added, since every install would then escalate under any read rule. A maintainer decision.
 - Not changed, noted for a later pass: terraform runs git for module sources
   (`GIT_SSH_COMMAND=… terraform init`), and reads `TF_CLI_CONFIG_FILE` (provider
   `dev_overrides`) and `TF_PLUGIN_CACHE_DIR`; helm sends to `HELM_KUBEAPISERVER`; flux, argocd,

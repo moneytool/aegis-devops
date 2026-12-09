@@ -367,10 +367,14 @@ such as `GIT_SSH`, `GH_BROWSER`, `KUBE_EDITOR`, `VIMINIT` or `LESSOPEN` given in
 `env`, or exported earlier on the same line (`export GIT_SSH=…; git push`). The lists and the
 harmless values, each compared whole (`GIT_PAGER=cat`, `EDITOR=vim`, `LESS=FRX`,
 `GIT_SSH_COMMAND='ssh -i key -o IdentitiesOnly=yes'`), are in [constraints](constraints.md).
-The environment is checked by a named list (loader, interpreter and OpenSSL variables, PATH,
-HOME and the tools' own), which is not exhaustive: a hardened deployment runs the agent with a
-fixed environment. A variable set in an earlier, separate command is not in the
-gate's view.
+For git, gh, kubectl and helm the environment is an allowlist: any other variable set on the
+line, inline, after `env` or `sudo`, or exported earlier (`AWS_PROFILE=dev kubectl get pods`,
+`export FOO=1; git status`), escalates the same way. The allowlist (locale, time zone,
+terminal and colour switches, and names from each tool's own documentation that load and run
+nothing, such as `GIT_TERMINAL_PROMPT`, `GH_TOKEN`, `KUBECONFIG` and `HELM_NAMESPACE`) is in
+[constraints](constraints.md). Other tools keep a named list (loader, interpreter and OpenSSL
+variables, PATH and HOME), which is not exhaustive. A variable set in an earlier, separate
+command, or inherited from the agent's own environment, is not in the gate's view.
 
 kubectl, helm, flux and argocd flags, and those of the gh commands that change something: each
 tool has a table of its flags, read from its source (kubectl 1.36's `--help` on every command,
@@ -470,9 +474,11 @@ to print it) is a read, not a rehearsal. `helm install|upgrade|template --dry-ru
 renders the chart with a live `lookup`, which can read any object (secrets included) in any
 namespace: besides the release change, still a rehearsal, it is a kubernetes `get` on `*/*` in
 every namespace that a rule on any kind's reads escalates (`target-unresolved`) and a rule on
-`*` decides. `helm template --validate` is read the same way, since helm 4.3 turns it into a
-server dry run (helm 3 does not, and the line does not say which helm runs). The mode is the
-value the parse gives the last `--dry-run`, so a word another flag takes is not one. A bare
+`*` decides. A real `helm install` or `helm upgrade` (`upgrade --install` too) renders with the
+live `lookup` as well and carries the same read beside its real release change, so under a rule
+on reads it escalates. `helm template --validate` is read the same way, since helm 4.3 turns it
+into a server dry run (helm 3 does not, and the line does not say which helm runs). The mode is
+the value the parse gives the last `--dry-run`, so a word another flag takes is not one. A bare
 `--dry-run`, `=client`, and `helm template` without `--validate` read nothing. A command whose line names a program the tool runs (`git push -n
 --receive-pack=…`, `GIT_SSH_COMMAND=… git push -n`) is never a rehearsal either: it escalates
 (`unknown-target`), since the program runs whatever `--dry-run` says.
