@@ -3705,7 +3705,7 @@ def _env_change(argv: list[str], env: dict[str, str]) -> tuple[dict[str, str], b
 _RUNS_APART_RE = re.compile(
     r"(?<![&><|])&(?![&>])|[{}()]|\b(?:coproc|if|then|else|elif|fi|for|select|while|until|do"
     r"|done|case|esac|function|time)\b")
-_QUOTING_RE = re.compile(r"[\"'\\]")
+_QUOTING_RE = re.compile(r"\\\n|[\"'\\]")  # a line continuation joins a split word
 
 
 def intents_from_command(command: str, *,

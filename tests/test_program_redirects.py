@@ -1407,6 +1407,8 @@ def test_a_removed_or_child_shell_export_keeps_the_verdict(tool, form):
     "export BUILD_LABEL=test; typeset +x BUILD_LABEL; {cmd}",
     "sh -c 'export BUILD_LABEL=test; export -n BUILD_LABEL; {cmd}'",
     "dash -c 'export BUILD_LABEL=test; export -n BUILD_LABEL; {cmd}'",
+    # round 6: a reserved word split over a line continuation
+    'export BUILD_LABEL=test; i\\\nf false; th\\\nen "f\\\ni"; unset BUILD_LABEL; f\\\ni; {cmd}',
     # round 4: a quoted word that ends a body, and a plain name next to an assigning one
     'export BUILD_LABEL=test; if false; then "fi"; unset BUILD_LABEL; fi; {cmd}',
     'export BUILD_LABEL=test; if false; then f"i"; unset BUILD_LABEL; fi; {cmd}',
