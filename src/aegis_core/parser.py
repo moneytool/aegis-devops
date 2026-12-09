@@ -7996,6 +7996,9 @@ _GIT_PROGRAM_OPTIONS: dict[str, tuple[tuple[str, ...], str]] = {
 _GIT_VALUE_LETTERS = {
     "clone": "bojuc", "difftool": "xt", "rebase": "xsXC", "instaweb": "dmpb",
     "init": "b", "push": "o", "archive": "o", "merge": "sXmF", "pull": "sX", "mergetool": "t",
+    # grep: -e <pattern>, -f <file>, -A/-B/-C <num>, -m <num>. The value is the rest of the
+    # word or the next word, whatever it looks like: "-e -Option" searches for "-Option"
+    "grep": "efABCm",
 }
 _GIT_OPTIONAL_LETTERS = {"rebase": "Sr", "grep": "O", "merge": "S", "pull": "Sr",
                          "mergetool": "O"}

@@ -231,6 +231,11 @@ def test_a_dry_run_is_not_a_rehearsal_when_a_program_runs(command):
     "git hook run pre-commit",
     "git grep -O/tmp/x foo",
     "git grep --open-files-in-pager=/tmp/x foo",
+    # a pager option beside a pattern given with -e still asks
+    "git grep -e foo -O/tmp/x",
+    "git grep -e -Option -O/tmp/x",
+    "git grep -O/tmp/x -e -Option",
+    "git grep -ie foo --open-files-in-pager=/tmp/x",
     "git send-email --sendmail-cmd=/tmp/x a.patch",
     "git send-email --smtp-server=/tmp/x a.patch",
     "git send-email --to-cmd=/tmp/x a.patch",
@@ -254,6 +259,10 @@ def test_an_option_or_command_that_runs_a_program_escalates(command):
     "git clone -b main https://h/r", "git clone -qb ubuntu https://h/r",
     "git fetch origin", "git pull origin main", "git push -u origin main",
     "git grep -O foo", "git grep -Oless foo", "git diff --ext-diff",
+    # the word after -e (or glued to it) is the search pattern, whatever it looks like
+    "git grep -e -Option", "git grep -e-Option", "git grep -ie -Option",
+    "git grep -e -O/tmp/x", "git grep -e --open-files-in-pager=/tmp/x",
+    "git grep -f -O/tmp/x", "git grep -C -O/tmp/x foo", "git grep -m -O/tmp/x foo",
     "git submodule update --init", "git bisect start",
     "git commit -m 'std::vector fix'", "git send-email --smtp-server=smtp.example.com a.patch",
     "git archive --format=zip HEAD", "git clone https://h/r",
