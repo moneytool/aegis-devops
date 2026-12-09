@@ -1263,7 +1263,7 @@ def test_round2_git_names_with_an_indirect_path_ask(tool, name):
 
 
 @pytest.mark.parametrize("value", ["", "auto", "dark", "light", "notty", "ascii", "pink",
-                                   "dracula", "tokyo-night"])
+                                   "dracula"])
 def test_round2_glamour_style_built_in_names_keep_their_verdict(value):
     for command in (f"GLAMOUR_STYLE={value} gh pr list",
                     f"export GLAMOUR_STYLE={value}; gh pr list"):

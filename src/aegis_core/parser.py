@@ -7725,7 +7725,7 @@ HARMLESS_PROGRAMS = {
     # gh's markdown style (GLAMOUR_STYLE): glamour's built-in style names; any other value
     # is a path to a JSON style file gh reads
     "glamour_style": frozenset({"", "auto", "dark", "light", "notty", "ascii", "pink",
-                                "dracula", "tokyo-night"}),
+                                "dracula"}),
     # a variable that names a program or a directory of programs: only empty is harmless
     "program": frozenset({""}),
     # PATH, HOME and the XDG directories: empty is no default (an empty PATH searches the

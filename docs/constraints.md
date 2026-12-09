@@ -284,7 +284,7 @@ that is not exhaustive (see the end of this section).
   transport git does not have built in), `XDG_CONFIG_HOME` and `XDG_CONFIG_DIRS`; for gh also
   `GH_BROWSER`, `BROWSER`, `GH_PAGER`, `GH_EDITOR`, `GH_CONFIG_DIR`, `GH_PATH` and
   `GLAMOUR_STYLE` (only glamour's built-in style names `auto`, `dark`, `light`, `notty`,
-  `ascii`, `pink`, `dracula` and `tokyo-night`, or empty, are harmless: any other value is a
+  `ascii`, `pink` and `dracula`, or empty, are harmless: any other value is a
   path to a JSON style file); for kubectl
   `KUBECTL_EXTERNAL_DIFF`, `KUBE_EDITOR` and `EDITOR`; for helm `HELM_PLUGINS`,
   `HELM_DATA_HOME` and `XDG_DATA_HOME`. For all four, with any value (empty included):
