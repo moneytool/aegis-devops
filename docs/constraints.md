@@ -270,7 +270,9 @@ that is not exhaustive (see the end of this section).
   (`x:h/values.yaml` has one, `dir/a:b` has none); a one-letter scheme counts, as helm counts
   it, so `C:/values.yaml` asks.
 - environment variables, inline, after `env` or `sudo`, or exported earlier on the same line
-  (`export`, `declare -x`, `typeset -x`): for git, gh, kubectl and helm, every name that is
+  (`export`, `declare -x`, `typeset -x`, also with `-p` and operands; an assignment in front
+  of a special builtin, `X=1 export Y=2` or `X=1 :`, which POSIX sh keeps): for git, gh,
+  kubectl and helm, every name that is
   neither on the allowlist below nor checked by value, whatever its value (`AWS_PROFILE=dev
   kubectl get pods` asks: the profile may run a `credential_process`). Checked by value
   (`shell._PROGRAM_ENV`): for git and gh `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_PAGER`, `PAGER`,
@@ -296,40 +298,56 @@ that is not exhaustive (see the end of this section).
   `edit`, `create --edit` and `edit-last-applied` unless its editor is, never helm. kubectl's
   `KUBERC` is refused unless it is `off`, as before.
 
-The allowlist (`shell._ENV_ALLOWLIST`), names known not to make the tool, or a library or
-interpreter it starts, load or run something else:
+The allowlist (`shell._ENV_ALLOWLIST`) has two groups.
+
+**Inert** names load or run nothing and move no credentials:
 
 - all four: `LANG`, `LANGUAGE`, `LC_ALL` and every `LC_*` (locale data files), `TZ`, `TERM`,
   `COLORTERM`, `COLUMNS`, `LINES`, `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`, `FORCE_COLOR`,
   `CI`, `USER`, `LOGNAME`.
-- git and gh (git 2.52 git(1)): which repository, index and object store (`GIT_DIR`,
-  `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE`, `GIT_INDEX_VERSION`,
-  `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_NAMESPACE`,
-  `GIT_CEILING_DIRECTORIES`, `GIT_DISCOVERY_ACROSS_FILESYSTEM`, `GIT_DEFAULT_HASH`,
-  `GIT_DEFAULT_REF_FORMAT`), `GIT_CONFIG_NOSYSTEM`, identity and dates (`GIT_AUTHOR_NAME`,
-  `GIT_AUTHOR_EMAIL`, `GIT_AUTHOR_DATE`, the same three `GIT_COMMITTER_*`, `EMAIL`), `GIT_DIFF_OPTS`, `GIT_DIFF_PATH_COUNTER`,
-  `GIT_DIFF_PATH_TOTAL`, `GIT_MERGE_VERBOSITY`, `GIT_MERGE_AUTOEDIT`, the pathspec switches
-  (`GIT_LITERAL_PATHSPECS`, `GIT_GLOB_PATHSPECS`, `GIT_NOGLOB_PATHSPECS`,
-  `GIT_ICASE_PATHSPECS`), `GIT_TERMINAL_PROMPT`, `GIT_FLUSH`, `GIT_PROGRESS_DELAY`,
-  `GIT_ADVICE`, `GIT_OPTIONAL_LOCKS`, `GIT_REFLOG_ACTION`, `GIT_REF_PARANOIA`,
-  `GIT_NO_REPLACE_OBJECTS`, `GIT_REPLACE_REF_BASE`, `GIT_NO_LAZY_FETCH`,
+- git and gh (git 2.52 git(1)): the index and the object store, which hold data and no
+  configuration or program (`GIT_INDEX_FILE`, `GIT_INDEX_VERSION`, `GIT_OBJECT_DIRECTORY`,
+  `GIT_ALTERNATE_OBJECT_DIRECTORIES`), `GIT_CEILING_DIRECTORIES` (it can only stop the
+  search for a repository earlier), `GIT_DEFAULT_HASH`, `GIT_DEFAULT_REF_FORMAT`,
+  `GIT_CONFIG_NOSYSTEM`, identity and dates (`GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`,
+  `GIT_AUTHOR_DATE`, the same three `GIT_COMMITTER_*`, `EMAIL`), `GIT_DIFF_OPTS`,
+  `GIT_DIFF_PATH_COUNTER`, `GIT_DIFF_PATH_TOTAL`, `GIT_MERGE_VERBOSITY`, `GIT_MERGE_AUTOEDIT`,
+  the pathspec switches (`GIT_LITERAL_PATHSPECS`, `GIT_GLOB_PATHSPECS`,
+  `GIT_NOGLOB_PATHSPECS`, `GIT_ICASE_PATHSPECS`), `GIT_TERMINAL_PROMPT`, `GIT_FLUSH`,
+  `GIT_PROGRESS_DELAY`, `GIT_ADVICE`, `GIT_OPTIONAL_LOCKS`, `GIT_REFLOG_ACTION`,
+  `GIT_REF_PARANOIA`, `GIT_NO_REPLACE_OBJECTS`, `GIT_REPLACE_REF_BASE`, `GIT_NO_LAZY_FETCH`,
   `GIT_PRINT_SHA1_ELLIPSIS`, `GIT_HTTP_USER_AGENT`, `GIT_HTTP_LOW_SPEED_LIMIT`,
   `GIT_HTTP_LOW_SPEED_TIME`, `GIT_SSH_VARIANT` (the argument style for the ssh program
   already chosen), `GIT_LFS_SKIP_SMUDGE`, and `GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>`
   (read only through `GIT_CONFIG_COUNT`, which is checked).
 - gh (`gh help environment`): `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`,
-  `GITHUB_ENTERPRISE_TOKEN`, `GH_HOST`, `GH_REPO`, `GH_DEBUG`, `DEBUG`, `GH_FORCE_TTY`,
-  `GH_PROMPT_DISABLED`, `GH_SPINNER_DISABLED`, `GH_NO_UPDATE_NOTIFIER`,
-  `GH_NO_EXTENSION_UPDATE_NOTIFIER`, `GH_ACCESSIBLE_PROMPTER`, `GH_ACCESSIBLE_COLORS`,
-  `GH_COLOR_LABELS`, `GH_MDWIDTH`, `GLAMOUR_STYLE`.
-- kubectl: `KUBECONFIG` (recorded for policy as before), `KUBECTL_COMMAND_HEADERS`, and
-  `PAGER` and `VISUAL`, which kubectl never runs.
-- helm (`helm --help`): `KUBECONFIG`, `HELM_NAMESPACE` and `HELM_KUBECONTEXT` (recorded for
-  policy), `HELM_DEBUG`, `HELM_MAX_HISTORY`, `HELM_BURST_LIMIT`, `HELM_QPS`, `HELM_DRIVER`,
-  `HELM_NO_PLUGINS`, and `PAGER`, `EDITOR` and `VISUAL`, which helm never runs.
+  `GITHUB_ENTERPRISE_TOKEN` (the identity, sent to the host gh already talks to),
+  `GH_DEBUG`, `DEBUG`, `GH_FORCE_TTY`, `GH_PROMPT_DISABLED`, `GH_SPINNER_DISABLED`,
+  `GH_NO_UPDATE_NOTIFIER`, `GH_NO_EXTENSION_UPDATE_NOTIFIER`, `GH_ACCESSIBLE_PROMPTER`,
+  `GH_ACCESSIBLE_COLORS`, `GH_COLOR_LABELS`, `GH_MDWIDTH`, `GLAMOUR_STYLE`.
+- kubectl: `KUBECTL_COMMAND_HEADERS`, and `PAGER` and `VISUAL`, which kubectl never runs.
+- helm (`helm --help`): `HELM_DEBUG`, `HELM_MAX_HISTORY`, `HELM_BURST_LIMIT`, `HELM_QPS`,
+  `HELM_DRIVER`, `HELM_NO_PLUGINS`, and `PAGER`, `EDITOR` and `VISUAL`, which helm never runs.
 
-Left off on purpose, so they ask: `GIT_TRACE*` and `GIT_CURL_VERBOSE` (a path value writes a
-file), `GIT_SSL_*`, `GIT_ATTR_SOURCE` and `GIT_ATTR_NOSYSTEM` (attributes pick filter and diff
+**Selectors with an accepted flag** do exactly what a command-line flag does that the gate
+already accepts and records, so the variable keeps the flag's verdict:
+
+- kubectl and helm: `KUBECONFIG` (`--kubeconfig`).
+- helm: `HELM_NAMESPACE` (`-n`/`--namespace`), `HELM_KUBECONTEXT` (`--kube-context`).
+- git and gh: `GIT_DIR` (`--git-dir`), `GIT_WORK_TREE` (`--work-tree`), `GIT_NAMESPACE`
+  (`--namespace`).
+- gh: `GH_HOST` (`gh api --hostname`, the host part of `-R`), `GH_REPO` (`-R`/`--repo`).
+
+These are not inert. A kubeconfig can name an exec plugin and another cluster; a git
+directory brings its own configuration (`core.fsmonitor`) and hooks; `GH_HOST` and a
+host-qualified `GH_REPO` send the enterprise token to that host. They are allowed because the
+flag form is, and for both forms this is the existing documented gap: a program a
+configuration file names, and a repository's own configuration, are outside the gate's view.
+
+Left off on purpose, so they ask: `GIT_COMMON_DIR` (the common directory holds the
+repository's configuration and hooks, and no flag names it), `GIT_DISCOVERY_ACROSS_FILESYSTEM`
+(git may then find, and read the configuration of, a repository past a filesystem boundary),
+`GIT_TRACE*` and `GIT_CURL_VERBOSE` (a path value writes a file), `GIT_SSL_*`, `GIT_ATTR_SOURCE` and `GIT_ATTR_NOSYSTEM` (attributes pick filter and diff
 drivers), the proxy variables, `SSH_AUTH_SOCK`, the cloud CLIs' variables (`AWS_PROFILE` and
 the rest), helm's cache, configuration, registry and repository paths (a registry
 configuration names credential helper programs, a repository file names URLs a downloader
@@ -345,9 +363,9 @@ compared whole: a pager `cat`, `less`, `more` or empty; an editor `true`, `:`, `
 only `-i <path>`, `-p <digits>`, `-o IdentitiesOnly=yes|no` and `-o
 StrictHostKeyChecking=yes|accept-new`; kubectl's diff `diff`; git's man viewer `man`; a config
 file `/dev/null`; `pager.<cmd>` as a boolean. A path, a command with other arguments (`less
--R`), shell syntax or any other name escalates. `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`,
-`git -C` and `--git-dir` do not: a repository's own configuration and hooks are outside the
-gate's view for every repository. So is a variable set in an earlier, separate command, and a
+-R`), shell syntax or any other name escalates. `GIT_DIR`, `GIT_WORK_TREE`, `git -C` and
+`--git-dir` do not: a repository's own configuration and hooks are outside the gate's view for
+every repository. `GIT_COMMON_DIR`, which no flag names, asks. So is a variable set in an earlier, separate command, and a
 program a configuration file names (an installed helm plugin, a kubeconfig's `exec` plugin).
 
 What the environment check sees is the line: a variable set inline, after `env` or `sudo`, or
@@ -366,11 +384,11 @@ future work.
 `helm install|upgrade|template --dry-run=server` renders the chart with a live `lookup` (helm
 3.21 and 4.3: a server dry run talks to the cluster), and so does every real `helm install`
 and `helm upgrade` (`upgrade --install` too, and `--dry-run=none` or `=false`), and `helm
-template --validate`
-on helm 4.3 (helm 3 keeps it client-side; the line does not say which helm runs). `lookup` can
-get or list any object the credentials read, secrets included, in any namespace. Besides the
-release change (a rehearsal) such a command is one kubernetes `get` on `*/*` with
-`all_namespaces`, never a rehearsal: a rule on reads of any kind (`secret/*`, `configmap/*`)
+template --validate` on helm 4.3 (helm 3 keeps it client-side; the line does not say which
+helm runs). `lookup` can get or list any object the credentials read, secrets included, in
+any namespace. Besides the release change (a rehearsal under a server dry run, and real on a
+real install or upgrade, so a rule that blocks `release/*` create blocks it) such a command
+is one kubernetes `get` on `*/*` with `all_namespaces`, never a rehearsal: a rule on reads of any kind (`secret/*`, `configmap/*`)
 escalates with `target-unresolved`, since the chart is not read, and a rule on `*` decides.
 So under a rule on reads every real install or upgrade escalates. The mode is the value the
 parse gives the last `--dry-run`. A client-side dry run and `helm template` without

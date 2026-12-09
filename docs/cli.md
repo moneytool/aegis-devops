@@ -369,9 +369,11 @@ harmless values, each compared whole (`GIT_PAGER=cat`, `EDITOR=vim`, `LESS=FRX`,
 `GIT_SSH_COMMAND='ssh -i key -o IdentitiesOnly=yes'`), are in [constraints](constraints.md).
 For git, gh, kubectl and helm the environment is an allowlist: any other variable set on the
 line, inline, after `env` or `sudo`, or exported earlier (`AWS_PROFILE=dev kubectl get pods`,
-`export FOO=1; git status`), escalates the same way. The allowlist (locale, time zone,
-terminal and colour switches, and names from each tool's own documentation that load and run
-nothing, such as `GIT_TERMINAL_PROMPT`, `GH_TOKEN`, `KUBECONFIG` and `HELM_NAMESPACE`) is in
+`export FOO=1; git status`), escalates the same way. The allowlist has inert names (locale,
+time zone, terminal and colour switches, and names from each tool's own documentation that
+load and run nothing, such as `GIT_TERMINAL_PROMPT` and `GH_TOKEN`) and selectors that keep
+the verdict of the flag they stand for (`KUBECONFIG` as `--kubeconfig`, `HELM_NAMESPACE` as
+`-n`, `GIT_DIR` as `--git-dir`, `GH_REPO` as `-R`, ...); both are in
 [constraints](constraints.md). Other tools keep a named list (loader, interpreter and OpenSSL
 variables, PATH and HOME), which is not exhaustive. A variable set in an earlier, separate
 command, or inherited from the agent's own environment, is not in the gate's view.
