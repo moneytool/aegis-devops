@@ -43,6 +43,7 @@ launchers that were stripped are listed in ``metadata["wrappers"]``.
 """
 
 import functools
+import itertools
 import re
 import shlex
 from collections.abc import Iterator
@@ -87,6 +88,12 @@ class SimpleCommand:
     unsettled: bool = False
     # the for/select loop variables set just before this command (the loop's body)
     loop_names: tuple[str, ...] = ()
+    # the child shell this command runs in: 0 for the line's own shell, else a number
+    # shared by the commands of one `sh -c STRING` (watch, script -c, mise exec -c); what
+    # such a command exports or unsets stays in that child
+    scope: int = 0
+    # how many of the wrappers launched that child (the rest are the command's own)
+    launch_wrappers: int = 0
 
 
 # --- tokenising --------------------------------------------------------------
@@ -3292,8 +3299,25 @@ def exported_names(words: list[str]) -> list[str]:
     already exported, which is the inherited environment)."""
     if not words or _basename(words[0]) not in ("export", "declare", "typeset"):
         return []
-    # options as bash's internal_getopt reads them: up to the first operand or `--`; every
-    # word after that is an operand (`export X=1 -n` exports X and only complains about -n)
+    # every word after the options is an operand (`export X=1 -n` exports X and only
+    # complains about -n)
+    flags, operands = _declaration_flags(words)
+    if any(w.startswith("-") and "n" in w[1:] for w in flags):
+        return []  # export -n, declare -n: un-export, nameref (followed in _env_change)
+    if _basename(words[0]) != "export" and not any(
+            w.startswith("-") and "x" in w[1:] for w in flags):
+        return []
+    found = []
+    for word in operands:
+        name = word.partition("=")[0].rstrip("+").partition("[")[0]
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) and not _infra_env(name):
+            found.append(name)
+    return found
+
+
+def _declaration_flags(words: list[str]) -> tuple[list[str], list[str]]:
+    """The option words of a builtin (``words``, the program first) as bash's
+    internal_getopt reads them, up to the first operand or ``--``, and the operands."""
     k, flags = 1, []
     while k < len(words):
         word = words[k]
@@ -3304,17 +3328,48 @@ def exported_names(words: list[str]) -> list[str]:
             break
         flags.append(word)
         k += 1
-    if any(w.startswith("-") and "n" in w[1:] for w in flags):
-        return []  # export -n, declare -n: un-export, nameref (followed in _env_change)
-    if _basename(words[0]) != "export" and not any(
-            w.startswith("-") and "x" in w[1:] for w in flags):
-        return []
-    found = []
-    for word in words[k:]:
-        name = word.partition("=")[0].rstrip("+").partition("[")[0]
-        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) and not _infra_env(name):
-            found.append(name)
-    return found
+    return flags, words[k:]
+
+
+def exports_functions(words: list[str]) -> bool:
+    """Whether the names :func:`exported_names` gives for ``words`` are functions
+    (``export -f``, ``declare -fx``): a later ``unset NAME`` removes a variable of that
+    name first and leaves the function exported."""
+    return any(w.startswith("-") and "f" in w[1:] for w in _declaration_flags(words)[0])
+
+
+def unexported_names(words: list[str]) -> tuple[list[str], bool]:
+    """``(names, functions)``: the literal names a command (``words``, the program first)
+    takes out of what later programs start with, and whether they are functions --
+    ``unset NAME`` and ``unset -v NAME`` (variables), ``unset -f NAME`` (functions),
+    ``export -n NAME`` (``-nf``: functions) and ``declare +x NAME`` / ``typeset +x NAME``.
+    Any other option (``unset -n``, ``declare -g +x``) or a name that is not a plain
+    literal (``$N``, ``A[0]``) gives nothing for that word: the name stays, which only
+    keeps a later git, gh, kubectl or helm asking."""
+    if not words:
+        return [], False
+    head = _basename(words[0])
+    if head not in ("unset", "export", "declare", "typeset"):
+        return [], False
+    flags, operands = _declaration_flags(words)
+    letters = "".join(w[1:] for w in flags)
+    plus = any(w.startswith("+") for w in flags)
+    if head == "unset":
+        if plus or letters not in ("", "v", "f"):
+            return [], False
+        functions = letters == "f"
+    elif head == "export":
+        if plus or "n" not in letters or set(letters) - set("nf"):
+            return [], False
+        functions = "f" in letters
+    else:
+        if flags != ["+x"]:
+            return [], False
+        functions = False
+    names = [word.partition("=")[0] for word in operands]
+    if head == "unset":
+        names = list(operands)  # unset takes names only: `unset A=1` removes nothing
+    return [n for n in names if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n)], functions
 
 
 def _pager_reachable(provider: str, env: dict[str, str], intent: Any,
@@ -3465,6 +3520,9 @@ def find_exec_commands(argv: list[str]) -> list[list[str]]:
     return found
 
 
+_SCOPES = itertools.count(1)  # names for child shells (SimpleCommand.scope)
+
+
 def _expand(
     command: str, depth: int
 ) -> Iterator[tuple[SimpleCommand, dict[str, str], list[str]]]:
@@ -3494,6 +3552,7 @@ def _expand(
                     yield (SimpleCommand(inner.argv, inner.redirects, globbed=inner_globbed),
                            {**env, **inner_env}, [*wrappers, "find -exec", *inner_wrappers])
             continue
+        scope = next(_SCOPES)  # one child shell per command string
         for inner, inner_env, inner_wrappers in _expand(string, depth + 1):
             yield (
                 SimpleCommand(
@@ -3504,6 +3563,8 @@ def _expand(
                     inner.globbed,
                     simple.unsettled or inner.unsettled,
                     inner.loop_names,
+                    scope,
+                    len(wrappers),
                 ),
                 {**env, **inner_env},
                 [*wrappers, *inner_wrappers],
@@ -3659,13 +3720,20 @@ def intents_from_command(command: str, *,
     previous: SimpleCommand | None = None
     exported: dict[str, str] = {}  # literal settings that reach every later command
     # names off the watched list exported earlier: git, gh, kubectl and helm check them
-    # against their allowlist (env_unlisted); the value does not matter there
-    exported_other: dict[str, str] = {}
+    # against their allowlist (env_unlisted); the value does not matter there. Kept per
+    # shell: the line's own (scope 0) and each `sh -c STRING` child, which starts with what
+    # the line had exported by then and takes nothing back to it. A name is held as a
+    # variable, a function or both: `unset NAME` removes the variable only
+    shells: dict[int, tuple[set[str], set[str]]] = {0: (set(), set())}
     lost: str | None = None  # a change that cannot be followed came first
     for simple, env, wrappers in _expand(command, 0):
         if any(_may_name_scope_variable(name) for name in simple.loop_names):
             lost = lost or "for " + simple.loop_names[0]  # a loop sets it: not followed
-        exported_other.update(dict.fromkeys(exported_names(simple.argv), ""))
+        if simple.scope not in shells:
+            shells[simple.scope] = (set(shells[0][0]), set(shells[0][1]))
+        variables, functions = shells[simple.scope]
+        (functions if exports_functions(simple.argv) else variables).update(
+            exported_names(simple.argv))
         change = _env_change(simple.argv, env)
         if change is not None:
             values, unsure = change
@@ -3677,8 +3745,15 @@ def intents_from_command(command: str, *,
             # POSIX sh keeps an assignment in front of a special builtin (bash outside POSIX
             # mode does not, and the line does not say which runs): a later git, gh, kubectl
             # or helm checks a name off the watched list against its allowlist
-            exported_other.update(dict.fromkeys(
-                (k for k in env if not _infra_env(k)), ""))
+            variables.update(k for k in env if not _infra_env(k))
+        if (len(wrappers) == simple.launch_wrappers and not simple.in_pipeline
+                and not simple.unsettled):
+            # a literal `unset NAME`, `export -n NAME` or `declare +x NAME` that always
+            # runs, in this shell: the name no longer reaches the programs after it. One
+            # that may be skipped or runs apart (after && or ||, in a body, a pipeline or
+            # the background, behind a launcher) leaves the name in place
+            gone, are_functions = unexported_names(simple.argv)
+            (functions if are_functions else variables).difference_update(gone)
         if simple.argv and env and _basename(simple.argv[0]) in _SPECIAL_BUILTINS and any(
                 _infra_env(k) for k in env):
             # POSIX sh keeps an assignment in front of a special builtin (`AWS_PROFILE=x :`)
@@ -3701,8 +3776,8 @@ def intents_from_command(command: str, *,
             raise ShellRejected(ENV_CHANGE_REASON, shlex.join(simple.argv))
         if exported:
             env = {**exported, **env}
-        if exported_other and name in _ENV_ALLOWLIST:
-            env = {**exported_other, **env}
+        if (variables or functions) and name in _ENV_ALLOWLIST:
+            env = {**dict.fromkeys(sorted(variables | functions), ""), **env}
         destroy = (
             from_terraform_argv(simple.argv) if name in ("terraform", "tofu") else None
         )

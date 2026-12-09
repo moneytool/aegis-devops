@@ -384,9 +384,16 @@ program a configuration file names (an installed helm plugin, a kubeconfig's `ex
 
 What the environment check sees is the line: a variable set inline, after `env` or `sudo`, or
 exported earlier on it (`export`, `declare -x`, `typeset -x`; an export whose value the hook
-cannot read, `export X=$Y`, keeps its name). A bare assignment (`X=1; git status`), a loop
-variable, `read` and a removal (`unset X`, `env -u X`) of a name outside the watched list set
-nothing a later program starts with on their own, so they are not followed; the variable
+cannot read, `export X=$Y`, keeps its name). An export belongs to the shell it runs in: one
+inside `sh -c '…'` reaches the programs of that child and nothing after it on the line, and a
+child starts with what the line had exported by then. A literal `unset X`, `export -n X` or
+`declare +x X` that always runs takes the name away again for the programs after it in that
+shell (`export X=1; unset X; git status` keeps its verdict); one that may be skipped or runs
+apart (after `&&` or `||`, in a loop or `if` body, a pipeline, the background or behind a
+launcher) leaves the name in place, and `unset X` leaves an exported function of that name.
+A bare assignment (`X=1; git status`), a loop variable, `read` and `env -u X` of a name
+outside the watched list set nothing a later program starts with on their own, so they are
+not followed; the variable
 reaches git only when it is already exported, and the environment the agent inherits (its
 profile, an earlier tool call, a sourced file, a script's own lines) is not in the gate's view.
 A hardened deployment should run the agent with a fixed environment. For other tools

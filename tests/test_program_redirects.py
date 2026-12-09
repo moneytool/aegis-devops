@@ -1303,3 +1303,89 @@ def test_round2_a_selector_is_allowed_only_where_its_flag_is(variable, flag, rul
     for rules in ([], [rule], [other], [_rule("*", ["*"], rule.provider, cid="all")]):
         if _verdict(rules, flag) != "ALLOW":
             assert _verdict(rules, variable) != "ALLOW", rules
+
+
+# -- an export reaches the programs of its own shell, until it is removed (PR 88 review)
+@pytest.mark.parametrize("tool", sorted(TOOL_COMMANDS))
+@pytest.mark.parametrize("form", [
+    # removed for certain before the tool runs
+    "export BUILD_LABEL=test; unset BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; unset -v BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; unset OTHER BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; export -n BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; export -n BUILD_LABEL=other; {cmd}",
+    "export BUILD_LABEL=test; declare +x BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; typeset +x BUILD_LABEL; {cmd}",
+    "declare -x BUILD_LABEL=test; unset BUILD_LABEL; {cmd}",
+    "export -f build_label; unset -f build_label; {cmd}",
+    "export -f build_label; export -nf build_label; {cmd}",
+    "BUILD_LABEL=test :; unset BUILD_LABEL; {cmd}",
+    "BUILD_LABEL=test unset BUILD_LABEL; {cmd}",
+    # exported in a child shell: the line's own shell never has it
+    "sh -c 'export BUILD_LABEL=test'; {cmd}",
+    "bash -c 'export BUILD_LABEL=test; echo hi'; {cmd}",
+    "sh -c 'BUILD_LABEL=test :'; {cmd}",
+    "sh -c 'export BUILD_LABEL=test'; sh -c '{cmd}'",
+    "sudo sh -c 'export BUILD_LABEL=test'; {cmd}",
+    # removed inside the child, before the tool the child runs
+    "export BUILD_LABEL=test; sh -c 'unset BUILD_LABEL; {cmd}'",
+    "sh -c 'export BUILD_LABEL=test; unset BUILD_LABEL; {cmd}'",
+])
+def test_a_removed_or_child_shell_export_keeps_the_verdict(tool, form):
+    command = form.format(cmd=TOOL_COMMANDS[tool])
+    assert not _unknown(command), command
+
+
+@pytest.mark.parametrize("tool", sorted(TOOL_COMMANDS))
+@pytest.mark.parametrize("form", [
+    # the tool runs before the removal, or inside the child that exported
+    "export BUILD_LABEL=test; {cmd}; unset BUILD_LABEL",
+    "export BUILD_LABEL=test; {cmd}; export -n BUILD_LABEL",
+    "sh -c 'export BUILD_LABEL=test; {cmd}'",
+    "sh -c 'export BUILD_LABEL=test; {cmd}; unset BUILD_LABEL'",
+    "sh -c 'export BUILD_LABEL=test'; sh -c 'export BUILD_LABEL=test; {cmd}'",
+    # a child starts with what the line exported, and its removal stays in the child
+    "export BUILD_LABEL=test; sh -c '{cmd}'",
+    "export BUILD_LABEL=test; sh -c 'unset BUILD_LABEL'; {cmd}",
+    "export BUILD_LABEL=test; sh -c 'unset BUILD_LABEL; echo hi'; sh -c '{cmd}'",
+    # a removal that may not run, runs apart, or is not this shell's builtin
+    "export BUILD_LABEL=test; true && unset BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; false || unset BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; unset BUILD_LABEL & {cmd}",
+    "export BUILD_LABEL=test; unset BUILD_LABEL | cat; {cmd}",
+    "export BUILD_LABEL=test; if true; then unset BUILD_LABEL; fi; {cmd}",
+    "export BUILD_LABEL=test; env unset BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; sh -c 'true && unset BUILD_LABEL; {cmd}'",
+    # a removal of something else
+    "export BUILD_LABEL=test; unset OTHER; {cmd}",
+    "export BUILD_LABEL=test; unset BUILD_LABEL=x; {cmd}",
+    "export BUILD_LABEL=test; unset -f BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; unset -n BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; export -nf BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; declare -g +x BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; export -p -n; {cmd}",
+    # a function of that name stays exported when the variable goes
+    "export -f build_label; unset build_label; {cmd}",
+    "export -f build_label; export -n build_label; {cmd}",
+    # exported again after the removal
+    "export BUILD_LABEL=test; unset BUILD_LABEL; export BUILD_LABEL=again; {cmd}",
+])
+def test_an_export_that_still_reaches_the_tool_asks(tool, form):
+    command = form.format(cmd=TOOL_COMMANDS[tool])
+    assert _unknown(command), command
+    assert _verdict([], command) == "ESCALATE"
+
+
+def test_unexported_names_reads_the_removal():
+    gone = _shell.unexported_names
+    assert gone(["unset", "A", "B"]) == (["A", "B"], False)
+    assert gone(["unset", "-v", "A"]) == (["A"], False)
+    assert gone(["unset", "-f", "A"]) == (["A"], True)
+    assert gone(["unset", "-n", "A"]) == ([], False)
+    assert gone(["unset", "A=1", "$N", "B[0]", "C"]) == (["C"], False)
+    assert gone(["export", "-n", "A", "B=2"]) == (["A", "B"], False)
+    assert gone(["export", "-nf", "A"]) == (["A"], True)
+    assert gone(["export", "A"]) == ([], False)
+    assert gone(["declare", "+x", "A"]) == (["A"], False)
+    assert gone(["declare", "-g", "+x", "A"]) == ([], False)
+    assert gone(["echo", "unset", "A"]) == ([], False)
