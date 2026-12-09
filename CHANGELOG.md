@@ -20,31 +20,35 @@ behaviour.
   carries it; a client dry run and `helm template` without `--validate` still read nothing.
   `parser.from_helm` still returns the one release, without the read.
 - For git, gh, kubectl and helm the environment check is now an allowlist: a variable set on
-  the checked line (inline, after `env` or `sudo`, exported earlier with `export`, `declare
-  -x` or `typeset -x`, `-p` with operands included, or assigned in front of a special builtin,
-  `X=1 export Y=2`, which POSIX sh keeps) escalates (`unknown-target`) unless the tool's
-  allowlist names it or it is checked by value as before. The allowlist has two groups. Inert
-  names load or run nothing and move no credentials: the locale, time zone, terminal and
-  colour switches, `CI`, the user name, and names from git(1), `gh help environment` and
-  `helm --help` such as `GIT_TERMINAL_PROMPT`, `GIT_AUTHOR_NAME` and `GH_TOKEN`. Selectors
-  with an accepted flag keep that flag's verdict: `KUBECONFIG` (`--kubeconfig`),
-  `HELM_NAMESPACE` (`-n`), `HELM_KUBECONTEXT` (`--kube-context`), `GIT_DIR` (`--git-dir`),
-  `GIT_WORK_TREE` (`--work-tree`), `GIT_NAMESPACE` (`--namespace`), `GH_HOST` (`--hostname`)
-  and `GH_REPO` (`-R`). They are not inert (a kubeconfig can name an exec plugin, a git
-  directory brings its own configuration and hooks, a host receives the token); they are
-  allowed because the flag form is. Both groups are printed in
+  the checked line (inline, after `env` or `sudo`, exported earlier with `export`, `declare -x`
+  or `typeset -x`, `-p` with operands included, or assigned in front of a special builtin, `X=1
+  export Y=2`, which POSIX sh keeps) escalates (`unknown-target`) unless the tool's allowlist
+  names it or it is checked by value as before. The allowlist has two groups. Inert names load
+  or run nothing and move no credentials: the locale, time zone, terminal and colour switches,
+  `CI`, the user name, and names from git(1), `gh help environment` and `helm --help` such as
+  `GIT_TERMINAL_PROMPT`, `GIT_AUTHOR_NAME` and `GH_TOKEN`. Selectors with an accepted flag stand
+  for a flag the gate accepts: `KUBECONFIG` (`--kubeconfig`), `HELM_NAMESPACE` (`-n`),
+  `HELM_KUBECONTEXT` (`--kube-context`), `GIT_DIR` (`--git-dir`), `GIT_WORK_TREE`
+  (`--work-tree`), `GIT_NAMESPACE` (`--namespace`), `GH_HOST` (`--hostname`) and `GH_REPO`
+  (`-R`). They are not inert (a kubeconfig can name an exec plugin, a git directory brings its
+  own configuration and hooks, a host receives the token); they are allowed because the flag
+  form is. The variable is allowed only where the flag form is; under a rule scoped on what
+  the flag names it can ask where the flag form decides (`GH_REPO=o/r gh pr merge 1` escalates under a
+  block rule scoped `repo: o/r`, which `-R o/r` meets). Both groups are printed in
   [constraints](docs/constraints.md). Newly asking: every other name, `AWS_PROFILE=dev kubectl
-  get pods` and `SSH_AUTH_SOCK=… git fetch` among them, `GIT_COMMON_DIR` (1.5.0 let it
-  through; no flag names it and it holds the configuration and hooks),
-  `GIT_DISCOVERY_ACROSS_FILESYSTEM`, `GIT_TRACE`, `GIT_SSL_NO_VERIFY`, the
-  proxy variables, helm's cache, configuration, registry and repository paths
-  (`HELM_CONFIG_HOME`, `HELM_CACHE_HOME`, `HELM_REGISTRY_CONFIG`, `HELM_REPOSITORY_CONFIG`,
-  `HELM_REPOSITORY_CACHE`), `HELM_KUBEAPISERVER`, `HELM_KUBECAFILE`, `HELM_KUBEASUSER`,
-  `HELM_KUBEASGROUPS`, `HELM_KUBETOKEN`, `HELM_KUBEINSECURE_SKIP_TLS_VERIFY`,
-  `HELM_KUBETLS_SERVER_NAME`, `HELM_DRIVER_SQL_CONNECTION_STRING`, and `XDG_CACHE_HOME` and
-  `XDG_CONFIG_HOME` for helm and kubectl. The agent hook keeps the name of an export whose
-  value it cannot read (`export X=$Y; git status` asks). Nothing that asked before stops
-  asking; the value-checked names keep their harmless values. Other tools keep the named list.
+  get pods` and `SSH_AUTH_SOCK=… git fetch` among them, `GIT_COMMON_DIR` (1.5.0 let it through;
+  no flag names it and it holds the configuration and hooks), `GIT_OBJECT_DIRECTORY`,
+  `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_INDEX_FILE`, `GIT_REPLACE_REF_BASE`, `GLAMOUR_STYLE`
+  with a value that is not one of glamour's built-in style names,
+  `GIT_DISCOVERY_ACROSS_FILESYSTEM`, `GIT_TRACE`, `GIT_SSL_NO_VERIFY`, the proxy variables,
+  helm's cache, configuration, registry and repository paths (`HELM_CONFIG_HOME`,
+  `HELM_CACHE_HOME`, `HELM_REGISTRY_CONFIG`, `HELM_REPOSITORY_CONFIG`, `HELM_REPOSITORY_CACHE`),
+  `HELM_KUBEAPISERVER`, `HELM_KUBECAFILE`, `HELM_KUBEASUSER`, `HELM_KUBEASGROUPS`,
+  `HELM_KUBETOKEN`, `HELM_KUBEINSECURE_SKIP_TLS_VERIFY`, `HELM_KUBETLS_SERVER_NAME`,
+  `HELM_DRIVER_SQL_CONNECTION_STRING`, and `XDG_CACHE_HOME` and `XDG_CONFIG_HOME` for helm and
+  kubectl. The agent hook keeps the name of an export whose value it cannot read (`export X=$Y;
+  git status` asks). Nothing that asked before stops asking; the value-checked names keep their
+  harmless values. Other tools keep the named list.
 
 ### Known gaps
 
