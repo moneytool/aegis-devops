@@ -1320,7 +1320,6 @@ def test_round2_a_selector_is_allowed_only_where_its_flag_is(variable, flag, rul
     "export -f build_label; unset -f build_label; {cmd}",
     "export -f build_label; export -nf build_label; {cmd}",
     "BUILD_LABEL=test :; unset BUILD_LABEL; {cmd}",
-    "BUILD_LABEL=test unset BUILD_LABEL; {cmd}",
     # exported in a child shell: the line's own shell never has it
     "sh -c 'export BUILD_LABEL=test'; {cmd}",
     "bash -c 'export BUILD_LABEL=test; echo hi'; {cmd}",
@@ -1364,6 +1363,24 @@ def test_a_removed_or_child_shell_export_keeps_the_verdict(tool, form):
     "export BUILD_LABEL=test; export -nf BUILD_LABEL; {cmd}",
     "export BUILD_LABEL=test; declare -g +x BUILD_LABEL; {cmd}",
     "export BUILD_LABEL=test; export -p -n; {cmd}",
+    # a removal that fails or is undone (review of the fix): readonly, an assignment in
+    # front (bash restores the exported value), a failed redirection, a program by path
+    "export BUILD_LABEL=test; readonly BUILD_LABEL; unset BUILD_LABEL; {cmd}",
+    "readonly BUILD_LABEL=test; export BUILD_LABEL; unset BUILD_LABEL; {cmd}",
+    "declare -rx BUILD_LABEL=test; unset BUILD_LABEL; {cmd}",
+    "export -r BUILD_LABEL=test; unset BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; readonly OTHER; unset BUILD_LABEL; {cmd}",
+    "readonly BUILD_LABEL; sh -c 'export BUILD_LABEL=test; unset BUILD_LABEL; {cmd}'",
+    "export BUILD_LABEL=test; BUILD_LABEL=other unset BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; BUILD_LABEL=other export -n BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; BUILD_LABEL=other declare +x BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; OTHER=1 unset BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; unset BUILD_LABEL </dev/null/nope; {cmd}",
+    "export BUILD_LABEL=test; unset BUILD_LABEL >/nonexistent/x; {cmd}",
+    "export BUILD_LABEL=test; /does/not/exist/unset BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; ./unset BUILD_LABEL; {cmd}",
+    "alias unset=:; export BUILD_LABEL=test; unset BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; enable -n unset; unset BUILD_LABEL; {cmd}",
     # a function of that name stays exported when the variable goes
     "export -f build_label; unset build_label; {cmd}",
     "export -f build_label; export -n build_label; {cmd}",

@@ -3725,6 +3725,7 @@ def intents_from_command(command: str, *,
     # the line had exported by then and takes nothing back to it. A name is held as a
     # variable, a function or both: `unset NAME` removes the variable only
     shells: dict[int, tuple[set[str], set[str]]] = {0: (set(), set())}
+    frozen: set[int] = set()  # shells where a removal is no longer trusted
     lost: str | None = None  # a change that cannot be followed came first
     for simple, env, wrappers in _expand(command, 0):
         if any(_may_name_scope_variable(name) for name in simple.loop_names):
@@ -3746,12 +3747,25 @@ def intents_from_command(command: str, *,
             # mode does not, and the line does not say which runs): a later git, gh, kubectl
             # or helm checks a name off the watched list against its allowlist
             variables.update(k for k in env if not _infra_env(k))
+        if simple.argv and (_basename(simple.argv[0]) in ("readonly", "alias", "enable")
+                            or _basename(simple.argv[0]) in _DECLARATION_BUILTINS and any(
+                                w.startswith("-") and "r" in w[1:]
+                                for w in _declaration_flags(simple.argv)[0])):
+            # a readonly name cannot be unset, and an alias or `enable -n` may put
+            # something else in a builtin's place (a function definition is rejected
+            # earlier): no removal is trusted after one, in this shell or the line's own
+            frozen.add(simple.scope)
         if (len(wrappers) == simple.launch_wrappers and not simple.in_pipeline
-                and not simple.unsettled):
+                and not simple.unsettled and not env and not simple.redirects
+                and simple.scope not in frozen and 0 not in frozen
+                and simple.argv and "/" not in simple.argv[0]):
             # a literal `unset NAME`, `export -n NAME` or `declare +x NAME` that always
             # runs, in this shell: the name no longer reaches the programs after it. One
-            # that may be skipped or runs apart (after && or ||, in a body, a pipeline or
-            # the background, behind a launcher) leaves the name in place
+            # that may be skipped, may fail or runs apart leaves the name in place: after
+            # && or ||, in a body, a pipeline or the background, behind a launcher, with a
+            # redirection (the builtin is skipped when it fails) or an assignment in front
+            # (bash restores the exported value afterwards), written as a path (a program,
+            # which cannot change the shell), or after a readonly, an alias or an enable
             gone, are_functions = unexported_names(simple.argv)
             (functions if are_functions else variables).difference_update(gone)
         if simple.argv and env and _basename(simple.argv[0]) in _SPECIAL_BUILTINS and any(

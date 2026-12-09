@@ -388,9 +388,11 @@ cannot read, `export X=$Y`, keeps its name). An export belongs to the shell it r
 inside `sh -c '…'` reaches the programs of that child and nothing after it on the line, and a
 child starts with what the line had exported by then. A literal `unset X`, `export -n X` or
 `declare +x X` that always runs takes the name away again for the programs after it in that
-shell (`export X=1; unset X; git status` keeps its verdict); one that may be skipped or runs
-apart (after `&&` or `||`, in a loop or `if` body, a pipeline, the background or behind a
-launcher) leaves the name in place, and `unset X` leaves an exported function of that name.
+shell (`export X=1; unset X; git status` keeps its verdict); one that may be skipped, may
+fail or runs apart (after `&&` or `||`, in a loop or `if` body, a pipeline, the background or
+behind a launcher, with a redirection or an assignment in front of it, written as a path,
+or after a `readonly`, `alias` or `enable` on the line) leaves the name in place, and
+`unset X` leaves an exported function of that name.
 A bare assignment (`X=1; git status`), a loop variable, `read` and `env -u X` of a name
 outside the watched list set nothing a later program starts with on their own, so they are
 not followed; the variable
