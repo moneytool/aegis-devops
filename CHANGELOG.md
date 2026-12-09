@@ -8,6 +8,87 @@ behaviour.
 
 ## [Unreleased]
 
+Gaps found by a replay of recorded agent kubectl commands, and by review of the fixes.
+
+### Added
+
+- `kubectl set resources` and `kubectl set env` are parsed (they were refused as unsupported,
+  exit 65): actions `set-resources` and `set-env` on each workload named, in the namespace kubectl
+  uses, so a rule on those actions or on `"*"` scoped to a namespace decides them. `--limits` and
+  `--requests` are in `params.limits` / `params.requests` as `{resource: quantity}` (as written; no
+  numeric comparison). The variables set are in `params.variables`, as kubectl 1.36 sets them:
+  `-e` first, then the words; the first assignment of a name counts; `--prefix` is put on every
+  name set (`--prefix=APP_ MODE=debug` is `APP_MODE`) and not on a removal
+  (`params.variables_removed`). Setting and removing one name, or a name kubectl does not accept,
+  is refused. `set env --from secret/x` is also a `get` of that secret (not with `--local`,
+  where kubectl takes it from the files), and `--list --resolve` (both; `--resolve` alone reads
+  nothing) a `get` of `secret/*` and `configmap/*` (marked); these reads are never a rehearsal,
+  since kubectl makes them whatever `--dry-run` says. With `--from` or `-` (standard input)
+  every `variables.*` key is unresolved, so a rule scoped on one escalates whatever the command
+  line sets beside them. `set env --list` (with or without assignments) is a `get` of the
+  workload, not a `set-env`: kubectl prints and returns before any patch. `set selector`,
+  `set serviceaccount` and `set subject` stay refused. The server-side compiler lists both in
+  client parity; a rule naming them is not compiled (reported `not-enforced`).
+- gh's own command aliases are read as their command: `cs` (codespace), `at` (attestation),
+  `ext` and `extensions` (extension), `rs` (ruleset), `skill` / `skills`, `agent`, `agents` and
+  `agent-tasks` (agent-task), `a11y` (accessibility).
+
+### Changed
+
+- `aegis check argv` (and `check <tool>`) read each argv element as one argument, as an exec
+  passes it: argv mode assumes the caller runs the argv without a shell (use `check command` for
+  a shell line). `;`, `|`, `&`, `(`, `<` or a newline inside an element, or punctuation at its
+  edge (a JSON patch, a jsonpath filter, `jsonpath={.metadata.name}|`, `MODE=debug&`), no
+  longer makes the argv a compound shell command (it was exit 64); `pods;` is a word. Still exit
+  64: an element that is entirely one of bash's control operators (newline included) or a
+  redirection operator (`2<<`, `2<>`, `2>&-`, `{fd}>`, ...), command substitution (`$(`, a
+  backtick) anywhere, and an element starting with process substitution (`<(`, `>(`).
+  `sh -c`, `bash -c`, `env`, `xargs`, `sudo` and other wrappers stay refused in argv mode (exit
+  65). `aegis check command` is unchanged.
+- `flux export` is a read a read rule decides, no longer a rehearsal: it reads the objects from
+  the cluster to print them. With `--with-credentials` it is also a `get` of `secret/*`
+  (provider `kubernetes`, marked), since it reads the secret each source names.
+
+### Fixed
+
+- An unknown kubectl verb was allowed under a policy with no rule on it (`kubectl rollback undo
+  deployment/web -n prod` gave ALLOW), though kubectl runs it as a `kubectl-<verb>` plugin or a
+  kuberc alias. It is now refused (exit 65; the agent hook denies it), as unknown helm, flux,
+  argocd, aws, az and gcloud commands already were. So are `kubectl create <word>` for any word
+  that is not a built-in create subcommand (a `kubectl-create-<word>` plugin), whatever else the
+  command gives (`kubectl create nuke -f safe.yaml` was read as creating what the manifest holds),
+  and `kubectl rollout <word>` for an unknown subcommand.
+- A git command git does not have (an alias, from any configuration or `-c`, which may run a
+  shell command, or a `git-<word>` program such as `git lfs`) and a gh command gh does not
+  register (an alias or an extension), and `gh extension exec <name>`, kept their own word as an
+  ordinary action, which a policy with no rule on it allowed. They now always escalate
+  (`unknown-target`; the agent hook asks) unless a rule blocks them, and no flag among their words
+  (a `--dry-run`) makes them a rehearsal. The extension is `extension/<name>`, action `exec`
+  (`gh extension exec x` was `extension/exec`). git commands git ships but a build may leave out
+  (`git svn`) are read as git commands. Any git command with `--exec-path=<dir>` (or an inline
+  `GIT_EXEC_PATH=<dir>`) escalates the same way, since git then runs its programs (a command not
+  built in, the remote helper of a push or fetch) from `<dir>`.
+- helm `--set` beside a values file (`-f`) or reused values: a key `--set` gave was taken as known
+  (`unresolved_except_recorded`), but scope matching also meets near spellings and paths the
+  file may set (`safe-mode` for `safe_mode`, a nested `a.b` for a literal `a\.b`, `no-safe` for
+  `safe`), so a rule on `set.safe_mode: debug` could ALLOW `-f v.yaml --set safe_mode=normal`
+  while the file set `safe-mode: debug`. Every `set.*` key is now unresolved beside a values
+  file or reused values, so a rule scoped on `set.*` escalates there; without them `--set`
+  decides as before. The exemption mechanism is removed.
+
+### Known gaps (pre-existing, not addressed here)
+
+- git configuration and options that select a helper program (`-c core.sshCommand=…`,
+  `core.hooksPath`, `core.fsmonitor`, `credential.helper`, `protocol.ext.allow`,
+  `--upload-pack`, `--receive-pack`, `git diff --ext-diff`) leave an ordinary git intent; the
+  agent hook covers some of them separately.
+- git and gh environment variables whose value is a program (`GIT_SSH`, `GIT_SSH_COMMAND`,
+  `GIT_EXTERNAL_DIFF`, `GH_BROWSER`, `GH_PAGER`) are not classified by the gate itself.
+- `GIT_EXEC_PATH` exported earlier in a shell line (rather than given inline before git) is not
+  followed.
+- `helm install|upgrade --dry-run=server` can read cluster objects, secrets included, through a
+  chart's `lookup`; that read is not modelled.
+
 ## [1.4.0] — 2026-11-08
 
 Every parser reads a command as its tool does, or refuses it; scope a command leaves to

@@ -328,7 +328,7 @@ def clauses_for(verb: str, kind: str, flags: frozenset[str]) -> tuple[list[Claus
 
 # A coverage status says whether a rule's meaning reaches the cluster. It does
 # not say the two layers refuse the same commands: the client hook decides on
-# the kubectl verb (the parser's action name; only `set image` and `rollout X`
+# the kubectl verb (the parser's action name; only `set X` and `rollout X`
 # are normalised), a compiled policy on the request, and nothing in a request
 # names the verb that sent it. KUBECTL_REQUESTS says which requests each kubectl
 # write the hook can parse may send, with any of its flags, since the hook sees
@@ -400,6 +400,10 @@ KUBECTL_REQUESTS: dict[str, tuple[_Request, ...]] = {
     "label": (_update("labels"),),
     "scale": (_Request("UPDATE", "scale", _has_scale),),
     "set-image": (_update("images template", _has_containers),),
+    # the containers' resources or env in the pod template (`--from` and `--resolve` only
+    # read the secret or config map, which admission does not see)
+    "set-resources": (_update("resources template", _has_containers),),
+    "set-env": (_update("env template", _has_containers),),
     "rollout-restart": (_update("restart template", _ROLLOUTS),),
     "rollout-undo": (_update("images restart template", _ROLLOUTS),),
     "rollout-pause": (_update("paused", _on("deployment")),),

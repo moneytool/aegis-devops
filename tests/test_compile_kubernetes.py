@@ -376,7 +376,7 @@ _SPELLINGS = {
     "certificate": "certificate approve web",
     "cordon": "cordon web",
     "cp": "cp web:/a b",
-    "create": "create {t}",
+    "create": "create -f web.yaml",
     "debug": "debug web --image=x",
     "delete": "delete {t}",
     "drain": "drain web",
@@ -393,7 +393,9 @@ _SPELLINGS = {
     "rollout-undo": "rollout undo {t}",
     "run": "run web --image=x",
     "scale": "scale {t} --replicas=1",
+    "set-env": "set env {t} A=b",
     "set-image": "set image {t} web=x",
+    "set-resources": "set resources {t} --limits=cpu=1",
     "taint": "taint {t} a=b:NoSchedule",
     "uncordon": "uncordon web",
 }
@@ -405,17 +407,18 @@ _READS_AND_LOCAL = {
     "rollout status", "top", "version", "wait", "auth can-i", "auth whoami",
 }
 # Writes the hook's parser rejects, so the client refuses them.
-_CLIENT_REFUSES = ["set env", "set resources", "set selector", "set serviceaccount", "set subject",
+_CLIENT_REFUSES = ["set selector", "set serviceaccount", "set subject",
                    "diff -f x.yaml", "proxy", "events"]
 _KUBECTL_COMMANDS = {
     "annotate", "apply", "attach", "auth reconcile", "autoscale", "certificate approve",
     "certificate deny", "cordon", "cp", "create", "debug", "delete", "drain", "edit", "exec",
     "expose", "label", "patch", "port-forward", "replace", "rollout pause", "rollout restart",
-    "rollout resume", "rollout undo", "run", "scale", "set image", "taint", "uncordon",
+    "rollout resume", "rollout undo", "run", "scale", "set env", "set image", "set resources",
+    "taint", "uncordon",
 }
 _WRITERS = ["apply", "edit", "patch", "replace"]
 _UPDATES_DEPLOYMENT = ["annotate", "edit", "label", "replace", "rollout-pause", "rollout-restart",
-                       "rollout-resume", "rollout-undo", "set-image"]
+                       "rollout-resume", "rollout-undo", "set-env", "set-image", "set-resources"]
 
 
 def test_every_write_in_the_table_is_spelled_and_parses_to_its_action():
@@ -428,7 +431,7 @@ def test_every_write_in_the_table_is_spelled_and_parses_to_its_action():
 def test_every_kubectl_command_is_placed():
     """Against the lists in `kubectl --help` and its rollout, set, auth and
     certificate subcommands: a write, a read, or refused by the parser."""
-    actions = {c.replace("set image", "set-image").replace("rollout ", "rollout-")
+    actions = {c.replace("set ", "set-").replace("rollout ", "rollout-")
                .replace("certificate approve", "certificate").replace("certificate deny",
                                                                       "certificate")
                .replace("auth reconcile", "auth") for c in _KUBECTL_COMMANDS}
@@ -465,11 +468,12 @@ def test_every_kubectl_command_is_placed():
     ("deployment/*", "apply", "over-enforced",
      sorted(["create", "patch", *_UPDATES_DEPLOYMENT])),
     ("deployment/*", "rollout-undo", "over-enforced",
-     [*_WRITERS, "rollout-restart", "set-image"]),
+     [*_WRITERS, "rollout-restart", "set-env", "set-image", "set-resources"]),
     ("node/*", "patch", "over-enforced",
      ["annotate", "apply", "cordon", "drain", "edit", "label", "replace", "taint", "uncordon"]),
     ("pod/*", "patch", "over-enforced",
-     ["annotate", "apply", "debug", "edit", "label", "replace", "set-image"]),
+     ["annotate", "apply", "debug", "edit", "label", "replace", "set-env", "set-image",
+      "set-resources"]),
     ("certificatesigningrequest/*", "patch", "over-enforced",
      ["annotate", "apply", "certificate", "edit", "label", "replace"]),
     ("role/*", "patch", "over-enforced", ["annotate", "apply", "auth", "edit", "label", "replace"]),
@@ -629,3 +633,13 @@ def test_client_parity_is_in_the_report_for_review(tmp_path):
     assert report.count("client parity") == 1
     cov = json.loads(r.files["coverage.json"])
     assert {x["id"]: x["status"] for x in cov["rules"]} == {"same": "exact", "wide": "exact"}
+
+
+@pytest.mark.parametrize("verb", ["set-env", "set-resources"])
+def test_set_env_and_set_resources_rules_are_client_only(tmp_path, verb):
+    """The client hook parses them; the compiler has no field condition for them, so a rule
+    on them reports it is not enforced at admission (a patch rule on the kind covers them)."""
+    cov = _cov(_compile(tmp_path, _rule("r", "deployment/*", [verb])), "r")
+    assert cov["status"] == "not-enforced"
+    patch = _cov(_compile(tmp_path, _rule("p", "deployment/*", ["patch"])), "p")
+    assert verb in patch["client_parity"]["widened_verbs"]

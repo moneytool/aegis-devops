@@ -3159,6 +3159,11 @@ def _annotate(
                 for given in {key, *(("github_host",) if var == "GH_REPO" else ())}:
                     if given in metadata:
                         lift_config_mark(intent, given)
+        if intent.provider == "git" and "GIT_EXEC_PATH" in env:
+            # as git --exec-path=<dir> (parser.from_git_multi): git runs its programs from
+            # that directory, so what runs is not in the argv
+            intent.params.pop("dry_run", None)
+            intent.params["unknown_target"] = True
         if intent.provider == "flux" and env.get("FLUX_NS_FOLLOWS_KUBE_CONTEXT"):
             # flux takes the namespace from the kubeconfig context when no -n is given;
             # resolve_current_context reads this (the namespace stays unresolved anyway)

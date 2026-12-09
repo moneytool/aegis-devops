@@ -149,7 +149,8 @@ kubectl hands words after `--` to most verbs as plain operands. `kubectl describ
 payments-0` names two pods, `kubectl delete widgets foo -- bar` names two objects, and `kubectl
 describe pod pay -- other` has three words, so it is exact and takes no prefix. This holds for
 `annotate`, `autoscale`, `certificate`, `cordon`, `cp`, `delete`, `describe`, `drain`, `edit`,
-`expose`, `get`, `label`, `patch`, `rollout`, `scale`, `set image`, `taint`, `uncordon` and `wait`,
+`expose`, `get`, `label`, `patch`, `rollout`, `scale`, `set env`, `set image`, `set resources`,
+`taint`, `uncordon` and `wait`,
 and for `attach` when it gives the second of its two words. `exec`, `run`, `create` and `debug` treat
 them as a command, and `logs`, `port-forward` and `top` take their target from what comes first. With
 nothing before the `--` (`kubectl delete -- pod x`) the hook refuses the command.
@@ -164,13 +165,49 @@ under one on `gadget/*`, since `widgets` could be its short name. When the comma
 the rule must also be able to match that name: `kubectl delete widgets foo` asks under `widget/foo`
 and `widget/*`, and passes `widget/bar`. A rule on a built-in kind is not affected, and neither is
 a rule written in exactly the command's spelling, which decides as usual. `exec`, `logs`, `rollout`,
-`set image` and `taint` stay as they were, since kubectl refuses a custom kind on them. A custom
+`set image`, `set env`, `set resources` and `taint` stay as they were, since kubectl refuses a
+custom kind on them. A custom
 kind's real names stay unresolved, since they are only in the cluster, and a custom resource whose
 name is also in the built-in table counts as the built-in kind.
 
 (Before v0.2.1 these produced `api-0` and `node1/*`, and plural kinds such as `storageclasses`
 were kept plural, so a rule written for the normal form missed them. Rules written against the
 old forms need updating.)
+
+`kubectl set image`, `set resources` and `set env` change the workloads they name, in the namespace
+kubectl uses, with the actions `set-image`, `set-resources` and `set-env`: a rule on those actions,
+or on `"*"`, scoped to a namespace decides them. What they set is in params for a rule's scope:
+`images` (container: image), `limits` and `requests` (resource: quantity, kept as written, so
+`limits.memory: "128Mi"` or a glob such as `"*Gi"` matches, but there is no numeric comparison and
+`0.5Gi` is not `512Mi`), and `variables` (name: value) with `variables_removed`, as kubectl
+sets them: `-e` values first, then the words, the first assignment of a name counting, and
+`--prefix` on every name set (`--prefix=APP_ MODE=debug` is `variables.APP_MODE`) but not on a
+removal. `set env --from secret/x` also reads that secret (a `get` intent on `secret/x`;
+not with `--local`, where kubectl takes it from the `-f` files), and `--list --resolve` reads the
+secrets and config maps the workload refers to (`get` on `secret/*` and `configmap/*`, marked;
+`--resolve` without `--list` reads nothing, as in kubectl). Those reads are never a rehearsal: kubectl makes them whatever
+`--dry-run` says, so a rule on reading secrets holds on `--dry-run=client` too. With `--from`
+or `-` (standard input) any variable may come from a source nobody read, so every
+`variables.*` key is unresolved and a rule scoped on one escalates, whatever the command line
+sets beside them; a rule that does not look at variables (namespace, action, resource) still
+decides. `set env --list` only prints (kubectl returns before any patch, even with
+assignments), so the workload is a `get`, not a `set-env`: a `set-env` rule does not meet it
+and a read rule does. `set selector`, `set serviceaccount` and `set subject` are refused.
+
+kubectl runs a first word that is not one of its commands as a `kubectl-<word>` plugin from
+`PATH` or as a kuberc alias, and `create <word>` as a `kubectl-create-<word>` plugin, so what they
+do on the cluster is not in the argv: the hook refuses them (`kubectl rollback undo
+deployment/web` exits 65), as it refuses an unknown helm, flux, argocd, aws, az or gcloud
+command, and `kubectl create nuke -f safe.yaml` is refused too, whatever the manifest holds. git
+runs a word it does not have as an alias (from any configuration, or `-c alias.x=...`, which may
+be a shell command) or a `git-<word>` program (`git lfs`), and gh as an alias or an extension
+(`gh extension exec <name>` too): valid commands whose behaviour is not in the argv. Each is one
+intent that always escalates (`unknown-target`; the agent hook asks) unless a rule blocks it:
+git `history/*` with the word as its action, gh `extension/<name>` with action `exec`. No flag
+among their words makes them a rehearsal. A git command with `--exec-path=<dir>` (or an inline
+`GIT_EXEC_PATH=<dir>`) escalates the same way, whatever the command, since git then runs its
+programs, the remote helper of a push included, from `<dir>`. gh's own aliases (`cs`, `at`, `ext`, `rs`, ...) are
+read as their command.
 
 `--as`, `--as-group` and `--as-uid` are recorded in `params.impersonate`, and each impersonated
 identity also becomes an intent of its own, `impersonate` on `user/<name>`, `group/<name>` or
@@ -261,7 +298,10 @@ A constraint's `scope: {...}` (and a plan selector's `scope`) is matched against
   `scope: {set.replicaCount: 0}`. `--set-json`, `--set-string` and `--set-literal` land there too,
   merged in helm's order. A key set by `--set-file`, or left to a values file (`-f`) or
   `--reuse-values`, comes from a file nobody read, so a rule scoped on it escalates with
-  `set.<key>-unresolved: <id>`. The chart's own defaults are not read either: `set.*` is what the
+  `set.<key>-unresolved: <id>`. Beside a values file or reused values every `set.*` key is
+  unresolved, the ones `--set` gives included, since a rule on `set.safe_mode` also meets the
+  file's `safe-mode`, a nested `a.b` meets a literal `a\.b`, and `set.safe` meets `no-safe`;
+  without them `--set` is all there is and decides. The chart's own defaults are not read either: `set.*` is what the
   command line sets.
 - **`actions: ["*"]`.** A per-intent constraint (or plan selector, where `actions` is already an
   "any of these" list) may include the literal string `"*"` in its `actions` set to mean "any action".
@@ -362,8 +402,9 @@ same: kubeconfig `context` and `cluster`, aws `region` and `profile`, gcloud `pr
 every level of a nested key) and a boolean's negated spelling (`no-verify-ssl: true` is
 `verify-ssl: false`), and an unresolved mark in `params.unresolved_scope` meets every spelling
 the key does (`*` stands for every key). A key marked unresolved is unresolved whatever value
-is recorded for it: the recorded value never decides, and the rule escalates. The one prefix
-mark, helm's `set.*`, stands for the `set.` keys the command line leaves to a values file.
+is recorded for it: the recorded value never decides, and the rule escalates. A prefix mark
+(`set.*` beside a helm values file, `variables.*` beside `kubectl set env --from` or `-`,
+`data.*`, `inputs.*`, ...) covers every key under it, recorded or not.
 
 **Typed values.** A flag's value is recorded by its type (`params.value_types`): a duration
 in seconds (`--timeout 5m` and `--timeout 300s` are both `300`), an integer as Go reads it

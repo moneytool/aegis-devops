@@ -931,7 +931,9 @@ def test_git_branch_rename_takes_at_most_two_names():
     ("--set replicaCount=3 --set-file replicaCount=r.txt", "ESCALATE"),
     ("--set-file replicaCount=r.txt --set-literal replicaCount=3", "ALLOW"),
     ("-f values.yaml", "ESCALATE"),
-    ("-f values.yaml --set replicaCount=3", "ALLOW"),
+    # the file may set the key, or a spelling or path a rule also meets: no set.* key is
+    # known beside a values file, the ones --set gives included
+    ("-f values.yaml --set replicaCount=3", "ESCALATE"),
     ("--reuse-values", "ESCALATE"),
 ])
 def test_a_helm_values_rule_sees_every_way_the_value_is_set(flags, verdict):
@@ -1887,7 +1889,6 @@ def test_the_verbs_that_read_are_the_audited_ones():
     ("git stash", [("history/*", "stash")]),
     ("git clean -fdx", [("history/*", "clean")]),
     ("git update-ref -d refs/heads/x", [("history/*", "update-ref")]),
-    ("git frobnicate", [("history/*", "frobnicate")]),
     # 3: gh commands that change something
     ("gh release edit v1 --draft=false", [("release/v1", "update")]),
     ("gh pr edit 1 --title x", [("pr/1", "update")]),
@@ -1895,7 +1896,6 @@ def test_the_verbs_that_read_are_the_audited_ones():
     ("gh issue edit 3 --title x", [("issue/3", "update")]),
     ("gh pr view 1", [("pr/1", "read")]),
     ("gh label create bug", [("label/create", "create")]),
-    ("gh frob x", [("frob/x", "x")]),
     # argocd --refresh patches the Application
     ("argocd app get a --hard-refresh", [("app/a", "update")]),
     ("argocd app get a", [("app/a", "read")]),
@@ -1919,14 +1919,23 @@ def test_commands_that_change_something_are_never_read(command, targets):
 @pytest.mark.parametrize("command", [
     "aws ec2 frobnicate-things", "helm frob x", "flux frob ks a", "argocd app frob a",
     "az vm frob -n a -g b", "gcloud compute instances frob a",
+    # kubectl runs a word that is not its own as a plugin or a kuberc alias, whose action
+    # is not in the argv
+    "kubectl frobnicate x", "kubectl -n prod frobnicate deployment/x", "kubectl create frob x",
+    "kubectl rollout frob deployment/x",
 ])
 def test_an_unknown_verb_is_refused(command):
     with pytest.raises(ValueError):
         from_argv(command.split())
 
 
-def test_kubectl_unknown_verb_keeps_its_name():
-    assert from_argv("kubectl frobnicate x".split())[0].action == "frobnicate"
+@pytest.mark.parametrize("command", ["git frobnicate", "git -C d co main", "gh frob x"])
+def test_an_unknown_git_or_gh_word_escalates(command):
+    """git runs it as an alias or a git-<word> program, gh as an alias or an extension:
+    valid syntax with unknown behaviour, so a human decides."""
+    intents = from_argv(command.split())
+    assert all(i.params.get("unknown_target") is True for i in intents)
+    assert _verdict([], command) == "ESCALATE"
 
 
 @pytest.mark.parametrize("rule,command", [
@@ -3535,7 +3544,7 @@ def test_helm_set_without_files_is_known():
 @pytest.mark.parametrize("scope,verdict", [
     ({"set.hosts": "forbidden"}, "ESCALATE"),  # the file's other hosts stay
     ({"set.image": {"tag": "v2", "repository": "x"}}, "ESCALATE"),
-    ({"set.image.tag": "v1"}, "BLOCK"),
+    ({"set.image.tag": "v1"}, "ESCALATE"),  # beside -f no set.* key is known
     ({"set.image.repository": "x"}, "ESCALATE"),
 ])
 def test_helm_rules_on_merged_values(scope, verdict):
@@ -3895,7 +3904,7 @@ def test_gh_api_input_fields_go_to_the_query_and_the_body_stays_unknown():
     assert _verdict([rule], command) == "ESCALATE"
 
 
-def test_a_prefix_mark_covers_recorded_keys_except_helms_set():
+def test_a_prefix_mark_covers_recorded_keys_helms_set_included():
     from aegis_core.intent import InfrastructureIntent
     from aegis_core.store import param_unresolved
 
@@ -3903,7 +3912,7 @@ def test_a_prefix_mark_covers_recorded_keys_except_helms_set():
                                  params={"inputs": {"a": 1}, "unresolved_scope": ["inputs.*"]})
     assert param_unresolved("inputs.a", other)
     helm = from_argv("helm upgrade web ./c -f v.yaml --set image.tag=v1".split())[0]
-    assert not param_unresolved("set.image.tag", helm)
+    assert param_unresolved("set.image.tag", helm)
     assert param_unresolved("set.image.repository", helm)
 
 

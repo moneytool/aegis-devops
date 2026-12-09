@@ -208,10 +208,11 @@ CD, Flux) in `trusted`.
 | `delete` | DELETE; for pods also the eviction a `kubectl drain` sends. The name comes from `request.name`, else the object's — a `delete --all` is admitted per item with an empty `request.name` | exact |
 | `create`, `run` | CREATE (an object created with `generateName` has no name yet, so a name-specific rule does not match it) | exact |
 | `apply` | CREATE or UPDATE of the object (not its subresources) | over-enforced: admission sees the request, not the verb, so every create and update of the kind by an agent is denied (`create`, `set image`, `label`, `annotate`); `kubectl scale` updates the `scale` subresource and is not matched |
-| `update`, `patch`, `edit`, `replace` | UPDATE — all the same request at the API | over-enforced: `label`, `annotate`, `scale`, `set image` and `rollout restart` are UPDATEs too, so they are denied as well; the client matches only the verb named |
+| `update`, `patch`, `edit`, `replace` | UPDATE — all the same request at the API | over-enforced: `label`, `annotate`, `scale`, `set image`, `set resources`, `set env` and `rollout restart` are UPDATEs too, so they are denied as well; the client matches only the verb named |
 | `scale` | the `scale` subresource, or an UPDATE that changes `spec.replicas` | exact |
 | `set-image`, `rollout-restart`, `cordon`, `taint`, `label`, `annotate` | an UPDATE whose old and new objects differ in that field (images: containers and init containers) | exact |
-| `rollout-undo` | an UPDATE that changes the pod template (metadata included) | over-enforced: admission cannot tell an undo from any other template change, so a restart, `set image` or `apply` of a changed template is denied too |
+| `rollout-undo` | an UPDATE that changes the pod template (metadata included) | over-enforced: admission cannot tell an undo from any other template change, so a restart, `set image`, `set resources`, `set env` or `apply` of a changed template is denied too |
+| `set-resources`, `set-env` | not compiled | not enforced: the client hook decides them; a rule on `patch` or `update` of the kind covers them at admission |
 | `drain` | its cordon; its pod evictions are not tied to the node at admission | partial — add a pod `delete` rule |
 | `exec`, `attach`, `port-forward` | CONNECT on the pod subresource | exact |
 | `delete` on `*/*` scoped to a namespace | also DELETE of that namespace (the client parser emits the same cascade) | exact |
@@ -251,8 +252,8 @@ client decides on it too, for the objects behind a name as well (`kubectl exec d
 `pod/*` `exec` rule, `kubectl delete all --all` against a `deployment/*` `delete` rule, `kubectl run
 web --expose` against a `service/*` `run` rule; see
 [Kubernetes resource names](constraints.md#kubernetes-resource-names)). Commands the hook cannot
-parse are refused on the client, so they are not listed: `set env` and the other `set` subcommands
-except `set image`, `diff -f`, `proxy`. Nor are `expose` and `autoscale` on a `create` rule for
+parse are refused on the client, so they are not listed: `set selector`, `set serviceaccount`,
+`set subject`, `diff -f`, `proxy`, and plugins. Nor are `expose` and `autoscale` on a `create` rule for
 services or HorizontalPodAutoscalers: the client reads them as creating that object (the Service
 named by `--name` or after the source), so the rule holds there too.
 
