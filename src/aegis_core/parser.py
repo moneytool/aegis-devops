@@ -1744,7 +1744,78 @@ def from_kubectl_multi(argv: list[str]) -> list[InfrastructureIntent]:
             # when it runs: the data is unknown, and so is every key in it
             _mark_unresolved(intent.params, "data")
             _mark_unresolved(intent.params, "data.*")
+    if kubectl_program_reasons(argv, intents):
+        escalate_program(intents)
     return intents
+
+
+# kubectl config set-credentials flags that store a credential program (kubectl 1.36
+# set_credentials.go: --exec-command and its arguments, environment and mode, and an auth
+# provider plugin), and kubectl kustomize flags that let the unread kustomization run
+# programs (kustomize build: --enable-helm runs helm, --helm-command names it,
+# --enable-alpha-plugins runs exec and container functions). kubectl 1.36 has no
+# --enable-exec or --enable-star: the parser refuses them as unknown flags.
+# The string-valued ones ask whatever their value (an empty or "false" command is still
+# stored); the booleans (kubectl's table: exec-provide-cluster-info, enable-helm,
+# enable-alpha-plugins) only when true.
+_KUBECTL_PROGRAM_FLAGS = frozenset({
+    "exec-command", "exec-arg", "exec-env", "exec-api-version", "exec-interactive-mode",
+    "auth-provider", "auth-provider-arg", "helm-command"})
+_KUBECTL_PROGRAM_BOOLS = frozenset({"exec-provide-cluster-info", "enable-helm",
+                                    "enable-alpha-plugins"})
+# kubeconfig AuthInfo fields (client-go v0.36 tools/clientcmd/api/types.go json tags): the
+# words that end a user's name in a `kubectl config set` property path, and the two that
+# hold a program.
+_KUBECONFIG_AUTHINFO_FIELDS = frozenset({
+    "-", "client-certificate", "client-certificate-data", "client-key", "client-key-data",
+    "token", "tokenFile", "act-as", "act-as-uid", "act-as-groups", "act-as-user-extra",
+    "username", "password", "auth-provider", "exec", "extensions"})
+
+
+def _kubeconfig_program_path(path: str) -> bool:
+    """Whether a ``kubectl config set`` property path reaches a user's ``exec`` or
+    ``auth-provider``, as kubectl's navigation_step_parser reads it: split on dots; under
+    ``users`` the map key (the user's name, which may hold dots) runs up to the first part
+    after its first that is an AuthInfo field, and the field after it decides."""
+    parts = path.split(".")
+    if parts[0] != "users" or len(parts) < 3:
+        return False
+    rest = parts[2:]
+    known = next((i for i, part in enumerate(rest) if part in _KUBECONFIG_AUTHINFO_FIELDS),
+                 None)
+    if known is None:
+        return False  # the whole rest is the user's name: no field is set
+    return rest[known] in ("exec", "auth-provider")
+
+
+def kubectl_program_reasons(argv: list[str], intents: list[InfrastructureIntent]) -> list[str]:
+    """Why ``kubectl …`` stores or runs a program its command line names: a string flag of
+    :data:`_KUBECTL_PROGRAM_FLAGS` given at all, a boolean of
+    :data:`_KUBECTL_PROGRAM_BOOLS` that is true, and ``kubectl config set`` whose property
+    path reaches ``users.<name>.exec`` or ``users.<name>.auth-provider``
+    (:func:`_kubeconfig_program_path`). The path is the first operand after ``set`` when
+    every flag on the line is glued (``--kubeconfig=f``) or ``--set-raw-bytes``; otherwise
+    which word is the path is not certain and every word after ``set`` is read as one."""
+    reasons = []
+    for intent in intents:
+        for key, value in intent.params.items():
+            name = canonical_key(key)
+            if (name in _KUBECTL_PROGRAM_FLAGS and value is not None) or (
+                    name in _KUBECTL_PROGRAM_BOOLS and value not in (None, False)):
+                reasons.append(f"--{name}")
+    words = argv[1:]
+    if "config" in words:
+        rest = words[words.index("config") + 1:]
+        if "set" in rest:
+            args = rest[rest.index("set") + 1:]
+            operands = [w for w in args if not w.startswith("-")]
+            certain = rest[:1] == ["set"] and all(
+                not w.startswith("-") or w.startswith("--set-raw-bytes")
+                or (w.startswith("--") and "=" in w) for w in args)
+            candidates = operands[:1] if certain else operands
+            reasons.extend(f"config set {w}" for w in candidates
+                           if _kubeconfig_program_path(w))
+    return reasons
 
 
 def _from_kubectl_impersonating(argv: list[str]) -> list[InfrastructureIntent]:
@@ -5558,6 +5629,9 @@ def _parse_helm_tokens(
                 # helm: --dry-run, =client, =server, =true rehearse;
                 # =none / =false run for real.
                 _record_dry_run(params, _is_dry_run(val, truthy=_KUBECTL_DRY_RUN_WORDS))
+                # the mode itself, as the parse read it (a value only after "="; bare is
+                # client): read by _helm_lookup_reads, then removed
+                params["_helm_dry_run"] = "client" if val is None else val
             elif key == "version":
                 if val is None:
                     i += 1
@@ -5942,10 +6016,108 @@ def _merge_helm_values(params: dict[str, Any], sets: dict[str, list[str]],
 
 
 def from_helm_multi(argv: list[str]) -> list[InfrastructureIntent]:
-    """:func:`_from_helm_multi`, and each identity ``--kube-as-user`` and
-    ``--kube-as-group`` impersonate (:func:`_kube_impersonation_intents`)."""
+    """:func:`_from_helm_multi`, each identity ``--kube-as-user`` and ``--kube-as-group``
+    impersonate (:func:`_kube_impersonation_intents`), and the cluster reads a chart's
+    ``lookup`` makes with ``--dry-run=server`` (:func:`_helm_lookup_reads`)."""
     intents = _from_helm_multi(argv)
-    return intents + _kube_impersonation_intents(intents)
+    reads = _helm_lookup_reads(intents)
+    for intent in intents:
+        intent.params.pop("_helm_dry_run", None)
+    if helm_program_reasons(intents):
+        escalate_program(intents)
+    return intents + _kube_impersonation_intents(intents) + reads
+
+
+# URL schemes helm fetches itself (pkg/getter: http and https, oci); file:// and plain
+# paths are read from disk. Any other scheme is handed to a downloader plugin (helm
+# plugin.yaml downloaders), a program from HELM_PLUGINS.
+_HELM_BUILTIN_SCHEMES = frozenset({"http", "https", "oci", "file"})
+
+
+def _go_url_scheme(value: str) -> str | None:
+    """The scheme Go's net/url.Parse finds in ``value`` (getScheme), lower-cased as Parse
+    lowers it: a letter, then letters, digits, ``+``, ``-`` and ``.``, up to the first
+    ``:``, with or without ``//`` after it. None when the first character is not a letter
+    or another character comes before any ``:`` (``dir/a:b``, ``./x:y``, ``1x:y``)."""
+    if not value or not (value[0].isascii() and value[0].isalpha()):
+        return None
+    for i, ch in enumerate(value):
+        if ch == ":":
+            return value[:i].lower()
+        if not (ch.isascii() and (ch.isalnum() or ch in "+-.")):
+            return None
+    return None
+
+
+def _helm_downloader_url(value: str) -> bool:
+    """Whether helm may hand ``value`` to a downloader plugin: it has a scheme as net/url
+    reads it (pkg/cli/values/options.go readFile: url.Parse, then getter.ByScheme, which
+    looks among the plugins' schemes too; ``//`` is not needed) that is not one helm
+    serves itself. A one-letter scheme counts as helm counts it (``C:/values.yaml`` has
+    scheme ``c``, which a plugin could serve), so a Windows drive path escalates. The same
+    reading is used for charts, ``repo add`` and ``--repo``, where helm's chart downloader
+    asks for a host as well: there it can only escalate more often than needed."""
+    scheme = _go_url_scheme(value)
+    return scheme is not None and scheme not in _HELM_BUILTIN_SCHEMES
+
+
+def helm_program_reasons(intents: list[InfrastructureIntent]) -> list[str]:
+    """Why ``helm …`` runs a program its command line names: ``--post-renderer`` (helm 3
+    runs the executable after rendering, helm 4.3 selects a post-renderer plugin; a client
+    dry run and ``template`` run it too) and ``--post-renderer-args``, and a URL whose
+    scheme a downloader plugin serves: the chart (install, upgrade, template, pull), ``repo
+    add``'s URL, ``--repo``, each ``-f``/``--values`` file and each ``--set-file`` path."""
+    reasons: list[str] = []
+    for intent in intents:
+        params = intent.params
+        for key in ("post_renderer", "post_renderer_args"):
+            if params.get(key) not in (None, "", []):
+                reasons.append(f"--{key.replace('_', '-')}")
+        urls = [params.get("chart"), params.get("url"), params.get("repo"),
+                *(params.get("values_files") or [])]
+        # --set-file a=path,b=path: every path (strvals splits on commas)
+        urls += [pair.partition("=")[2] for item in params.get("set_file") or []
+                 if isinstance(item, str) for pair in item.split(",")]
+        # values_files keeps helm's comma split already (a StringSlice)
+        if params.get("raw_action") in ("pull", "fetch"):
+            urls.append(intent.resource.partition("/")[2])
+        reasons.extend(f"downloader {u}" for u in urls
+                       if isinstance(u, str) and _helm_downloader_url(u))
+    return reasons
+
+
+def _helm_lookup_reads(intents: list[InfrastructureIntent]) -> list[InfrastructureIntent]:
+    """helm renders a chart with a live ``lookup`` function when it talks to the cluster
+    (helm 3.21 pkg/action/install.go and upgrade.go ``interactWithRemote``, helm 4.3
+    ``interactWithServer``: a real run or ``--dry-run=server``; action.go renderResources
+    then builds the engine with a REST config). ``lookup apiVersion kind namespace name``
+    gets or lists any object the credentials can read, secrets included, in any namespace
+    (an empty namespace lists every namespace; engine/lookup_func.go). So ``install``,
+    ``upgrade`` and ``template`` with ``--dry-run=server``, and ``template --validate``
+    (helm 4.3 pkg/cmd/template.go turns it into a server dry run; helm 3 keeps it
+    client-side, and the line does not say which helm runs, so the stricter reading), read
+    the cluster, which no dry run turns into a rehearsal: one kubernetes ``get`` on ``*/*``
+    in every namespace, marked so a rule on any kind's reads escalates (the chart was not
+    read, so which objects is unknown) and a rule on ``*`` decides; the release change
+    itself stays a rehearsal. The mode is the value the parse gave the last ``--dry-run``
+    (``_helm_dry_run``), so a value flag's word (``--description --dry-run=client``) is
+    never read as one. ``helm lint`` has no cluster client. A real install or upgrade also
+    runs ``lookup``; that read is not added (see CHANGELOG Known gaps)."""
+    if not intents or intents[0].params.get("raw_action") not in (
+            "install", "upgrade", "template"):
+        return []
+    params0 = intents[0].params
+    validate = params0.get("raw_action") == "template" and params0.get("validate") is True
+    if params0.get("_helm_dry_run") != "server" and not validate:
+        return []
+    source = intents[0]
+    params = {k: v for k, v in source.params.items() if k in ("impersonate", "raw_action")}
+    params["helm_lookup"] = True
+    params["resolved_at_runtime"] = {"from": "*/*", "kinds": ["*"], "any_kind": True}
+    metadata = {k: v for k, v in source.metadata.items() if k != "namespace"}
+    metadata["all_namespaces"] = True
+    return [InfrastructureIntent(resource="*/*", action="get", provider="kubernetes",
+                                 params=params, metadata=metadata)]
 
 
 _COBRA_ARGS_FILE = Path(__file__).parent / "data" / "cobra_args.json"
@@ -7492,20 +7664,768 @@ def _git_push_tag(name: str, refspec: str | None, action: str, params: dict[str,
 
 
 def from_git_multi(argv: list[str]) -> list[InfrastructureIntent]:
-    """:func:`_from_git_multi`, and with ``--exec-path=<dir>`` before the command every
-    intent always escalates (``unknown_target``, never a rehearsal): git then runs its
-    programs from ``<dir>`` (a command that is not built in, the remote helper a push or
-    fetch starts, other helpers), so what runs is not in the argv. A bare ``--exec-path``
-    only prints the path."""
+    """:func:`_from_git_multi`, and every intent always escalates (``unknown_target``,
+    never a rehearsal; a rule that blocks still blocks) when the command line makes git
+    run a program or load code it names (:func:`git_program_reasons`): ``--exec-path=<dir>``
+    before the command (git then runs its programs from ``<dir>``: a command that is not
+    built in, the remote helper a push or fetch starts), a ``-c`` setting that is not on
+    the harmless list, an option that names a program (``--upload-pack``,
+    ``--receive-pack``, ``rebase --exec``), a command that exists to run one (``bisect
+    run``, ``submodule foreach``, ``filter-branch``), a ``<transport>::`` remote, or a
+    ``git config`` write of such a setting. What runs is not in the argv. The check runs
+    here, after the parse, so no early return in it can skip the check. A bare
+    ``--exec-path`` only prints the path."""
     intents = _from_git_multi(argv)
-    leading, _rest = _split_leading_globals(
-        argv[1:], value_flags=_GIT_GLOBAL_VALUE_FLAGS, bool_flags=_GIT_GLOBAL_BOOL_FLAGS,
-        tool="git")
-    if any(t.startswith("--exec-path=") for t in leading):
-        for intent in intents:
-            intent.params.pop("dry_run", None)
-            intent.params["unknown_target"] = True
+    if git_program_reasons(argv):
+        escalate_program(intents)
     return intents
+
+
+def escalate_program(intents: list[InfrastructureIntent]) -> None:
+    """Marks every intent ``unknown_target`` (it always escalates unless a rule blocks it)
+    and drops its rehearsal mark: the program the command line names runs whatever a
+    ``--dry-run`` says."""
+    for intent in intents:
+        intent.params.pop("dry_run", None)
+        intent.params["unknown_target"] = True
+
+
+# --- Programs a command line makes git, gh or kubectl run ---------------------------------
+#
+# Values of a program setting (a pager, an editor, ssh) that run nothing a caller chose:
+# a bare well-known program name looked up on PATH, or no program. An empty value turns
+# the pager off (git pager.c, gh iostreams) and runs no askpass or editor. A path
+# (/usr/bin/less), a command with arguments ("less -R") or any other name is not on the
+# list: a path or an argument can run anything (less's LESSOPEN, an ssh ProxyCommand), and a
+# name is only as safe as the program PATH finds, so the list stays short and explicit.
+# ``true`` and ``:`` are the no-op editors agents use for non-interactive rebases
+# (git's editor.c skips ":"); vi, vim, nvim and nano are the editors a user's own EDITOR
+# names every day. Each value is compared whole, never by its first word. The variables
+# that make an allowed pager or editor run code (VIMINIT, LESSOPEN, HOME, ...) escalate on
+# their own (shell._COMPANION_ENV). emacs is not on the list: it loads Lisp from its load
+# path and site files, which the line can redirect in more ways than a short check covers.
+HARMLESS_PROGRAMS = {
+    "pager": frozenset({"", "cat", "less", "more"}),
+    "editor": frozenset({"", "true", ":", "vi", "vim", "nvim", "nano"}),
+    "ssh": frozenset({"", "ssh"}),
+    "diff": frozenset({"", "diff"}),
+    "man": frozenset({"", "man"}),
+    # no browser is harmless: it is handed a URL and run (gh browse, gh pr view --web)
+    "browser": frozenset({""}),
+    # a configuration file that holds nothing
+    "config_file": frozenset({"", "/dev/null"}),
+    # a variable that names a program or a directory of programs: only empty is harmless
+    "program": frozenset({""}),
+    # PATH, HOME and the XDG directories: empty is no default (an empty PATH searches the
+    # current directory, an empty HOME moves ~/.gitconfig to /.gitconfig), so none is
+    "never": frozenset(),
+}
+
+
+def harmless_program(category: str, value: str | None) -> bool:
+    """Whether ``value`` (None: not known from the command line) is, as a whole, on the
+    harmless list of ``category`` (:data:`HARMLESS_PROGRAMS`); for ``ssh_command`` (a
+    value git runs through the shell: GIT_SSH_COMMAND, core.sshCommand), whether it is
+    :func:`harmless_ssh_command`."""
+    if value is None:
+        return False
+    if category == "ssh_command":
+        return harmless_ssh_command(value)
+    if category == "less_options":
+        return _LESS_OPTIONS_RE.fullmatch(value) is not None
+    if category == "more_options":
+        return _MORE_OPTIONS_RE.fullmatch(value) is not None
+    return value in HARMLESS_PROGRAMS[category]
+
+
+# $LESS: options less reads first. Only a run of less's switch letters that take no value
+# and run nothing (less(1): -F -R -X -S -i -I -M -N -J -K -W -Q -q -c -C -e -E -s -r -g -G
+# -d -u -U -w -a -B -L -f -m -n -V -~), such as FRX. Letters that take a value (-k lesskey
+# file, -o/-O log file, -P prompt, -T tags, -t, -p, -x, -b, -h, -y, -z, -j, -D, -#) and
+# long options (--lesskey-src, --lesskey-content) escalate.
+_LESS_OPTIONS_RE = re.compile(r"-?[aABcCdeEfFgGiIJKLmMnNqQrRsSuUVwWX~]*")
+# $MORE (util-linux more): its switches that take no value (-d -f -l -c -p -s -u).
+_MORE_OPTIONS_RE = re.compile(r"-?[dflcpsu]*")
+
+
+# ssh options a GIT_SSH_COMMAND may carry: -i <key path>, -p <port>, and two -o settings
+# with fixed values. A key path holds no shell metacharacter (git runs the value through
+# sh -c) and does not start with "-". Any other option (-F, -J, -o ProxyCommand=, -o
+# LocalCommand=, StrictHostKeyChecking=no) escalates.
+_SSH_PATH_RE = re.compile(r"[A-Za-z0-9_./~][A-Za-z0-9_./~-]*")
+_SSH_OPTIONS = frozenset({"IdentitiesOnly=yes", "IdentitiesOnly=no",
+                          "StrictHostKeyChecking=yes", "StrictHostKeyChecking=accept-new"})
+
+
+def harmless_ssh_command(value: str) -> bool:
+    """Whether an ssh command git runs through the shell is, whole, ``ssh`` with only
+    ``-i <path>``, ``-p <digits>``, ``-o IdentitiesOnly=yes|no`` and ``-o
+    StrictHostKeyChecking=yes|accept-new`` (or empty). Words are split on single spaces
+    only, so a tab, newline, quote or any other shell syntax escalates."""
+    if value == "":
+        return True
+    words = value.split(" ")
+    if not words or words[0] != "ssh":
+        return False
+    i = 1
+    while i < len(words):
+        flag = words[i]
+        arg = words[i + 1] if i + 1 < len(words) else None
+        if arg is None:
+            return False
+        if flag == "-i" and _SSH_PATH_RE.fullmatch(arg):
+            pass
+        elif flag == "-p" and re.fullmatch(r"[0-9]{1,5}", arg):
+            pass
+        elif flag == "-o" and arg in _SSH_OPTIONS:
+            pass
+        else:
+            return False
+        i += 2
+    return True
+
+
+# Built-in transports git reaches with scheme:// (transport.c transport_get: file, git,
+# ssh and the two deprecated ssh spellings are built in; http, https, ftp and ftps run
+# git's own git-remote-http). git compares them with case (starts_with).
+_GIT_BUILTIN_URL_SCHEMES = frozenset({"file", "git", "ssh", "git+ssh", "ssh+git", "http",
+                                      "https", "ftp", "ftps"})
+
+
+def git_helper_url(url: str) -> bool:
+    """Whether git hands ``url`` to an external remote helper, as transport.c decides it:
+    ``<transport>::<address>`` (the transport ``[A-Za-z0-9][A-Za-z0-9+.-]*`` or empty, url.c
+    is_urlschemechar; transport.c checks for "::" whatever came before; git runs
+    git-remote-<transport>, and ext:: runs the address), or a
+    ``scheme://`` URL (url.c is_url) whose scheme is not a built-in transport
+    (git-remote-<scheme>). A path or ``host:path`` is not one."""
+    p = 0
+    while p < len(url) and (url[p].isascii() and url[p].isalnum()
+                            or (p > 0 and url[p] in "+-.")):
+        p += 1
+    if url.startswith("::", p):
+        return True  # also with no transport at all (::host runs git-remote-)
+    if p and url.startswith("://", p):
+        return url[:p] not in _GIT_BUILTIN_URL_SCHEMES
+    return False
+
+
+# git configuration a ``-c`` (or ``--config-env``, ``GIT_CONFIG_COUNT``, ``git config``
+# write) may set without escalating. An allowlist, not a list of the settings that run a
+# program: git 2.52 documents more than forty settings that run a program or load code
+# (core.sshCommand, core.fsmonitor, core.hooksPath, core.askPass, core.gitProxy,
+# core.alternateRefsCommand, credential.helper, credential.<url>.helper, diff.external,
+# diff.<driver>.command and textconv, difftool.<tool>.cmd and path, merge.<driver>.driver,
+# mergetool.<tool>.cmd and path, filter.<driver>.clean, smudge and process,
+# gpg.program, gpg.<format>.program, gpg.ssh.defaultKeyCommand, protocol.allow and
+# protocol.<name>.allow (ext:: runs a command), remote.<name>.uploadpack, receivepack and
+# vcs, url.<base>.insteadOf and pushInsteadOf (can turn a URL into ext::),
+# uploadpack.packObjectsHook, gc.recentObjectsHook, interactive.diffFilter, imap.tunnel,
+# sendemail.smtpServer, toCmd, ccCmd and headerCmd, trailer.<key>.command and cmd,
+# browser.<tool>.cmd and path, man.<tool>.cmd and path, guitool.<name>.cmd,
+# instaweb.browser and httpd, submodule.<name>.update (!command), init.templateDir (hooks
+# copied into a new repository), include.path and includeIf.<cond>.path (another config
+# file, which may set any of these), core.worktree, alias.*, and more), and a release can
+# add one. A list of
+# those would miss the next one silently; this list can only be too short, which costs an
+# escalation, never an allow. Each key here only changes identity, display, line endings
+# or a behaviour the parser already reads (push.followTags, rebase.updateRefs,
+# remote.<name>.push, remote.<name>.mirror); git_config_runs_program adds the URL keys
+# (remote.<name>.url, submodule.<name>.url) unless the URL is <transport>::, and
+# credential.helper naming a helper git ships. Keys are compared as git compares them:
+# section and last part without case, a subsection (remote.<name>) with it.
+_GIT_HARMLESS_CONFIG = frozenset({
+    # identity
+    "user.name", "user.email", "author.name", "author.email", "committer.name",
+    "committer.email", "user.useconfigonly",
+    # signing on or off runs the gpg program the configuration files already name, as a
+    # plain commit does; the program itself (gpg.program) is not on this list
+    "commit.gpgsign", "tag.gpgsign", "push.gpgsign",
+    # display and line endings
+    "core.quotepath", "core.autocrlf", "core.safecrlf", "core.eol", "core.filemode",
+    "core.ignorecase", "core.precomposeunicode", "core.abbrev", "core.commentchar",
+    "core.commentstring", "core.longpaths", "column.ui", "log.date", "log.decorate",
+    "log.abbrevcommit", "log.follow", "log.showroot", "diff.renames", "diff.algorithm",
+    "diff.colormoved", "diff.noprefix", "diff.mnemonicprefix", "diff.context",
+    "diff.relative", "diff.indentheuristic", "diff.statgraphwidth", "status.short",
+    "status.branch", "status.showuntrackedfiles", "commit.verbose", "commit.status",
+    "commit.cleanup", "merge.conflictstyle", "init.defaultbranch",
+    # behaviour the git parser reads, or that runs nothing
+    "push.followtags", "push.default", "push.autosetupremote", "rebase.updaterefs",
+    "rebase.autosquash", "rebase.autostash", "pull.rebase", "pull.ff", "fetch.prune",
+    "gc.auto", "maintenance.auto",
+    # which repositories git trusts: another owner's repository brings its own
+    # configuration and hooks, which the gate does not see for any repository (the
+    # current one included), as for git -C, --git-dir and GIT_DIR
+    "safe.directory", "safe.barerepository",
+})
+# credential helpers git itself ships (git-credential-store, git-credential-cache, and
+# contrib/credential/osxkeychain, installed with git on macOS)
+_GIT_SHIPPED_HELPERS = frozenset({"store", "cache", "osxkeychain"})
+# keys whose value is a program: harmless only with a value on HARMLESS_PROGRAMS
+_GIT_PROGRAM_CONFIG = {
+    "core.pager": "pager", "core.editor": "editor", "sequence.editor": "editor",
+    "core.sshcommand": "ssh_command",
+}
+
+
+def git_config_key(name: str) -> str | None:
+    """A configuration key as git canonicalizes it (config.c git_config_parse_key):
+    section and last part lower-cased, the subsection between them kept as written. None
+    for a name git refuses (no dot, an empty or invalid section or last part)."""
+    section, dot, rest = name.partition(".")
+    if not dot:
+        return None
+    middle, inner_dot, last = rest.rpartition(".")
+    if not re.fullmatch(r"[A-Za-z0-9-]+", section) or \
+            not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]*", last) or (inner_dot and not middle):
+        return None
+    if middle:
+        return f"{section.lower()}.{middle}.{last.lower()}"
+    return f"{section.lower()}.{last.lower()}"
+
+
+def git_config_runs_program(name: str, value: str | None) -> bool:
+    """Whether setting git configuration ``name`` to ``value`` (None: not known from the
+    command line, as ``--config-env`` takes it from the environment) may make git run a
+    program or load code a caller chose: every key not on the harmless list
+    (:data:`_GIT_HARMLESS_CONFIG`) does. ``pager.<cmd>`` is harmless as a boolean or a
+    harmless pager, ``core.pager``, ``core.editor``, ``sequence.editor`` and
+    ``core.sshCommand`` with a harmless value (:data:`HARMLESS_PROGRAMS`), and
+    ``remote.<name>.push`` / ``remote.<name>.mirror`` (read by the push parser) always."""
+    key = git_config_key(name)
+    if key is None:
+        return True  # git refuses it; nothing to allow
+    section, _, rest = key.partition(".")
+    middle, _, last = rest.rpartition(".")
+    if key in _GIT_HARMLESS_CONFIG:
+        return False
+    if section == "color" or (section == "advice" and not middle):
+        # display only. No write can move a key into another section: rename-section
+        # always escalates (_git_config_write_reasons)
+        return False
+    if key == "protocol.version":
+        return value not in ("0", "1", "2")
+    if key == "http.sslverify":
+        # verification on: the default. Off (false, no, off, 0, empty) lets anyone on the
+        # path answer for the server, so a human decides
+        return value is None or value.lower() not in ("true", "yes", "on", "1")
+    if section == "remote" and middle and last in ("push", "mirror", "fetch"):
+        return False
+    if section in ("remote", "submodule") and middle and last in ("url", "pushurl"):
+        # a URL runs a program only when git hands it to a remote helper
+        return value is None or git_helper_url(value)
+    if section == "url" and middle and last in ("insteadof", "pushinsteadof"):
+        # url.<base>.insteadOf: <base> is the URL git uses instead
+        return git_helper_url(middle)
+    if section == "submodule" and middle and last in ("path", "branch"):
+        return False
+    if section == "credential" and last == "helper":
+        # git runs "git credential-<value> <op>" through the shell (credential.c), so only
+        # a whole value on the list: a helper git ships, bare, cache with a numeric
+        # timeout, or empty (clears the list). Any other name runs a
+        # git-credential-<name> program from PATH, and "!cmd" or a path runs that.
+        return value is None or not (value in _GIT_SHIPPED_HELPERS or value == ""
+                                     or re.fullmatch(r"cache --timeout=[0-9]{1,9}", value))
+    if key in _GIT_PROGRAM_CONFIG:
+        return not harmless_program(_GIT_PROGRAM_CONFIG[key], value)
+    if section == "pager" and not middle:
+        # pager.<cmd>: a boolean (the whole value) turns the pager on or off; any other
+        # value is a pager command
+        boolean = value is not None and value.lower() in (
+            "true", "false", "yes", "no", "on", "off", "1", "0", "")
+        return not (boolean or harmless_program("pager", value))
+    pattern = _GIT_VALIDATED_CONFIG.get(key)
+    if pattern is not None:
+        return value is None or re.fullmatch(pattern, value) is None
+    return True
+
+
+# Everyday keys that run no program, each harmless only with a value of the shape git
+# documents (git-config(1), 2.52): a boolean, a count, an HTTP version. Any other value
+# escalates, so a key can never carry text git might run.
+_GIT_BOOL = r"(?i:true|false|yes|no|on|off|1|0)"
+_GIT_COUNT = r"[0-9]{1,9}"
+_GIT_VALIDATED_CONFIG = {
+    "core.preloadindex": _GIT_BOOL,
+    "fetch.parallel": _GIT_COUNT,
+    "submodule.fetchjobs": _GIT_COUNT,
+    "fetch.prunetags": _GIT_BOOL,
+    "http.version": r"HTTP/1\.1|HTTP/2",
+    "http.postbuffer": r"[0-9]{1,12}[kKmMgG]?",
+    "http.lowspeedlimit": _GIT_COUNT,
+    "http.lowspeedtime": _GIT_COUNT,
+    "merge.ff": r"(?i:true|false|yes|no|on|off|1|0|only)",
+    "credential.interactive": r"(?i:true|false|yes|no|on|off|1|0|never)",
+    "feature.manyfiles": _GIT_BOOL,
+}
+
+
+# Options of git commands whose value is a program git runs, here or on the other side of
+# the connection, or a directory or configuration it loads code from (git 2.52's
+# documentation of each command): long names, then the short letters. Every unambiguous
+# prefix of a long name counts, as git's parse-options takes one.
+_GIT_PROGRAM_OPTIONS: dict[str, tuple[tuple[str, ...], str]] = {
+    "push": (("receive-pack", "exec"), ""),
+    "send-pack": (("receive-pack", "exec"), ""),
+    "fetch": (("upload-pack",), ""),
+    "pull": (("upload-pack",), ""),
+    "ls-remote": (("upload-pack",), ""),
+    "fetch-pack": (("upload-pack", "exec"), ""),
+    "archive": (("exec",), ""),
+    # clone -u <upload-pack>, --template=<dir> (its hooks run during the clone, as
+    # post-checkout does), -c/--config <key>=<value> (checked per key below)
+    "clone": (("upload-pack", "template"), "u"),
+    "init": (("template",), ""),
+    # difftool and mergetool -t/--tool name the external tool they run (--tool-help only
+    # lists them; a bare run uses the configured one, outside the line)
+    "difftool": (("extcmd", "tool"), "xt"),
+    "mergetool": (("tool",), "t"),
+    "rebase": (("exec",), "x"),
+    # grep -O<pager> / --open-files-in-pager=<pager> (a bare -O uses core.pager)
+    "grep": ((), ""),
+    # send-email --sendmail-cmd, --to-cmd, --cc-cmd, --header-cmd, and --smtp-server
+    # (a full path names a sendmail-like program)
+    "send-email": (("sendmail-cmd", "to-cmd", "cc-cmd", "header-cmd", "smtp-server"), ""),
+    "instaweb": (("httpd", "browser"), "db"),
+}
+# Short letters that take a value in the rest of their word or the next word, per command
+# (from each command's options in git 2.52), and those that take one only in the rest of
+# their word (rebase -S<keyid>, -r<mode>; grep -O<pager>), so a cluster (clone -qb main)
+# is walked as git walks it.
+_GIT_VALUE_LETTERS = {
+    "clone": "bojuc", "difftool": "xt", "rebase": "xsXC", "instaweb": "dmpb",
+    "init": "b", "push": "o", "archive": "o", "merge": "sXmF", "pull": "sX", "mergetool": "t",
+    # grep: -e <pattern>, -f <file>, -A/-B/-C <num>, -m <num>. The value is the rest of the
+    # word or the next word, whatever it looks like: "-e -Option" searches for "-Option"
+    "grep": "efABCm",
+}
+_GIT_OPTIONAL_LETTERS = {"rebase": "Sr", "grep": "O", "merge": "S", "pull": "Sr",
+                         "mergetool": "O"}
+# Merge strategies git ships (merge.c and git-merge(1), 2.52); any other name runs a
+# git-merge-<name> program from the exec path or PATH. -s is --strategy on merge, pull and
+# rebase; cherry-pick and revert take only --strategy (their -s is --signoff).
+_GIT_SHIPPED_STRATEGIES = frozenset({"ort", "recursive", "resolve", "octopus", "ours",
+                                     "subtree"})
+_GIT_STRATEGY_VERBS = frozenset({"merge", "pull", "rebase", "cherry-pick", "revert"})
+_GIT_STRATEGY_LETTER_VERBS = frozenset({"merge", "pull", "rebase"})
+# Commands that exist to run a program, whatever their options: bisect run, submodule
+# foreach, filter-branch (each --*-filter and --setup is a shell command; it is escalated
+# whole), for-each-repo (runs a git command in every repository a setting lists) and hook
+# run (runs a hook script by name).
+_GIT_RUNNING_SUBCOMMANDS = {"bisect": "run", "submodule": "foreach", "hook": "run"}
+_GIT_RUNNING_COMMANDS = frozenset({"filter-branch", "for-each-repo"})
+# Commands that take a remote URL or path as an operand (git_helper_url decides whether git
+# hands one to a remote helper program).
+_GIT_URL_COMMANDS = frozenset({"push", "fetch", "pull", "ls-remote", "clone", "remote",
+                               "submodule", "send-pack", "fetch-pack", "archive"})
+
+
+def _git_long_matches(token: str, names: tuple[str, ...]) -> str | None:
+    """The program option ``--name[=value]`` names (an exact name or any prefix of one,
+    which is the stricter reading of git's unambiguous prefixes), or None."""
+    if not token.startswith("--") or len(token) < 3:
+        return None
+    key = token[2:].partition("=")[0]
+    for name in names:
+        if name == key or name.startswith(key):
+            return name
+    return None
+
+
+def _git_option_words(tokens: list[str]) -> list[str]:
+    """The words before ``--`` (git's options and operands)."""
+    return tokens[:tokens.index("--")] if "--" in tokens else tokens
+
+
+def _git_short_letters(tok: str, stops: str) -> list[str]:
+    """The letters of a short option cluster as git walks it: up to and including the
+    first letter that takes a value (``stops``; the rest of the word is its value)."""
+    letters: list[str] = []
+    for letter in tok[1:]:
+        letters.append(letter)
+        if letter in stops:
+            break
+    return letters
+
+
+def git_program_reasons(argv: list[str]) -> list[str]:
+    """Why ``git …`` runs a program or loads code its command line names (empty when it
+    does not): see :func:`from_git_multi`. Each reason is the setting, option or word."""
+    reasons: list[str] = []
+    try:
+        leading, rest = _split_leading_globals(
+            argv[1:], value_flags=_GIT_GLOBAL_VALUE_FLAGS, bool_flags=_GIT_GLOBAL_BOOL_FLAGS,
+            tool="git")
+    except ValueError:
+        return reasons  # the parser refuses the line anyway
+    i = 0
+    while i < len(leading):
+        word = leading[i]
+        if word in ("-c", "--config-env") and i + 1 < len(leading):
+            name, sep, value = leading[i + 1].partition("=")
+            setting: str | None = (value if sep else "true") if word == "-c" else None
+            if git_config_runs_program(name, setting):
+                reasons.append(f"{word} {name}")
+            i += 2
+            continue
+        if word.startswith("--config-env="):
+            name = word[len("--config-env="):].partition("=")[0]
+            if git_config_runs_program(name, None):
+                reasons.append(f"--config-env {name}")
+        elif word.startswith("--exec-path="):
+            reasons.append("--exec-path")
+        i += 1
+    if not rest:
+        return reasons
+    verb, tokens = rest[0], rest[1:]
+    words = _git_option_words(tokens)
+    if verb in _GIT_RUNNING_COMMANDS:
+        reasons.append(verb)
+    sub = next((t for t in words if not t.startswith("-")), None)
+    if _GIT_RUNNING_SUBCOMMANDS.get(verb) is not None and sub == _GIT_RUNNING_SUBCOMMANDS[verb] \
+            and not _git_foreach_git(verb, words):
+        reasons.append(f"{verb} {sub}")
+    if verb == "filter-repo" and any(t.startswith("--") and "-callback" in t for t in words):
+        reasons.append("filter-repo --*-callback")  # Python code run on every object
+    longs, letters = _GIT_PROGRAM_OPTIONS.get(verb, ((), ""))
+    value_letters = _GIT_VALUE_LETTERS.get(verb, "")
+    k = 0
+    while k < len(words):
+        tok = words[k]
+        name = _git_long_matches(tok, longs)
+        if verb in _GIT_STRATEGY_VERBS and tok.partition("=")[0] == "--strategy":
+            # --strategy=<name> or --strategy <name> (a prefix is ambiguous with
+            # --strategy-option, which git refuses)
+            if "=" in tok:
+                strategy = tok.partition("=")[2]
+            else:
+                k += 1
+                strategy = words[k] if k < len(words) else ""
+            if strategy not in _GIT_SHIPPED_STRATEGIES:
+                reasons.append(f"{verb} --strategy {strategy}")
+        elif name is not None and not (name == "smtp-server" and not _git_smtp_program(
+                tok, words, k)):
+            reasons.append(f"--{name}")
+        elif verb == "grep" and tok.startswith("--") and "=" in tok and \
+                "open-files-in-pager".startswith(tok[2:].partition("=")[0]):
+            # grep --open-files-in-pager=<pager> (a value only after "="; bare, it is
+            # core.pager)
+            if not harmless_program("pager", tok.partition("=")[2]):
+                reasons.append("grep --open-files-in-pager")
+        elif verb == "clone" and tok.startswith("--") and len(tok) > 3 and \
+                "config".startswith(tok[2:].partition("=")[0]):
+            # clone --config <key>=<value> sets it in the new repository before git fetches
+            # and checks out: the same check as git -c
+            if "=" in tok:
+                pair = tok.partition("=")[2]
+            else:
+                k += 1
+                pair = words[k] if k < len(words) else ""
+            reasons.extend(_git_clone_config(pair))
+        elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+            optional = _GIT_OPTIONAL_LETTERS.get(verb, "")
+            cluster = _git_short_letters(tok, value_letters + optional)
+            takes_next = bool(cluster) and cluster[-1] in value_letters and \
+                len(tok) == len(cluster) + 1
+            glued = tok[len(cluster) + 1:]
+            if any(letter in letters for letter in cluster):
+                reasons.append(f"{verb} -{next(x for x in cluster if x in letters)}")
+            elif verb == "grep" and cluster and cluster[-1] == "O" and glued and \
+                    not harmless_program("pager", glued):
+                reasons.append("grep -O")
+            elif verb in _GIT_STRATEGY_LETTER_VERBS and cluster and cluster[-1] == "s":
+                strategy = (words[k + 1] if k + 1 < len(words) else "") if takes_next \
+                    else glued
+                if strategy not in _GIT_SHIPPED_STRATEGIES:
+                    reasons.append(f"{verb} -s {strategy}")
+            elif verb == "clone" and cluster and cluster[-1] == "c":
+                reasons.extend(_git_clone_config(
+                    (words[k + 1] if k + 1 < len(words) else "") if takes_next else glued))
+            if takes_next:
+                k += 1  # the value is the next word
+        k += 1
+    if verb == "config":
+        reasons.extend(_git_config_write_reasons(tokens))
+    if verb in _GIT_URL_COMMANDS:
+        reasons.extend(f"remote helper {t}" for t in _git_url_candidates(verb, tokens)
+                       if git_helper_url(t))
+    return reasons
+
+
+# Options of clone, submodule add and remote add, from their git 2.52 pages, so the words
+# that are not URLs (the clone directory, the submodule path, the remote's name) are known
+# only when every option on the line is: a value option takes the next word.
+_GIT_URL_POSITION_OPTIONS = {
+    "clone": (frozenset({
+        "local", "no-hardlinks", "shared", "dissociate", "quiet", "verbose", "progress",
+        "no-checkout", "reject-shallow", "no-reject-shallow", "bare", "sparse",
+        "also-filter-submodules", "mirror", "single-branch", "no-single-branch", "tags",
+        "no-tags", "recurse-submodules", "shallow-submodules", "no-shallow-submodules",
+        "remote-submodules", "no-remote-submodules"}),
+        frozenset({"reference", "reference-if-able", "origin", "branch", "revision",
+                   "upload-pack", "template", "config", "depth", "shallow-since",
+                   "shallow-exclude", "separate-git-dir", "ref-format", "jobs",
+                   "bundle-uri", "server-option", "filter"}),
+        "lsnqv", "objucj"),
+    # git-submodule.sh cmd_add: exact spellings only, no prefixes
+    "submodule add": (frozenset({"force", "quiet", "progress", "dissociate"}),
+                      frozenset({"branch", "name", "reference", "ref-format", "depth"}),
+                      "fq", "b"),
+    # builtin/remote.c add: --mirror takes a value only after "=" (PARSE_OPT_OPTARG), so it
+    # is with the options that take no next word
+    "remote add": (frozenset({"fetch", "tags", "no-tags", "mirror"}),
+                   frozenset({"track", "master"}), "f", "tm"),
+}
+
+
+def _git_url_candidates(verb: str, tokens: list[str]) -> list[str]:
+    """The words of a git command that may name a remote URL. For ``clone <url> [<dir>]``,
+    ``submodule add <url> [<path>]`` and ``remote add <name> <url>`` only the URL position
+    counts when every option is one the table knows (a value option takes the next word,
+    as git takes it; the URL-valued ``--bundle-uri`` is checked too). Otherwise, and for
+    every other command, each operand and each glued option value counts: a word that is
+    no URL to git only costs an escalation."""
+    everything = [t for t in tokens if not t.startswith("-")]
+    everything += [t.partition("=")[2] for t in tokens if t.startswith("--") and "=" in t]
+    key = verb
+    words = tokens
+    if verb in ("submodule", "remote") and tokens[:1] == ["add"]:
+        key, words = f"{verb} add", tokens[1:]
+    table = _GIT_URL_POSITION_OPTIONS.get(key)
+    if table is None:
+        return everything
+    bools, values, short_bools, short_values = table
+    operands: list[str] = []
+    extra: list[str] = []
+    k = 0
+    while k < len(words):
+        tok = words[k]
+        if tok == "--":
+            operands.extend(words[k + 1:])
+            break
+        if tok.startswith("--"):
+            name, eq, glued = tok[2:].partition("=")
+            if name in values:
+                value = glued if eq else (words[k + 1] if k + 1 < len(words) else "")
+                k += 0 if eq else 1
+                if name == "bundle-uri":
+                    extra.append(value)
+            elif name not in bools:
+                return everything  # an option the table does not know: check every word
+        elif tok.startswith("-") and len(tok) > 1:
+            for i, letter in enumerate(tok[1:], start=1):
+                if letter in short_values:
+                    k += 0 if tok[i + 1:] else 1
+                    break
+                if letter not in short_bools:
+                    return everything
+        else:
+            operands.append(tok)
+        k += 1
+    if key == "remote add":
+        return [*operands[1:], *extra]
+    return [*operands[:1], *operands[2:], *extra]
+
+
+# git commands ``submodule foreach`` may run in each submodule without escalating: they
+# only read or sync it (the agent hook's list, shell._GIT_FOREACH_SAFE).
+_GIT_FOREACH_SAFE = frozenset({"pull", "fetch", "status", "log", "diff", "show", "checkout",
+                               "switch", "rev-parse", "describe", "branch", "remote"})
+
+
+def _git_foreach_git(verb: str, words: list[str]) -> bool:
+    """Whether ``git submodule foreach [--recursive] [-q] git <safe> ...`` runs only a git
+    command that reads or syncs, as separate words (one quoted string is a shell command,
+    which may hold anything), with nothing in it that runs a program."""
+    if verb != "submodule":
+        return False
+    tail = [w for w in words[words.index("foreach") + 1:]
+            if w not in ("--recursive", "-q", "--quiet")]
+    if len(tail) < 2 or tail[0] != "git" or tail[1] not in _GIT_FOREACH_SAFE:
+        return False
+    if any(ch in w for w in tail for ch in ";&|`$<>()\n"):
+        return False  # foreach runs its words through a shell
+    return not git_program_reasons(tail)
+
+
+def _git_smtp_program(tok: str, words: list[str], k: int) -> bool:
+    """Whether ``send-email --smtp-server`` names a program: git-send-email(1), a value
+    that is a full path names a sendmail-like program. Unknown (no value) counts."""
+    value = tok.partition("=")[2] if "=" in tok else (words[k + 1] if k + 1 < len(words)
+                                                      else "")
+    return not value or value.startswith(("/", "~", "."))
+
+
+def _git_clone_config(pair: str) -> list[str]:
+    """``git clone -c <key>=<value>``: the reason it runs a program, as for ``git -c``."""
+    key, sep, value = pair.partition("=")
+    return [f"clone --config {key}"] if git_config_runs_program(
+        key, value if sep else "true") else []
+
+
+# `git config` options, from builtin/config.c (git 2.52), for every subcommand and the
+# legacy modes together: the ones that take a value (consumed as git's parse-options
+# consumes it: the rest of the word after "=" or a short letter, or the next word,
+# whatever it looks like), the booleans (also as --no-<name>), and the legacy modes
+# (OPT_CMDMODE). A long option may be any unambiguous prefix, as parse-options takes it.
+_GIT_CONFIG_LONG_VALUE = frozenset({"file", "blob", "type", "default", "comment", "value",
+                                    "url"})
+_GIT_CONFIG_LONG_BOOL = frozenset({
+    "global", "system", "local", "worktree", "bool", "int", "bool-or-int", "bool-or-str",
+    "path", "expiry-date", "null", "name-only", "show-origin", "show-scope", "show-names",
+    "includes", "all", "regexp", "fixed-value", "append"})
+_GIT_CONFIG_MODES = frozenset({
+    "get", "get-all", "get-regexp", "get-urlmatch", "replace-all", "add", "unset",
+    "unset-all", "rename-section", "remove-section", "list", "edit", "get-color",
+    "get-colorbool"})
+_GIT_CONFIG_SHORT = {"f": "file", "t": "type", "z": "null", "l": "list", "e": "edit"}
+_GIT_CONFIG_SUBCOMMANDS = frozenset({"list", "get", "set", "unset", "rename-section",
+                                     "remove-section", "edit"})
+# modes and subcommands that only read, or only remove (a removal names no program)
+_GIT_CONFIG_NO_WRITE = frozenset({
+    "get", "get-all", "get-regexp", "get-urlmatch", "list", "get-color", "get-colorbool",
+    "unset", "unset-all", "remove-section"})
+
+
+class _ConfigUnparsed(ValueError):
+    """A `git config` line the reader cannot place: it escalates."""
+
+
+def _git_config_options(tokens: list[str], stop_at_operand: bool
+                        ) -> tuple[dict[str, Any], list[str], list[str]]:
+    """``tokens`` read as git config's parse-options reads them: ``(values, modes,
+    operands)``. With ``stop_at_operand`` (PARSE_OPT_STOP_AT_NON_OPTION, every form but
+    list and edit) the first operand ends the options. An option the reader does not know,
+    an ambiguous prefix or a missing value raises :class:`_ConfigUnparsed`."""
+    longs = sorted(_GIT_CONFIG_LONG_VALUE | _GIT_CONFIG_LONG_BOOL | _GIT_CONFIG_MODES)
+    values: dict[str, Any] = {}
+    modes: list[str] = []
+    operands: list[str] = []
+    k = 0
+    while k < len(tokens):
+        tok = tokens[k]
+        if tok == "--":
+            operands.extend(tokens[k + 1:])
+            break
+        if not tok.startswith("-") or tok == "-":
+            if stop_at_operand:
+                operands.extend(tokens[k:])
+                break
+            operands.append(tok)
+            k += 1
+            continue
+        if tok.startswith("--"):
+            key, eq, glued = tok[2:].partition("=")
+            # --no-<bool> turns it off; --no-<value option> (--no-type, --no-comment: an
+            # OPT_STRING or callback without NONEG) resets it and takes no value
+            negated = key.startswith("no-") and key[3:] in (
+                _GIT_CONFIG_LONG_BOOL | _GIT_CONFIG_LONG_VALUE)
+            if negated:
+                key = key[3:]
+            found = [n for n in longs if n == key] or [n for n in longs if n.startswith(key)]
+            if len(found) != 1 or not key:
+                raise _ConfigUnparsed(tok)
+            name = found[0]
+            if name in _GIT_CONFIG_LONG_VALUE and not negated:
+                if eq:
+                    values[name] = glued
+                elif k + 1 < len(tokens):
+                    k += 1
+                    values[name] = tokens[k]
+                else:
+                    raise _ConfigUnparsed(tok)
+            elif eq:
+                raise _ConfigUnparsed(tok)  # a boolean or a mode takes no value
+            elif name in _GIT_CONFIG_MODES:
+                modes.append(name)
+            else:
+                values[name] = not negated
+            k += 1
+            continue
+        rest = tok[1:]
+        while rest:
+            letter, rest = rest[0], rest[1:]
+            name = _GIT_CONFIG_SHORT.get(letter)
+            if name is None:
+                raise _ConfigUnparsed(tok)
+            if name in _GIT_CONFIG_LONG_VALUE:
+                if not rest:
+                    if k + 1 >= len(tokens):
+                        raise _ConfigUnparsed(tok)
+                    k += 1
+                    rest = tokens[k]
+                values[name] = rest
+                break
+            if name in _GIT_CONFIG_MODES:
+                modes.append(name)
+            else:
+                values[name] = True
+        k += 1
+    return values, modes, operands
+
+
+def _git_config_write_reasons(tokens: list[str]) -> list[str]:
+    """The settings ``git config`` writes that would make a later git command run a
+    program (:func:`git_config_runs_program`), read from git's own parse (builtin/config.c):
+
+    - a subcommand when the first word that is not an option is one (options before it are
+      the subcommand's: KEEP_UNKNOWN_OPT), else the legacy form, where a mode option
+      decides and none means get (one operand) or set (two or three);
+    - ``set``, legacy set, ``--add`` and ``--replace-all`` write ``<key> <value>``: checked;
+    - ``rename-section`` moves every key of a section under another name, so a key written
+      as harmless (``color.sshCommand``) can become one that runs a program: it always
+      escalates, as does ``edit`` (an editor on the file: anything may be written);
+    - a write to a file other than the repository's, global, system or worktree one
+      (``--file``), except ``.gitmodules``, escalates: the file may be read as something
+      other than git configuration;
+    - reads and removals write no program.
+
+    A line the reader cannot place (an unknown option, an ambiguous prefix, two modes, the
+    wrong number of words) escalates."""
+    try:
+        return _git_config_write_reasons_parsed(tokens)
+    except _ConfigUnparsed as exc:
+        return [f"git config {exc}"]
+
+
+def _git_config_write_reasons_parsed(tokens: list[str]) -> list[str]:
+    head_values, head_modes, head_operands = _git_config_options(tokens, True)
+    subcommand = bool(head_operands) and head_operands[0] in _GIT_CONFIG_SUBCOMMANDS \
+        and not head_modes
+    if subcommand:
+        mode = head_operands[0]
+        before = tokens[:len(tokens) - len(head_operands)]
+        values, modes, operands = _git_config_options(
+            [*before, *head_operands[1:]], mode not in ("list", "edit"))
+        if modes:
+            raise _ConfigUnparsed(f"{mode} --{modes[0]}")
+    else:
+        values, modes, operands = head_values, head_modes, head_operands
+        if len(set(modes)) > 1:
+            raise _ConfigUnparsed("two modes")
+        if modes:
+            mode = modes[0]
+        elif len(operands) == 1:
+            mode = "get"
+        elif len(operands) in (2, 3):
+            mode = "set"
+        else:
+            raise _ConfigUnparsed("no mode")
+    if mode in _GIT_CONFIG_NO_WRITE:
+        return []
+    if mode in ("edit", "rename-section"):
+        return [f"git config {mode}"]
+    # set, add, replace-all: <key> <value> [<value-pattern>] (legacy), <key> <value> (set)
+    if len(operands) not in ((2,) if subcommand else (2, 3)):
+        raise _ConfigUnparsed(f"{mode} takes a key and a value")
+    reasons = []
+    target = values.get("file")
+    if "blob" in values or (target is not None and target != ".gitmodules"):
+        reasons.append(f"git config --file {target}")
+    if git_config_runs_program(operands[0], operands[1]):
+        reasons.append(f"git config {operands[0]}")
+    return reasons
 
 
 def _from_git_multi(argv: list[str]) -> list[InfrastructureIntent]:
@@ -8398,7 +9318,160 @@ def from_gh_multi(argv: list[str]) -> list[InfrastructureIntent]:
                                             provider="github", params=params,
                                             metadata=metadata))
     intents.extend(_gh_secondary_changes(intent, argv))
+    if gh_program_reasons(argv):
+        escalate_program(intents)
     return intents
+
+
+# gh config keys whose value is a program gh runs (cli internal/config: editor, pager,
+# browser), with the harmless values of each (git's lists; no browser is harmless).
+_GH_PROGRAM_CONFIG = {"editor": "editor", "pager": "pager", "browser": "browser"}
+
+
+def gh_program_reasons(argv: list[str]) -> list[str]:
+    """Why ``gh …`` runs a program its command line names (empty when it does not), from
+    gh 2.103's source:
+
+    - ``repo clone``, ``gist clone`` and ``repo fork`` pass the words after ``--`` to
+      ``git clone`` (GitArgs): they are checked as ``git clone`` checks them
+      (:func:`git_program_reasons`);
+    - ``codespace ssh`` and ``codespace cp`` pass their words to ssh and scp
+      (codespaces.ParseSSHArgs): an option outside the strict ssh subset escalates
+      (:func:`_ssh_forwarded_reasons`);
+    - ``config set editor|pager|browser <value>`` (also with ``-h``/``--host``) stores a
+      program gh runs later: harmless only with a whole harmless value;
+    - ``alias set`` of a shell alias (``!`` or ``--shell``/``-s``) stores a shell command,
+      and ``alias import`` may hold one.
+
+    ``extension install`` runs nothing when it installs; running the extension is an
+    unknown gh word, which escalates already."""
+    try:
+        _leading, rest = _split_leading_globals(
+            argv[1:], value_flags=_GH_GLOBAL_VALUE_FLAGS, bool_flags=set(), tool="gh")
+    except ValueError:
+        return []
+    if not rest:
+        return []
+    group = _GH_GROUP_ALIASES.get(rest[0], rest[0])
+    tokens = rest[1:]
+    sub = tokens[0] if tokens else None
+    after_dash = tokens[tokens.index("--") + 1:] if "--" in tokens else []
+    if (group, sub) in (("repo", "clone"), ("gist", "clone"), ("repo", "fork")):
+        return [f"gh {group} {sub} -- {r}"
+                for r in git_program_reasons(["git", "clone", *after_dash])]
+    if group == "codespace" and sub in ("ssh", "cp"):
+        return _ssh_forwarded_reasons(after_dash, port_letter="p" if sub == "ssh" else "P")
+    if group == "config" and sub == "set":
+        # gh config set: -h/--host <host> (pkg/cmd/config/set/set.go)
+        parsed = _gh_pflags(tokens[1:], values={"host": "h"}, bools={})
+        if parsed is None:
+            return ["gh config set (unparsed)"]
+        words, _flags = parsed
+        if len(words) >= 2 and words[0] in _GH_PROGRAM_CONFIG and not harmless_program(
+                _GH_PROGRAM_CONFIG[words[0]], words[1]):
+            return [f"gh config set {words[0]}"]
+        return []
+    if group == "alias" and sub == "import":
+        return ["gh alias import"]
+    if group == "alias" and sub == "set":
+        # gh alias set: -s/--shell and --clobber, booleans (pkg/cmd/alias/set/set.go)
+        parsed = _gh_pflags(tokens[1:], values={}, bools={"shell": "s", "clobber": ""})
+        if parsed is None:
+            return ["gh alias set (unparsed)"]
+        words, flags = parsed
+        if flags.get("shell") is True or (len(words) >= 2 and words[1].startswith("!")):
+            return ["gh alias set (shell alias)"]
+    return []
+
+
+_GO_TRUE = frozenset({"1", "t", "T", "TRUE", "true", "True"})
+_GO_FALSE = frozenset({"0", "f", "F", "FALSE", "false", "False"})
+
+
+def _gh_pflags(tokens: list[str], values: dict[str, str], bools: dict[str, str]
+               ) -> tuple[list[str], dict[str, Any]] | None:
+    """``tokens`` read as pflag reads them, for a gh command whose only flags are
+    ``values`` (long name to short letter, or "") and ``bools``: ``--name=v``, ``--name v``
+    for a value flag, ``--name[=bool]`` for a boolean; a short cluster letter by letter, a
+    value letter taking ``=v``, the rest of the word (``-hgithub.com``) or the next word;
+    ``--`` ends the flags. Returns ``(operands, flags)``, or None for a flag the table does
+    not have or a boolean value Go's ParseBool refuses."""
+    shorts = {s: n for n, s in {**values, **bools}.items() if s}
+    operands: list[str] = []
+    flags: dict[str, Any] = {}
+    k = 0
+    while k < len(tokens):
+        tok = tokens[k]
+        if tok == "--":
+            operands.extend(tokens[k + 1:])
+            break
+        if tok.startswith("--"):
+            name, eq, value = tok[2:].partition("=")
+            if name in values:
+                if not eq:
+                    if k + 1 >= len(tokens):
+                        return None
+                    k += 1
+                    value = tokens[k]
+                flags[name] = value
+            elif name in bools:
+                if eq and value not in _GO_TRUE | _GO_FALSE:
+                    return None
+                flags[name] = not eq or value in _GO_TRUE
+            else:
+                return None
+        elif tok.startswith("-") and tok != "-":
+            rest = tok[1:]
+            while rest:
+                letter, rest = rest[0], rest[1:]
+                name = shorts.get(letter)
+                if name is None:
+                    return None
+                if name in bools:
+                    if rest.startswith("="):
+                        if rest[1:] not in _GO_TRUE | _GO_FALSE:
+                            return None
+                        flags[name] = rest[1:] in _GO_TRUE
+                        break
+                    flags[name] = True
+                    continue
+                if rest.startswith("="):
+                    flags[name] = rest[1:]
+                elif rest:
+                    flags[name] = rest
+                elif k + 1 < len(tokens):
+                    k += 1
+                    flags[name] = tokens[k]
+                else:
+                    return None
+                break
+        else:
+            operands.append(tok)
+        k += 1
+    return operands, flags
+
+
+def _ssh_forwarded_reasons(words: list[str], port_letter: str = "p") -> list[str]:
+    """ssh or scp options a command passes on (gh codespace ssh and cp): up to the first
+    operand, each must be one :func:`harmless_ssh_command` allows (``-i <path>``,
+    ``-<port_letter> <digits>``, ``-o IdentitiesOnly=yes|no``, ``-o
+    StrictHostKeyChecking=yes|accept-new``), as separate words; anything else (``-F``,
+    ``-J``, ``-S``, ``-oProxyCommand=…``, a cluster) escalates."""
+    k = 0
+    while k < len(words):
+        flag = words[k]
+        if not flag.startswith("-") or flag == "-":
+            return []
+        if flag == "--":
+            return []
+        arg = words[k + 1] if k + 1 < len(words) else None
+        if arg is None:
+            return [f"ssh {flag}"]
+        letter = "p" if flag == f"-{port_letter}" else flag[1:]
+        if not harmless_ssh_command(f"ssh -{letter} {arg}"):
+            return [f"ssh {flag} {arg}"]
+        k += 2
+    return []
 
 
 def _gh_secondary_changes(intent: InfrastructureIntent,

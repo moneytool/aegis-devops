@@ -779,6 +779,9 @@ def _may_be_runtime_target(pattern: str, target: dict[str, Any]) -> bool:
     kinds = target["kinds"]
     name = target.get("name")
     prefix = target.get("name_prefix", "")
+    if target.get("any_kind"):
+        # any object of any kind (a helm chart's lookup): every rule may be about it
+        return True
     if any(fnmatch.fnmatch(f"{kind}/*", pattern) for kind in kinds):
         return False
     if name is None and any(_pattern_may_start_with(pattern, f"{kind}/{prefix}") for kind in kinds):

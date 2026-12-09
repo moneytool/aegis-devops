@@ -65,9 +65,10 @@ Gaps found by a replay of recorded agent kubectl commands, and by review of the 
   (`unknown-target`; the agent hook asks) unless a rule blocks them, and no flag among their words
   (a `--dry-run`) makes them a rehearsal. The extension is `extension/<name>`, action `exec`
   (`gh extension exec x` was `extension/exec`). git commands git ships but a build may leave out
-  (`git svn`) are read as git commands. Any git command with `--exec-path=<dir>` (or an inline
-  `GIT_EXEC_PATH=<dir>`) escalates the same way, since git then runs its programs (a command not
-  built in, the remote helper of a push or fetch) from `<dir>`.
+  (`git svn`) are read as git commands. Any git command with `--exec-path=<dir>` (or
+  `GIT_EXEC_PATH=<dir>`, inline or exported earlier on the line) escalates the same way, since
+  git then runs its programs (a command not built in, the remote helper of a push or fetch)
+  from `<dir>`.
 - helm `--set` beside a values file (`-f`) or reused values: a key `--set` gave was taken as known
   (`unresolved_except_recorded`), but scope matching also meets near spellings and paths the
   file may set (`safe-mode` for `safe_mode`, a nested `a.b` for a literal `a\.b`, `no-safe` for
@@ -75,19 +76,179 @@ Gaps found by a replay of recorded agent kubectl commands, and by review of the 
   while the file set `safe-mode: debug`. Every `set.*` key is now unresolved beside a values
   file or reused values, so a rule scoped on `set.*` escalates there; without them `--set`
   decides as before. The exemption mechanism is removed.
+- A git, gh, kubectl or helm command line that makes the tool run a program it names was an
+  ordinary intent, which a policy with no rule on it allowed (`git -c core.sshCommand=/tmp/x
+  ls-remote …`, `git fetch --upload-pack=/tmp/x …`, `GIT_SSH=/tmp/x git …`,
+  `GH_BROWSER=/tmp/x gh browse`, `helm template … --post-renderer /tmp/x`). The claim is
+  now: a program, plugin, helper URL or program-selecting setting named on the checked
+  command line for git, gh, kubectl or helm asks a human; the process environment is covered
+  by a named list that is not exhaustive. Every intent of such a command always escalates
+  (`unknown-target`; the agent hook asks) unless a rule blocks it, and no `--dry-run` makes
+  it a rehearsal (a push dry run still connects). This covers:
+  - git `-c <key>=<value>`, `--config-env <key>=<var>`, `GIT_CONFIG_COUNT` with its
+    `GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` pairs, `clone -c`/`--config`, and `git config`
+    writes for every key not on a short harmless list: identity, display (`color.*` and
+    `advice.<key>`), line endings, signing on or off, the settings the push and rebase parsers
+    already read, `safe.directory` (see `GIT_DIR` below), `protocol.version` of `0`, `1` or
+    `2`, `http.sslVerify` on (bare or true; off escalates, since anyone on the path could then
+    answer for the server), everyday keys with an exactly validated value
+    (`core.preloadIndex`, `fetch.pruneTags`, `feature.manyFiles` booleans; `fetch.parallel`,
+    `submodule.fetchJobs`, `http.lowSpeedLimit`, `http.lowSpeedTime` counts;
+    `http.postBuffer` a size; `http.version` `HTTP/1.1` or `HTTP/2`; `merge.ff` a boolean or
+    `only`; `credential.interactive` a boolean or `never`), `remote.<name>.url`/`pushurl`,
+    `submodule.<name>.url` and
+    `url.<base>.insteadOf` unless the URL goes to a remote helper (below), and
+    `credential.helper` whose whole value is `store`, `cache`, `osxkeychain`, `cache
+    --timeout=<digits>` or empty (git runs the helper through the shell, so anything after it
+    would run). It is an allowlist because git 2.52 documents more than forty settings that
+    run a program or load code (`core.sshCommand`, `core.hooksPath`, `core.fsmonitor`,
+    `protocol.<name>.allow`, `include.path`, `includeIf`, `filter.<driver>.*`,
+    `diff.<driver>.textconv`, `alias.*`, ...) and a release can add one: a missing entry costs
+    an escalation, never an allow. `core.pager`, `pager.<cmd>`, `core.editor`,
+    `sequence.editor` and `core.sshCommand` are harmless with a harmless value (below).
+    `http.extraHeader` is not on the list: it runs nothing, but it can carry credentials to
+    the remote, so a human decides. `git config` is read as git's parse-options reads it
+    (builtin/config.c, the subcommands and the legacy modes): an option that takes a value
+    (`--comment`, `--file`, `--type`, `--default`, `--value`, `--url`, `--blob`) consumes it,
+    a prefix counts as the option it names, `--no-<option>` (`--no-type`) takes no value, and
+    an option the reader does not know, two modes or the wrong number of words escalate.
+    `set`, a legacy set, `--add` and `--replace-all` are checked; `edit`/`--edit` and
+    `rename-section` always escalate (a rename could move a key written as harmless,
+    `color.sshCommand`, into a section where it runs a program); a write with `--file` to any
+    file but `.gitmodules`, or `--blob`, escalates; reads and removals (`unset`,
+    `remove-section`) keep their verdict, since removing a key writes no program.
+  - git options that name a program or a directory of hooks: `--upload-pack` (fetch, pull,
+    ls-remote, clone `-u`, fetch-pack), `--receive-pack`/`--exec` (push, send-pack), `archive
+    --exec`, `clone`/`init --template`, `difftool -x`/`--extcmd`, `difftool` and `mergetool`
+    `-t`/`--tool` (`--tool-help` and a plain run keep the verdict), `rebase -x`/`--exec`, `grep
+    -O<pager>`, `send-email --sendmail-cmd`, `--to-cmd`, `--cc-cmd`, `--header-cmd` and
+    `--smtp-server=<path>`, `instaweb --httpd`/`--browser`, `filter-repo --*-callback`, also
+    as a prefix git accepts (`--upload=`) and inside a short cluster (`clone -qu/tmp/x`).
+  - git commands that exist to run a program: `bisect run`, `submodule foreach` (except
+    `foreach git <cmd>` for a command that reads or syncs, `git submodule foreach git pull`,
+    as the agent hook already allows it), `hook run`, `filter-branch` (any), `for-each-repo`.
+  - a remote git hands to a helper program, as transport.c decides it: `<transport>::<address>`
+    (the transport may start with a digit, or be empty: `::host` runs `git-remote-`) and a
+    `scheme://` URL whose scheme is not built in (`file`, `git`, `ssh`, `git+ssh`, `ssh+git`,
+    `http`, `https`, `ftp`, `ftps`, compared with case), on push, fetch, pull, ls-remote,
+    clone (`--bundle-uri=` too), remote add and set-url, submodule, archive `--remote`, and in
+    the URL settings above. git runs `git-remote-<transport>`, and `ext::` runs the address as
+    a command. Paths and `host:path` are unchanged. Only URL positions count where the reader
+    knows every option: the clone directory, the submodule path and the remote's name are
+    not URLs (`git clone https://h/r hg::dir` keeps its verdict). The option tables follow
+    builtin/clone.c, builtin/remote.c and git-submodule.sh exactly (`remote add --mirror` and
+    `clone --recurse-submodules` take a value only after `=`); any other option, a prefix or
+    a `--no-` form makes every operand count.
+  - a merge strategy git does not ship: `-s`/`--strategy` on merge, pull and rebase, and
+    `--strategy` on cherry-pick and revert (their `-s` is `--signoff`). git runs an unknown
+    strategy as a `git-merge-<name>` program; `ort`, `recursive`, `resolve`, `octopus`,
+    `ours` and `subtree` keep the verdict. `-X` only passes options to the strategy and selects
+    no program.
+  - gh: `repo clone`, `gist clone` and `repo fork` pass the words after `--` to `git clone`,
+    which are checked as `git clone` is; `codespace ssh` and `codespace cp` pass theirs to ssh
+    and scp, where only `-i <path>`, a numeric port and `-o IdentitiesOnly`/`-o
+    StrictHostKeyChecking=yes|accept-new` keep the verdict; `config set editor|pager|browser`
+    (its flags read as pflag reads them, `-hgithub.com` included)
+    (with or without `--host`) stores a program, harmless only with a whole harmless value (no
+    browser but empty is); `alias set` of a shell alias (`!` or `--shell`) and `alias import`
+    store a shell command. `extension install` runs nothing when it installs (running the
+    extension is an unknown gh word, which escalates already).
+  - kubectl: `config set-credentials` with `--exec-command`, `--exec-arg`, `--exec-env`,
+    `--exec-api-version`, `--exec-interactive-mode`, `--auth-provider` or
+    `--auth-provider-arg` (any value, `false` included) or a true
+    `--exec-provide-cluster-info`, and `config set` whose property path reaches
+    `users.<name>.exec` or `users.<name>.auth-provider` (read as kubectl's
+    navigation_step_parser reads it: the user's name runs up to the first AuthInfo field; the
+    value and other maps' names do not count, and the path is the first operand when every
+    flag is glued, otherwise every word after `set` is read as one), store a credential
+    program; `kustomize` with `--enable-helm`,
+    `--helm-command` or `--enable-alpha-plugins` lets the unread kustomization run programs
+    (kubectl 1.36 has no `--enable-exec` or `--enable-star`; the parser refuses them).
+  - helm: `--post-renderer` and `--post-renderer-args` (helm 3 runs the executable, helm 4.3 a
+    plugin; a client dry run and `template` run it too, so it is never a rehearsal), and a
+    value with a scheme a downloader plugin may serve as the chart, `repo add`'s URL,
+    `--repo`, a `-f`/`--values` file or a `--set-file` path. The scheme is read as Go's
+    net/url reads it, as helm's readFile does (`x:h/values.yaml` has scheme `x`; `//` is not
+    needed; `dir/a:b` and `./x:y` have none): any scheme but `http`, `https`, `oci` and `file`
+    asks. A one-letter scheme counts as helm counts it, so a Windows drive path
+    (`C:/values.yaml`) asks.
+  - environment variables given inline, after `env` or `sudo`, or exported earlier on the same
+    line (`export X=…; git …`, `declare -x`): for git and gh `GIT_SSH`, `GIT_SSH_COMMAND`,
+    `GIT_PAGER`, `PAGER`, `MANPAGER`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`, `EDITOR`, `VISUAL`,
+    `GIT_MAN_VIEWER`, `GIT_EXTERNAL_DIFF`, `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_PROXY_COMMAND`,
+    `GIT_EXEC_PATH`, `GIT_TEMPLATE_DIR`, `GIT_CONFIG_PARAMETERS`, `GIT_DIFFTOOL_EXTCMD`,
+    `MERGE_TOOLS_DIR`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG`,
+    `GIT_ALLOW_PROTOCOL` (naming a transport git does not have built in), `XDG_CONFIG_HOME` and
+    `XDG_CONFIG_DIRS`; for gh also `GH_BROWSER`, `BROWSER`, `GH_PAGER`, `GH_EDITOR`,
+    `GH_CONFIG_DIR` (its configuration names gh's editor, browser, pager and shell aliases) and
+    `GH_PATH` (gh runs it for `skills search` installs and codespace ssh, and writes it into
+    git's credential helper); for kubectl `KUBECTL_EXTERNAL_DIFF`, `KUBE_EDITOR` and `EDITOR`;
+    for helm `HELM_PLUGINS`, `HELM_DATA_HOME` and `XDG_DATA_HOME` (where its plugins are). For
+    all four, by name: `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `DYLD_INSERT_LIBRARIES`,
+    `DYLD_LIBRARY_PATH`, `DYLD_FRAMEWORK_PATH`, `DYLD_FALLBACK_LIBRARY_PATH`,
+    `DYLD_FALLBACK_FRAMEWORK_PATH`, `GCONV_PATH`, `PYTHONPATH`, `PYTHONSTARTUP`, `PYTHONHOME`,
+    `PYTHONUSERBASE`, `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `OPENSSL_CONF`, `OPENSSL_MODULES`,
+    `OPENSSL_ENGINES`, `PATH` and `HOME`, with any value, empty included (an empty PATH
+    searches the current directory, an empty HOME moves `~/.gitconfig`). The companions of a
+    pager count only when a pager can run (git unless `GIT_PAGER` is `cat` or empty or the
+    last of `-p`/`--paginate` and `-P`/`--no-pager` before the command turns it off, but
+    always for help; gh unless `GH_PAGER` is `cat` or empty; never
+    for kubectl and helm): `LESSOPEN`, `LESSCLOSE`, `LESSEDIT`, the `LESSKEY` family and
+    `MANOPT`, `LESS` unless it is only less's switch letters that take no value (`LESS=FRX`
+    keeps the verdict), and `MORE` likewise. The companions of an editor count only when an
+    editor can run (git unless `GIT_EDITOR` is `true` or `:`, and for a rebase
+    `GIT_SEQUENCE_EDITOR` too; gh unless `GH_EDITOR` is; kubectl only for `edit`, `create
+    --edit` and `edit-last-applied`, unless the editor it takes is; never for helm):
+    `VIMINIT`, `EXINIT`, `NEXINIT`, `MYVIMRC`, `MYGVIMRC`, `GVIMINIT`, `VIM`, `VIMRUNTIME`,
+    `NVIM_APPNAME`, nano's `SPELL`, and for git and gh `XDG_DATA_HOME` and `XDG_DATA_DIRS`.
+    This list is by name and not exhaustive.
+  Harmless values keep the verdict, each compared whole, never by its first word: a pager of
+  `cat`, `less`, `more` or empty; an editor of `true`, `:`, `vi`, `vim`, `nvim`, `nano` or empty
+  (emacs is not on the list: it loads Lisp from places a short check cannot cover); `GIT_SSH`
+  `ssh`; `GIT_SSH_COMMAND` and `core.sshCommand` `ssh` with only `-i <path>` (no shell
+  characters), `-p <digits>`, `-o IdentitiesOnly=yes|no` and `-o
+  StrictHostKeyChecking=yes|accept-new`, single spaces between words; kubectl diff `diff`; man
+  viewer `man`; a config file of `/dev/null`; `pager.<cmd>` as a boolean. Any other value, a
+  path (`/usr/bin/less`), a command with other arguments (`less -R`, `ssh -o
+  ProxyCommand=…`) or shell syntax, escalates. `GIT_DIR`, `GIT_WORK_TREE` and
+  `GIT_COMMON_DIR` do not escalate, as `git -C` and `--git-dir` do not: a repository's own
+  configuration and hooks are outside the gate's view whichever repository it is. Behaviour
+  change: `unset PAGER`, `unset EDITOR`, `unset LESS` (and the other names above without a
+  `GIT_`/`GH_`/`KUBE`/`HELM_` prefix) before an infrastructure tool on the same line are now
+  refused as an environment change the gate cannot follow, as `unset GIT_PAGER` already was.
+- `helm install|upgrade|template --dry-run=server` renders the chart with a live `lookup`
+  (helm 3.21 install.go and upgrade.go, helm 4.3 `interactWithServer`, talk to the cluster with
+  a server dry run), which can get or list any object the credentials read, secrets included,
+  in any namespace. So does `helm template --validate` on helm 4.3 (template.go turns it into
+  a server dry run; helm 3 keeps it client-side, and the line does not say which helm runs).
+  Each is now also a kubernetes `get` on `*/*` in every namespace, never a rehearsal, marked so
+  that a rule on any kind's reads escalates (`target-unresolved`) and a rule on `*` decides;
+  the release change stays a rehearsal. The mode is the value the parse gives the last
+  `--dry-run`, so a word another flag takes (`--description --dry-run=client`) is not read as
+  one. A bare `--dry-run`, `=client`, `=true` and `helm template` without `--validate` add no
+  read.
 
 ### Known gaps (pre-existing, not addressed here)
 
-- git configuration and options that select a helper program (`-c core.sshCommand=…`,
-  `core.hooksPath`, `core.fsmonitor`, `credential.helper`, `protocol.ext.allow`,
-  `--upload-pack`, `--receive-pack`, `git diff --ext-diff`) leave an ordinary git intent; the
-  agent hook covers some of them separately.
-- git and gh environment variables whose value is a program (`GIT_SSH`, `GIT_SSH_COMMAND`,
-  `GIT_EXTERNAL_DIFF`, `GH_BROWSER`, `GH_PAGER`) are not classified by the gate itself.
-- `GIT_EXEC_PATH` exported earlier in a shell line (rather than given inline before git) is not
-  followed.
-- `helm install|upgrade --dry-run=server` can read cluster objects, secrets included, through a
-  chart's `lookup`; that read is not modelled.
+- The environment check is a list of names, and it is not exhaustive: a variable the list
+  does not name that changes what a tool or a library it loads runs (another loader, another
+  interpreter's startup variable) is not seen. A hardened deployment should run the agent
+  with a fixed environment instead of relying on this list. PATH, HOME and `XDG_CONFIG_*`
+  ask for git and gh with any value, a deliberate choice (`HOME=/home/agent git status`
+  asks); a trusted baseline for them is future work.
+- A variable set in an earlier, separate command (another tool call, a profile, a sourced
+  file) is out of the gate's view; so is a program a configuration file names (`core.pager` in
+  `~/.gitconfig`, a repository's `.git/config` edited by other means, diff and filter drivers
+  chosen by `.gitattributes`, a kubeconfig's `exec` plugin, helm plugins already installed).
+  `git diff --ext-diff` escalates only when the line sets the external diff. A bare
+  assignment alone in its own part (`GIT_SSH=/tmp/x; export GIT_SSH; git …`) is refused (exit
+  64), as before.
+- A real (not dry-run) `helm install|upgrade` also runs a chart's `lookup`; that read is not
+  added, since every install would then escalate under any read rule. A maintainer decision.
+- Not changed, noted for a later pass: terraform runs git for module sources
+  (`GIT_SSH_COMMAND=… terraform init`), and reads `TF_CLI_CONFIG_FILE` (provider
+  `dev_overrides`) and `TF_PLUGIN_CACHE_DIR`; helm sends to `HELM_KUBEAPISERVER`; flux, argocd,
+  aws, az and gcloud were not audited for programs their command lines name.
 
 ## [1.4.0] — 2026-11-08
 

@@ -204,10 +204,119 @@ be a shell command) or a `git-<word>` program (`git lfs`), and gh as an alias or
 (`gh extension exec <name>` too): valid commands whose behaviour is not in the argv. Each is one
 intent that always escalates (`unknown-target`; the agent hook asks) unless a rule blocks it:
 git `history/*` with the word as its action, gh `extension/<name>` with action `exec`. No flag
-among their words makes them a rehearsal. A git command with `--exec-path=<dir>` (or an inline
-`GIT_EXEC_PATH=<dir>`) escalates the same way, whatever the command, since git then runs its
-programs, the remote helper of a push included, from `<dir>`. gh's own aliases (`cs`, `at`, `ext`, `rs`, ...) are
+among their words makes them a rehearsal. gh's own aliases (`cs`, `at`, `ext`, `rs`, ...) are
 read as their command.
+
+**A program the command line names.** A program, plugin, helper URL or program-selecting
+setting named on the checked command line for git, gh, kubectl or helm asks a human: every
+intent of the command escalates (`unknown-target`, never a rehearsal; a rule that blocks still
+blocks), whatever the command. The process environment is covered by a named list, and that
+list is not exhaustive (see the end of this section).
+
+- git `--exec-path=<dir>`, and any `-c <key>=<value>`, `--config-env <key>=<var>`, `clone
+  -c`/`--config`, `GIT_CONFIG_COUNT` pair or `git config` write whose key is not on the
+  harmless list. The list is an allowlist (`parser._GIT_HARMLESS_CONFIG`): identity
+  (`user.name`, `user.email`, ...), display (`color.*`, `advice.<key>`, `core.quotepath`,
+  `log.date`, ...), line endings, signing on or off, `init.defaultBranch`, `safe.directory`,
+  the settings the push and rebase parsers read (`push.followTags`, `rebase.updateRefs`,
+  `remote.<name>.push`, `remote.<name>.mirror`), `protocol.version` of `0`, `1` or `2`,
+  `http.sslVerify` on (off escalates), everyday keys with an exactly validated value
+  (`parser._GIT_VALIDATED_CONFIG`: `core.preloadIndex`, `fetch.parallel`,
+  `submodule.fetchJobs`, `fetch.pruneTags`, `http.version`, `http.postBuffer`,
+  `http.lowSpeedLimit`, `http.lowSpeedTime`, `merge.ff`, `credential.interactive`,
+  `feature.manyFiles`), `remote.<name>.url`, `submodule.<name>.url` and
+  `url.<base>.insteadOf` unless the URL goes to a remote helper, and `credential.helper` whose
+  whole value is `store`, `cache`, `osxkeychain`, `cache --timeout=<digits>` or empty. Every
+  other key escalates, `core.sshCommand`, `core.hooksPath`, `core.fsmonitor`,
+  `credential.helper=/path`, `protocol.ext.allow`, `include.path` and `http.extraHeader` among
+  them. Section and key names are compared without case, a subsection with it, as git does.
+  `git config` is read as its parse-options reads it: an option that takes a value
+  (`--comment`, `--file`, `--type`, ...) consumes it, `--no-<option>` (`--no-type`) takes
+  none, and an option the reader does not know, two modes or the wrong number of words
+  escalate. `set`, a legacy set, `--add` and `--replace-all` are checked; `edit` and
+  `rename-section` (which could move a harmless key into a section where it runs a program)
+  always escalate, as does a write with `--file` to any file but `.gitmodules`; reads and
+  removals (`unset`, `remove-section`) keep their verdict, since a removal writes no program.
+- git options that name a program: `--upload-pack` (`clone -u`), `--receive-pack`, `--exec`,
+  `clone`/`init --template`, `difftool -x`, `difftool`/`mergetool -t`/`--tool`,
+  `rebase -x`/`--exec`, `grep -O<pager>`, `send-email
+  --sendmail-cmd`/`--to-cmd`/`--cc-cmd`/`--header-cmd`/`--smtp-server=<path>`, `instaweb
+  --httpd`/`--browser`, `filter-repo --*-callback`, a merge strategy git does not ship
+  (`-s`/`--strategy` on merge, pull and rebase, `--strategy` on cherry-pick and revert; `ort`,
+  `recursive`, `resolve`, `octopus`, `ours` and `subtree` are fine); the commands `bisect
+  run`, `submodule foreach` (not `foreach git pull` and other git commands that read or sync),
+  `hook run`, `filter-branch` and `for-each-repo`; and a remote git hands to a helper program:
+  `<transport>::<address>` (the transport may start with a digit or be empty) or a `scheme://`
+  URL whose scheme is not `file`, `git`, `ssh`, `git+ssh`, `ssh+git`, `http`, `https`, `ftp`
+  or `ftps`. For clone, submodule add and remote add only the URL position counts (the clone
+  directory, the submodule path and the remote's name are not URLs) when every option on the
+  line is one the reader knows; otherwise every operand is checked.
+- gh: the words `repo clone`, `gist clone` and `repo fork` pass to `git clone` after `--`
+  (checked as `git clone` is), the ssh and scp options `codespace ssh` and `codespace cp` pass
+  on (only `-i <path>`, a numeric port, `-o IdentitiesOnly=yes|no` and `-o
+  StrictHostKeyChecking=yes|accept-new` are fine), `config set editor|pager|browser` with a
+  value that is not harmless (no browser but empty is), and `alias set` of a shell alias or
+  `alias import`.
+- kubectl: `config set-credentials` with a string `--exec-*` or `--auth-provider*` flag (any
+  value) or a true `--exec-provide-cluster-info`, `config set` whose property path reaches
+  `users.<name>.exec` or `users.<name>.auth-provider` (kubectl's own path reading; values and
+  other maps' names do not count), and `kustomize` with
+  `--enable-helm`, `--helm-command` or `--enable-alpha-plugins`.
+- helm: `--post-renderer` and `--post-renderer-args` (also under a client dry run and on
+  `template`), and a value whose scheme is not `http`, `https`, `oci` or `file` (a downloader
+  plugin may serve it) as the chart, `repo add`'s URL, `--repo`, a values file or a
+  `--set-file` path. The scheme is read as Go's net/url reads it, with or without `//`
+  (`x:h/values.yaml` has one, `dir/a:b` has none); a one-letter scheme counts, as helm counts
+  it, so `C:/values.yaml` asks.
+- environment variables, inline, after `env` or `sudo`, or exported earlier on the same line
+  (`shell._PROGRAM_ENV`): for git and gh `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_PAGER`, `PAGER`,
+  `MANPAGER`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`, `EDITOR`, `VISUAL`, `GIT_MAN_VIEWER`,
+  `GIT_EXTERNAL_DIFF`, `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_PROXY_COMMAND`, `GIT_EXEC_PATH`,
+  `GIT_TEMPLATE_DIR`, `GIT_CONFIG_PARAMETERS`, `GIT_DIFFTOOL_EXTCMD`, `MERGE_TOOLS_DIR`,
+  `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG`, `GIT_ALLOW_PROTOCOL` (with a
+  transport git does not have built in), `XDG_CONFIG_HOME` and `XDG_CONFIG_DIRS`; for gh also
+  `GH_BROWSER`, `BROWSER`, `GH_PAGER`, `GH_EDITOR`, `GH_CONFIG_DIR` and `GH_PATH`; for kubectl
+  `KUBECTL_EXTERNAL_DIFF`, `KUBE_EDITOR` and `EDITOR`; for helm `HELM_PLUGINS`,
+  `HELM_DATA_HOME` and `XDG_DATA_HOME`. For all four, with any value (empty included):
+  `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, the `DYLD_*` library and framework variables,
+  `GCONV_PATH`, `PYTHONPATH`, `PYTHONSTARTUP`, `PYTHONHOME`, `PYTHONUSERBASE`, `PERL5OPT`,
+  `PERL5LIB`, `PERLLIB`, `OPENSSL_CONF`, `OPENSSL_MODULES`, `OPENSSL_ENGINES`, `PATH` and
+  `HOME`. A pager's companions (`LESSOPEN`, `LESSCLOSE`, `LESSEDIT`, the `LESSKEY` family,
+  `MANOPT`; `LESS` and `MORE` unless only their switch letters, so `LESS=FRX` is fine) count
+  only when a pager can run: git unless `GIT_PAGER` is `cat` or empty or the last of
+  `-p`/`--paginate` and `-P`/`--no-pager` turns it off (always for help), gh unless `GH_PAGER` is `cat` or empty, never kubectl or helm. An
+  editor's companions (`VIMINIT`, `EXINIT`, `NEXINIT`, `MYVIMRC`, `MYGVIMRC`, `GVIMINIT`,
+  `VIM`, `VIMRUNTIME`, `NVIM_APPNAME`, nano's `SPELL`, and `XDG_DATA_HOME`/`XDG_DATA_DIRS`
+  for git and gh) count only when an editor can run: git unless `GIT_EDITOR` is `true` or
+  `:` (for a rebase `GIT_SEQUENCE_EDITOR` too), gh unless `GH_EDITOR` is, kubectl only for
+  `edit`, `create --edit` and `edit-last-applied` unless its editor is, never helm.
+
+A program setting keeps its verdict with a harmless value (`parser.HARMLESS_PROGRAMS`),
+compared whole: a pager `cat`, `less`, `more` or empty; an editor `true`, `:`, `vi`, `vim`,
+`nvim`, `nano` or empty; `GIT_SSH` `ssh`; `GIT_SSH_COMMAND` and `core.sshCommand` `ssh` with
+only `-i <path>`, `-p <digits>`, `-o IdentitiesOnly=yes|no` and `-o
+StrictHostKeyChecking=yes|accept-new`; kubectl's diff `diff`; git's man viewer `man`; a config
+file `/dev/null`; `pager.<cmd>` as a boolean. A path, a command with other arguments (`less
+-R`), shell syntax or any other name escalates. `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`,
+`git -C` and `--git-dir` do not: a repository's own configuration and hooks are outside the
+gate's view for every repository. So is a variable set in an earlier, separate command, and a
+program a configuration file names (an installed helm plugin, a kubeconfig's `exec` plugin).
+
+The environment list is by name and not exhaustive: a variable it does not name that changes
+what a tool, or a library or interpreter the tool starts, loads is not seen. A hardened
+deployment should run the agent with a fixed environment and not rely on the list. PATH, HOME
+and `XDG_CONFIG_*` ask for git and gh whatever their value (`HOME=/home/agent git status`
+asks); this is deliberate, and a trusted baseline for them is future work.
+
+`helm install|upgrade|template --dry-run=server` renders the chart with a live `lookup` (helm
+3.21 and 4.3: a server dry run talks to the cluster), and so does `helm template --validate`
+on helm 4.3 (helm 3 keeps it client-side; the line does not say which helm runs). `lookup` can
+get or list any object the credentials read, secrets included, in any namespace. Besides the
+release change (a rehearsal) such a command is one kubernetes `get` on `*/*` with
+`all_namespaces`, never a rehearsal: a rule on reads of any kind (`secret/*`, `configmap/*`)
+escalates with `target-unresolved`, since the chart is not read, and a rule on `*` decides.
+The mode is the value the parse gives the last `--dry-run`. A client-side dry run and `helm
+template` without `--validate` read nothing.
 
 `--as`, `--as-group` and `--as-uid` are recorded in `params.impersonate`, and each impersonated
 identity also becomes an intent of its own, `impersonate` on `user/<name>`, `group/<name>` or

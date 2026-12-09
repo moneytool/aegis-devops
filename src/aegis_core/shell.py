@@ -657,7 +657,7 @@ def _unquoted_glob(raw: str) -> bool:
 
 def _infra_env(name: str) -> bool:
     return (name in _ENV_METADATA_KEYS or name in _INFRA_ENV_NAMES
-            or name.startswith(_INFRA_ENV_PREFIXES))
+            or name in _PROGRAM_ENV_NAMES or name.startswith(_INFRA_ENV_PREFIXES))
 
 
 def runs_expansion(segment: str) -> bool:
@@ -3059,6 +3059,208 @@ _ENV_METADATA_BY_PROVIDER = {
 # any command. Set in front of the command, they are refused.
 _ENV_EXTRA_FLAGS = {"argocd": ("ARGOCD_OPTS",), "kubernetes": ("KUBERC",)}
 
+# Variables whose value is a program the tool runs, a directory of programs or hooks, or a
+# configuration that can name one, with the HARMLESS_PROGRAMS category (parser.py) whose
+# values run nothing a caller chose. A list by name, and not exhaustive: a hardened
+# deployment runs the agent with a fixed environment (docs/constraints.md).
+#
+# Every tool: the loader and the interpreters and libraries a tool or its helpers start
+# (ld.so(8): LD_PRELOAD, LD_LIBRARY_PATH, LD_AUDIT; dyld: DYLD_INSERT_LIBRARIES and the
+# DYLD_*_PATH search paths; glibc iconv modules: GCONV_PATH; Python's site and startup:
+# PYTHONPATH, PYTHONSTARTUP, PYTHONHOME, PYTHONUSERBASE, for git p4 and other Python
+# helpers; Perl's PERL5OPT, PERL5LIB, PERLLIB, for git send-email, svn and the other Perl
+# helpers; OpenSSL's OPENSSL_CONF, OPENSSL_MODULES, OPENSSL_ENGINES, which libcurl's
+# OpenSSL loads providers and engines from), PATH (picks the program each harmless name
+# runs) and HOME (where every configuration is read from). Any value, empty included.
+_LOADER_ENV = dict.fromkeys((
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "DYLD_FALLBACK_FRAMEWORK_PATH",
+    "GCONV_PATH", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "PYTHONUSERBASE", "PERL5OPT",
+    "PERL5LIB", "PERLLIB", "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES", "PATH",
+    "HOME"), "never")
+# The pager's companions (less(1): LESSOPEN, LESSCLOSE, LESSEDIT, the LESSKEY family and
+# LESS, checked; more's MORE, checked; man's MANOPT for git help), checked only when a
+# pager can run (env_program_reasons).
+_PAGER_COMPANIONS = {
+    **dict.fromkeys(("LESSOPEN", "LESSCLOSE", "LESSEDIT", "LESSKEY", "LESSKEYIN",
+                     "LESSKEY_SYSTEM", "LESSKEYIN_SYSTEM", "LESSKEY_CONTENT", "MANOPT"),
+                    "program"),
+    "LESS": "less_options", "MORE": "more_options",
+}
+# The editor's companions (vim starting.txt: VIMINIT, EXINIT, MYVIMRC, MYGVIMRC, GVIMINIT,
+# VIM, VIMRUNTIME; nvi NEXINIT; nvim NVIM_APPNAME and its XDG data directories; nano's
+# SPELL checker), checked only when an editor can run.
+_EDITOR_COMPANIONS = {
+    **dict.fromkeys(("VIMINIT", "EXINIT", "NEXINIT", "MYVIMRC", "MYGVIMRC", "GVIMINIT", "VIM",
+                     "VIMRUNTIME", "NVIM_APPNAME", "SPELL", "XDG_DATA_HOME", "XDG_DATA_DIRS"),
+                    "program"),
+}
+# git and gh: their own programs (git(1) ENVIRONMENT VARIABLES and git-config(1), git 2.52;
+# git-difftool--helper.sh runs GIT_DIFFTOOL_EXTCMD, git-mergetool--lib.sh sources
+# $MERGE_TOOLS_DIR/<tool>) and the directories their configuration is read from
+# (XDG_CONFIG_HOME/git/config, XDG_CONFIG_HOME/gh): any value of those asks, a deliberate
+# choice (a trusted baseline for HOME and XDG is future work).
+_GIT_PROGRAM_ENV = {
+    **_LOADER_ENV,
+    "XDG_CONFIG_HOME": "never", "XDG_CONFIG_DIRS": "never",
+    "GIT_SSH": "ssh", "GIT_SSH_COMMAND": "ssh_command",
+    "GIT_PAGER": "pager", "PAGER": "pager", "MANPAGER": "pager",
+    "GIT_EDITOR": "editor", "GIT_SEQUENCE_EDITOR": "editor", "EDITOR": "editor",
+    "VISUAL": "editor", "GIT_MAN_VIEWER": "man",
+    "GIT_EXTERNAL_DIFF": "program", "GIT_ASKPASS": "program", "SSH_ASKPASS": "program",
+    "GIT_PROXY_COMMAND": "program", "GIT_EXEC_PATH": "program", "GIT_TEMPLATE_DIR": "program",
+    "GIT_CONFIG_PARAMETERS": "program", "GIT_DIFFTOOL_EXTCMD": "program",
+    "MERGE_TOOLS_DIR": "program",
+    "GIT_CONFIG_GLOBAL": "config_file", "GIT_CONFIG_SYSTEM": "config_file",
+    "GIT_CONFIG": "config_file",
+}
+# gh (cli v2.103: GH_PATH is the gh program gh runs for `skills search` installs and
+# codespace ssh, and writes into git's credential helper; GH_CONFIG_DIR holds the
+# configuration that names gh's editor, browser, pager and shell aliases); gh runs git, so
+# git's variables apply too. kubectl: its diff and editor (KUBECTL_EXTERNAL_DIFF,
+# KUBE_EDITOR, then EDITOR). helm: where its plugins are (helmpath: HELM_PLUGINS, else
+# HELM_DATA_HOME/plugins, else XDG_DATA_HOME/helm/plugins); an empty one is the default.
+_PROGRAM_ENV = {
+    "git": _GIT_PROGRAM_ENV,
+    "github": {**_GIT_PROGRAM_ENV, "GH_BROWSER": "browser", "BROWSER": "browser",
+               "GH_PAGER": "pager", "GH_EDITOR": "editor", "GH_CONFIG_DIR": "program",
+               "GH_PATH": "program"},
+    "kubernetes": {**_LOADER_ENV, "KUBECTL_EXTERNAL_DIFF": "diff", "KUBE_EDITOR": "editor",
+                   "EDITOR": "editor"},
+    "helm": {**_LOADER_ENV, "HELM_PLUGINS": "program", "HELM_DATA_HOME": "program",
+             "XDG_DATA_HOME": "program"},
+}
+# The transports git has built in: GIT_ALLOW_PROTOCOL listing only these turns no helper
+# on (any other name, ext above all, runs a git-remote-<name> program).
+_GIT_BUILTIN_PROTOCOLS = frozenset({"file", "git", "ssh", "http", "https", "ftp", "ftps"})
+# Names the variables above add to the ones the shell reader follows when they are
+# exported earlier on the line (the GIT_, GH_, KUBE and HELM_ ones already are, by prefix).
+_PROGRAM_ENV_NAMES = frozenset(
+    name for table in (*_PROGRAM_ENV.values(), _PAGER_COMPANIONS, _EDITOR_COMPANIONS)
+    for name in table if not name.startswith(("GIT_", "GH_", "KUBE", "HELM_")))
+# Editors that run nothing: with one of these chosen, no editor companion matters.
+_NOOP_EDITORS = frozenset({"true", ":"})
+
+
+def _pager_reachable(provider: str, env: dict[str, str], intent: Any,
+                     argv: list[str]) -> bool:
+    """Whether a pager may run: git unless GIT_PAGER is ``cat`` or empty (pager.c turns
+    the pager off) or ``--no-pager``/``-P`` comes before the command, but always for help
+    (man pages it); gh unless GH_PAGER is ``cat`` or empty (iostreams.StartPager, GH_PAGER
+    first). kubectl and helm page nothing."""
+    params = getattr(intent, "params", {}) or {}
+    if provider == "git":
+        if params.get("raw_action") == "help" or params.get("informational") == "help":
+            return True
+        if "GIT_PAGER" in env and env["GIT_PAGER"] in ("", "cat"):
+            return False
+        return _git_paginates(argv)
+    if provider == "github":
+        return not ("GH_PAGER" in env and env["GH_PAGER"] in ("", "cat"))
+    return False
+
+
+def _git_paginates(argv: list[str]) -> bool:
+    """Whether git may start its pager, from the options before the command as git.c
+    handle_options reads them in order: ``-p``/``--paginate`` turns it on, ``-P``/
+    ``--no-pager`` off, and the last one wins (a value option's word, ``-C -P``, is its
+    value). True whenever the options cannot be read."""
+    from aegis_core.parser import (
+        _GIT_GLOBAL_BOOL_FLAGS,
+        _GIT_GLOBAL_VALUE_FLAGS,
+        _split_leading_globals,
+    )
+
+    try:
+        leading, _rest = _split_leading_globals(
+            argv[1:], value_flags=_GIT_GLOBAL_VALUE_FLAGS, bool_flags=_GIT_GLOBAL_BOOL_FLAGS,
+            tool="git")
+    except (ValueError, IndexError):
+        return True
+    on = True
+    k = 0
+    while k < len(leading):
+        word = leading[k]
+        name = word.lstrip("-").partition("=")[0]
+        if word in ("-p", "--paginate"):
+            on = True
+        elif word in ("-P", "--no-pager"):
+            on = False
+        elif name in _GIT_GLOBAL_VALUE_FLAGS and "=" not in word:
+            k += 1  # its value is the next word
+        k += 1
+    return on
+
+
+# kubectl commands that open an editor: edit, create --edit, apply edit-last-applied
+_KUBECTL_EDITING = frozenset({"edit", "edit-last-applied"})
+
+
+def _editor_reachable(provider: str, env: dict[str, str], intent: Any) -> bool:
+    """Whether an editor that loads its companions may run: git unless GIT_EDITOR (which
+    editor.c takes first) is ``true`` or ``:`` (and, for a rebase, GIT_SEQUENCE_EDITOR
+    too, since sequence.editor from a configuration file comes before GIT_EDITOR); gh unless
+    GH_EDITOR is; kubectl only for a command that edits, unless KUBE_EDITOR (or, without
+    it, EDITOR) is. helm edits nothing."""
+    params = getattr(intent, "params", {}) or {}
+    action = getattr(intent, "action", "")
+    if provider == "git":
+        if env.get("GIT_EDITOR") not in _NOOP_EDITORS:
+            return True
+        return params.get("raw_action") == "rebase" and \
+            env.get("GIT_SEQUENCE_EDITOR") not in _NOOP_EDITORS
+    if provider == "github":
+        return env.get("GH_EDITOR") not in _NOOP_EDITORS
+    if provider == "kubernetes":
+        if action not in _KUBECTL_EDITING and params.get("edit") is not True \
+                and params.get("raw_action") not in _KUBECTL_EDITING:
+            return False
+        editor = env["KUBE_EDITOR"] if "KUBE_EDITOR" in env else env.get("EDITOR")
+        return editor not in _NOOP_EDITORS
+    return False
+
+
+def env_program_reasons(provider: str, env: dict[str, str], intent: Any = None,
+                        argv: list[str] | None = None) -> list[str]:
+    """The variables in ``env`` (inline, after env or sudo, or exported earlier on the line)
+    that make the ``provider``'s tool run a program a caller chose: one of
+    :data:`_PROGRAM_ENV` whose value is not harmless; a pager or editor companion when that
+    pager or editor can run (:func:`_pager_reachable`, :func:`_editor_reachable`);
+    ``GIT_ALLOW_PROTOCOL`` naming a transport git does not have built in; and
+    ``GIT_CONFIG_COUNT`` with a ``GIT_CONFIG_KEY_<n>``/``GIT_CONFIG_VALUE_<n>`` pair that ``git
+    -c`` would escalate (or a count that git cannot read, or a pair that is missing). A
+    variable set in an earlier, separate command is not in ``env``: the gate does not see
+    it."""
+    from aegis_core.parser import git_config_runs_program, harmless_program
+
+    table = _PROGRAM_ENV.get(provider)
+    if table is None:
+        return []
+    table = dict(table)
+    if _pager_reachable(provider, env, intent, argv or []):
+        table.update(_PAGER_COMPANIONS)
+    if _editor_reachable(provider, env, intent):
+        table.update(_EDITOR_COMPANIONS)
+    reasons = [name for name, category in table.items()
+               if name in env and not harmless_program(category, env[name])]
+    if provider not in ("git", "github"):
+        return reasons
+    protocols = env.get("GIT_ALLOW_PROTOCOL")
+    if protocols and not set(protocols.split(":")) <= _GIT_BUILTIN_PROTOCOLS:
+        reasons.append("GIT_ALLOW_PROTOCOL")
+    count = env.get("GIT_CONFIG_COUNT")
+    if count:
+        pairs = int(count) if re.fullmatch(r"[0-9]{1,9}", count) else -1
+        if pairs < 0:
+            reasons.append("GIT_CONFIG_COUNT")
+        for n in range(min(pairs, 1000)):
+            key = env.get(f"GIT_CONFIG_KEY_{n}")
+            if key is None or git_config_runs_program(key, env.get(f"GIT_CONFIG_VALUE_{n}")):
+                reasons.append(f"GIT_CONFIG_KEY_{n}")
+        if pairs > 1000:
+            reasons.append("GIT_CONFIG_COUNT")
+    return reasons
+
 
 _FIND_EXEC_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
 
@@ -3159,11 +3361,12 @@ def _annotate(
                 for given in {key, *(("github_host",) if var == "GH_REPO" else ())}:
                     if given in metadata:
                         lift_config_mark(intent, given)
-        if intent.provider == "git" and "GIT_EXEC_PATH" in env:
-            # as git --exec-path=<dir> (parser.from_git_multi): git runs its programs from
-            # that directory, so what runs is not in the argv
-            intent.params.pop("dry_run", None)
-            intent.params["unknown_target"] = True
+        if env_program_reasons(intent.provider, env, intent, simple.argv):
+            # as git --exec-path=<dir> or -c core.sshCommand=<cmd> (parser.from_git_multi):
+            # the tool runs a program the variable names, so what runs is not in the argv
+            from aegis_core.parser import escalate_program
+
+            escalate_program([intent])
         if intent.provider == "flux" and env.get("FLUX_NS_FOLLOWS_KUBE_CONTEXT"):
             # flux takes the namespace from the kubeconfig context when no -n is given;
             # resolve_current_context reads this (the namespace stays unresolved anyway)
@@ -3186,7 +3389,8 @@ _ASSIGNING_BUILTINS = frozenset({"unset", "read", "mapfile", "readarray", "getop
 
 
 _INFRA_ENV_ANYWHERE_RE = re.compile("|".join(
-    re.escape(n) for n in (*_INFRA_ENV_PREFIXES, *_INFRA_ENV_NAMES, *_ENV_METADATA_KEYS)))
+    re.escape(n) for n in (*_INFRA_ENV_PREFIXES, *_INFRA_ENV_NAMES, *_ENV_METADATA_KEYS,
+                           *_PROGRAM_ENV_NAMES)))
 
 
 def _may_name_scope_variable(word: str) -> bool:
