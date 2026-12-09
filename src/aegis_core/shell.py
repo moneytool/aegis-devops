@@ -3349,7 +3349,8 @@ def unexported_names(words: list[str]) -> tuple[list[str], bool]:
     ``unset NAME`` and ``unset -v NAME`` (variables), ``unset -f NAME`` (functions),
     ``export -n NAME`` (``-nf``: functions) and ``declare +x NAME`` / ``typeset +x NAME``.
     Any other option (``unset -n``, ``declare -g +x``) or a word that is not a plain
-    literal name (``$N``, ``A[0]``, ``A=1``) gives nothing for that word: the name stays, which only
+    literal name (``$N``, ``A[0]``, ``A=1``) gives nothing for the whole command (``declare
+    +x A A=1`` exports A again under ``set -a``): the names stay, which only
     keeps a later git, gh, kubectl or helm asking."""
     if not words:
         return [], False
@@ -3373,8 +3374,9 @@ def unexported_names(words: list[str]) -> tuple[list[str], bool]:
         functions = False
     # names only: `unset A=1` and `export -nf f=x` fail for that word, and `export -n
     # A=1` or `declare +x A=1` assigns, which exports again under `set -a`
-    names = list(operands)
-    return [n for n in names if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n)], functions
+    if not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", word) for word in operands):
+        return [], functions  # one word that is not a plain name: nothing is trusted
+    return list(operands), functions
 
 
 def _pager_reachable(provider: str, env: dict[str, str], intent: Any,
@@ -3701,8 +3703,13 @@ def _env_change(argv: list[str], env: dict[str, str]) -> tuple[dict[str, str], b
     return None
 
 
-# A lone `&` (not `&&`, `>&`, `&>`, `<&`, `|&`) or the word coproc, anywhere in the text.
-_RUNS_APART_RE = re.compile(r"(?<![&><|])&(?![&>])|\bcoproc\b")
+# A lone `&` (not `&&`, `>&`, `&>`, `<&`, `|&`), a grouping character or a reserved word,
+# anywhere in the text once its quotes and backslashes are taken out (`"fi"` and `f"i"`
+# read as the word here, as they do once the parser has dropped the quoting).
+_RUNS_APART_RE = re.compile(
+    r"(?<![&><|])&(?![&>])|[{}()]|\b(?:coproc|if|then|else|elif|fi|for|select|while|until|do"
+    r"|done|case|esac|function|time)\b")
+_QUOTING_RE = re.compile(r"[\"'\\]")
 
 
 def intents_from_command(command: str, *,
@@ -3737,10 +3744,11 @@ def intents_from_command(command: str, *,
     # variable, a function or both: `unset NAME` removes the variable only
     shells: dict[int, tuple[set[str], set[str]]] = {0: (set(), set())}
     frozen: set[int] = set()  # shells where a removal is no longer trusted
-    if _RUNS_APART_RE.search(command):
+    if _RUNS_APART_RE.search(_QUOTING_RE.sub("", command)):
         # a background list (`unset X && true & git status` runs the whole list apart,
-        # and only its last command is marked) or a coproc anywhere on the line, quoted
-        # or not: no removal is trusted on it
+        # and only its last command is marked), a coproc, or any if, loop, case or group
+        # (a quoted `"fi"` reads as the word that ends a body), anywhere on the line,
+        # quoted or not: no removal is trusted on it
         frozen.add(0)
     lost: str | None = None  # a change that cannot be followed came first
     for simple, env, wrappers in _expand(command, 0):

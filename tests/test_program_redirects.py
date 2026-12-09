@@ -1397,6 +1397,13 @@ def test_a_removed_or_child_shell_export_keeps_the_verdict(tool, form):
     "set -a; export BUILD_LABEL=test; typeset +x BUILD_LABEL=other; {cmd}",
     "set -a; export BUILD_LABEL=test; export -n BUILD_LABEL=other; {cmd}",
     "export BUILD_LABEL=test; export -n BUILD_LABEL=other; {cmd}",
+    # round 4: a quoted word that ends a body, and a plain name next to an assigning one
+    'export BUILD_LABEL=test; if false; then "fi"; unset BUILD_LABEL; fi; {cmd}',
+    'export BUILD_LABEL=test; if false; then f"i"; unset BUILD_LABEL; fi; {cmd}',
+    'export BUILD_LABEL=test; {{ false && "}}"; unset BUILD_LABEL; }}; {cmd}',
+    "set -a; export BUILD_LABEL=test; declare +x BUILD_LABEL BUILD_LABEL=other; {cmd}",
+    "set -a; export BUILD_LABEL=test; typeset +x BUILD_LABEL BUILD_LABEL=other; {cmd}",
+    "export BUILD_LABEL=test; export -n BUILD_LABEL BUILD_LABEL=other; {cmd}",
     "export BUILD_LABEL=test; enable -n unset; unset BUILD_LABEL; {cmd}",
     # a function of that name stays exported when the variable goes
     "export -f build_label; unset build_label; {cmd}",
@@ -1416,11 +1423,11 @@ def test_unexported_names_reads_the_removal():
     assert gone(["unset", "-v", "A"]) == (["A"], False)
     assert gone(["unset", "-f", "A"]) == (["A"], True)
     assert gone(["unset", "-n", "A"]) == ([], False)
-    assert gone(["unset", "A=1", "$N", "B[0]", "C"]) == (["C"], False)
-    assert gone(["export", "-n", "A", "B=2"]) == (["A"], False)
+    assert gone(["unset", "A=1", "$N", "B[0]", "C"]) == ([], False)
+    assert gone(["export", "-n", "A", "B=2"]) == ([], False)
     assert gone(["declare", "+x", "A=2"]) == ([], False)
     assert gone(["export", "-nf", "A"]) == (["A"], True)
-    assert gone(["export", "-nf", "A=x", "B"]) == (["B"], True)
+    assert gone(["export", "-nf", "A=x", "B"]) == ([], True)
     assert gone(["export", "A"]) == ([], False)
     assert gone(["declare", "+x", "A"]) == (["A"], False)
     assert gone(["declare", "-g", "+x", "A"]) == ([], False)

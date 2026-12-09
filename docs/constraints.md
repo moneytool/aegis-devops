@@ -392,8 +392,8 @@ shell (`export X=1; unset X; git status` keeps its verdict); one that may be ski
 fail or runs apart (after `&&` or `||`, in a loop or `if` body, a pipeline, the background or
 behind a launcher, with a redirection or any word in front of it, with a `NAME=value`
 operand, written as a path,
-after a `readonly`, `alias` or `enable`, or on a line with a background `&` or a
-`coproc` anywhere) leaves the name in place, and
+after a `readonly`, `alias` or `enable`, or on a line with a background `&`, a
+`coproc`, a group or an `if`, loop or `case` anywhere) leaves the name in place, and
 `unset X` leaves an exported function of that name.
 A bare assignment (`X=1; git status`), a loop variable, `read` and `env -u X` of a name
 outside the watched list set nothing a later program starts with on their own, so they are
