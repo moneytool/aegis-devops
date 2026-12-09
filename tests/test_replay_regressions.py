@@ -159,6 +159,21 @@ def test_a_variable_is_a_scope_a_rule_can_name():
         == "ESCALATE"
 
 
+@pytest.mark.parametrize("empty", [["--from="], ["--from", ""]])
+def test_an_empty_from_is_an_omitted_from(empty):
+    # kubectl's default for --from is the empty string: it imports nothing and reads nothing
+    plain = ["kubectl", "set", "env", "deployment/app", "MODE=x"]
+    with_flag = [*plain[:4], *empty, "MODE=x"]
+    shape = [(i.resource, i.action, i.params) for i in from_argv(plain)]
+    assert [(i.resource, i.action, i.params) for i in from_argv(with_flag)] == shape
+    assert [i.action for i in from_argv(with_flag)] == ["set-env"]
+    rule = _rule("deployment/*", ["set-env"], {"variables.MODE": "debug"})
+    assert _verdict([rule], "kubectl set env deployment/app --from= MODE=x") == "ALLOW"
+    assert _verdict([rule], "kubectl set env deployment/app --from= MODE=debug") == "BLOCK"
+    assert _verdict([_rule("*", ["get"])], "kubectl set env deployment/app --from= MODE=x") \
+        == "ALLOW"
+
+
 def test_a_rule_on_reading_secrets_holds_on_set_env_from():
     rule = _rule("secret/*", ["get"])
     assert _verdict([rule], "kubectl set env deployment/api -n shop --from=secret/db") \

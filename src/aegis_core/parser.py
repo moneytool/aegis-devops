@@ -2155,6 +2155,10 @@ def _kubectl_set_intents(
         variables.pop(name, None)
     reads: list[str] = []
     source = params.get("from")
+    if source == "":
+        # an empty --from= is kubectl's default: nothing is imported, as with no flag
+        del params["from"]
+        source = None
     if isinstance(source, str) and params.get("local") is not True:
         # with --local kubectl builds --from from the -f files only, and reads nothing
         reads.extend(_parse_resources([source]))
