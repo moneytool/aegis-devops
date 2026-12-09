@@ -6018,7 +6018,8 @@ def _merge_helm_values(params: dict[str, Any], sets: dict[str, list[str]],
 def from_helm_multi(argv: list[str]) -> list[InfrastructureIntent]:
     """:func:`_from_helm_multi`, each identity ``--kube-as-user`` and ``--kube-as-group``
     impersonate (:func:`_kube_impersonation_intents`), and the cluster reads a chart's
-    ``lookup`` makes with ``--dry-run=server`` (:func:`_helm_lookup_reads`)."""
+    ``lookup`` makes on a real install or upgrade and with ``--dry-run=server``
+    (:func:`_helm_lookup_reads`)."""
     intents = _from_helm_multi(argv)
     reads = _helm_lookup_reads(intents)
     for intent in intents:
@@ -6092,23 +6093,29 @@ def _helm_lookup_reads(intents: list[InfrastructureIntent]) -> list[Infrastructu
     ``interactWithServer``: a real run or ``--dry-run=server``; action.go renderResources
     then builds the engine with a REST config). ``lookup apiVersion kind namespace name``
     gets or lists any object the credentials can read, secrets included, in any namespace
-    (an empty namespace lists every namespace; engine/lookup_func.go). So ``install``,
-    ``upgrade`` and ``template`` with ``--dry-run=server``, and ``template --validate``
-    (helm 4.3 pkg/cmd/template.go turns it into a server dry run; helm 3 keeps it
-    client-side, and the line does not say which helm runs, so the stricter reading), read
-    the cluster, which no dry run turns into a rehearsal: one kubernetes ``get`` on ``*/*``
-    in every namespace, marked so a rule on any kind's reads escalates (the chart was not
-    read, so which objects is unknown) and a rule on ``*`` decides; the release change
-    itself stays a rehearsal. The mode is the value the parse gave the last ``--dry-run``
-    (``_helm_dry_run``), so a value flag's word (``--description --dry-run=client``) is
-    never read as one. ``helm lint`` has no cluster client. A real install or upgrade also
-    runs ``lookup``; that read is not added (see CHANGELOG Known gaps)."""
+    (an empty namespace lists every namespace; engine/lookup_func.go). So a real
+    ``install`` or ``upgrade`` (``upgrade --install`` too; no ``--dry-run``, or
+    ``=none``/``=false``), ``install``, ``upgrade`` and ``template`` with
+    ``--dry-run=server``, and ``template --validate`` (helm 4.3 pkg/cmd/template.go turns it
+    into a server dry run; helm 3 keeps it client-side, and the line does not say which helm
+    runs, so the stricter reading), read the cluster, and no dry run turns that read into a
+    rehearsal: one kubernetes ``get`` on ``*/*`` in every namespace, marked so a rule on any
+    kind's reads escalates (the chart was not read, so which objects is unknown) and a rule
+    on ``*`` decides; under a server dry run the release change itself stays a rehearsal.
+    The mode is the value the parse gave the last ``--dry-run`` (``_helm_dry_run``), so a
+    value flag's word (``--description --dry-run=client``) is never read as one. No other
+    helm command renders a chart against the cluster: ``rollback`` and ``test`` use the
+    stored release, ``lint`` has no cluster client, a client dry run and ``template``
+    without ``--validate`` render with the placeholder ``lookup``."""
     if not intents or intents[0].params.get("raw_action") not in (
             "install", "upgrade", "template"):
         return []
     params0 = intents[0].params
     validate = params0.get("raw_action") == "template" and params0.get("validate") is True
-    if params0.get("_helm_dry_run") != "server" and not validate:
+    mode = params0.get("_helm_dry_run")
+    real = params0.get("raw_action") != "template" and (
+        mode is None or not _is_dry_run(mode, truthy=_KUBECTL_DRY_RUN_WORDS))
+    if mode != "server" and not validate and not real:
         return []
     source = intents[0]
     params = {k: v for k, v in source.params.items() if k in ("impersonate", "raw_action")}
@@ -6269,8 +6276,9 @@ def _from_helm_multi(argv: list[str]) -> list[InfrastructureIntent]:
 
 def from_helm(argv: list[str]) -> InfrastructureIntent:
     """Parses a ``helm`` invocation that acts on exactly one release (see
-    :func:`from_helm_multi`). Raises ValueError for ``helm uninstall a b``."""
-    intents = from_helm_multi(argv)
+    :func:`from_helm_multi`), without the cluster read a chart's ``lookup`` adds. Raises
+    ValueError for ``helm uninstall a b``."""
+    intents = [i for i in from_helm_multi(argv) if not i.params.get("helm_lookup")]
     if len(intents) != 1:
         raise ValueError(
             f"expected exactly one target release, found {len(intents)}: {argv!r}"

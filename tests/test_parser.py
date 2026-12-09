@@ -1717,7 +1717,8 @@ TRUE_FLAG_CASES = [
     "argv, key", TRUE_FLAG_CASES, ids=[f"{a[0]}:{a[-1]}->{k}" for a, k in TRUE_FLAG_CASES]
 )
 def test_flag_equals_true_sets_the_boolean_to_real_true(argv, key):
-    for intent in from_argv(argv):
+    # a real helm upgrade also carries the cluster read its chart's lookup makes
+    for intent in [i for i in from_argv(argv) if not i.params.get("helm_lookup")]:
         assert intent.params.get(key) is True, intent.params
 
 

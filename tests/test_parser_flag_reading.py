@@ -138,8 +138,9 @@ def test_helm_uninstall_of_two_releases_meets_a_rule_on_the_second():
 ])
 def test_a_generated_release_name_is_every_release(command):
     # helm's NameAndChart: with --generate-name the only word is the chart
+    # the second intent is the cluster read a real install's lookup makes
     intents = from_argv(command.split())
-    assert [i.resource for i in intents] == ["release/*"]
+    assert [i.resource for i in intents] == ["release/*", "*/*"]
     assert intents[0].params["chart"] == "./c"
     assert intents[0].params["resolved_at_runtime"] == {"from": "release/*",
                                                         "kinds": ["release"]}

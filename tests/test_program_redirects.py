@@ -443,6 +443,46 @@ def test_a_server_dry_run_reads_what_lookup_reaches(command):
 
 
 @pytest.mark.parametrize("command", [
+    "helm install api ./chart -n prod",
+    "helm upgrade api ./chart -n prod",
+    "helm upgrade --install api ./chart -n prod",
+    "helm upgrade api ./chart -n prod --install --atomic --wait",
+    "helm install ./chart --generate-name -n prod",
+    # none and false run for real, and the last --dry-run decides
+    "helm install api ./chart -n prod --dry-run=none",
+    "helm upgrade api ./chart -n prod --dry-run=false",
+    "helm install api ./chart -n prod --dry-run=client --dry-run=none",
+])
+def test_a_real_install_or_upgrade_reads_what_lookup_reaches(command):
+    """A real install or upgrade renders with the live lookup too: the same read as a server
+    dry run, and the release change is real."""
+    intents = from_argv(shlex.split(command))
+    reads = [i for i in intents if i.provider == "kubernetes" and i.action == "get"]
+    assert len(reads) == 1
+    assert reads[0].resource == "*/*"
+    assert reads[0].params["helm_lookup"] is True
+    assert not reads[0].params.get("dry_run")
+    assert reads[0].metadata.get("all_namespaces") is True
+    assert not any(i.params.get("dry_run") for i in intents if i.provider == "helm")
+    assert _verdict([SECRET_READ], command) == "ESCALATE"
+    assert _verdict([_rule("configmap/*", ["get"], "kubernetes")], command) == "ESCALATE"
+    assert _verdict([_rule("*", ["get"], "kubernetes")], command) == "BLOCK"
+    assert _verdict([RELEASE_CREATE], command) == "BLOCK"
+    assert _verdict([], command) == "ALLOW"
+
+
+@pytest.mark.parametrize("command", [
+    "helm rollback api 1 -n prod", "helm uninstall api -n prod", "helm status api -n prod",
+    "helm get values api -n prod", "helm history api -n prod", "helm list -n prod",
+    "helm pull oci://r/chart",
+])
+def test_helm_commands_that_render_no_chart_read_nothing(command):
+    """rollback uses the stored release's manifest; the others render nothing."""
+    intents = from_argv(shlex.split(command))
+    assert not [i for i in intents if i.params.get("helm_lookup")]
+
+
+@pytest.mark.parametrize("command", [
     "helm install api ./chart -n prod --dry-run",
     "helm install api ./chart -n prod --dry-run=client",
     "helm install api ./chart -n prod --dry-run=server --dry-run=client",

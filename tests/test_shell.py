@@ -484,7 +484,8 @@ def test_redirections_are_recorded_and_do_not_reach_the_parser():
 
 
 def test_quoted_metacharacters_do_not_split():
-    (intent,) = intents_from_command("helm upgrade x ./chart --set 'a=b;c' -n prod")
+    # the second intent is the cluster read a real upgrade's lookup makes
+    intent, _lookup = intents_from_command("helm upgrade x ./chart --set 'a=b;c' -n prod")
     assert intent.params["set"] == {"a": "b;c"}
     assert intent.metadata == {"namespace": "prod"}
 
