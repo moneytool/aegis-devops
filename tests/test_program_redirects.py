@@ -24,7 +24,7 @@ import pytest
 from aegis_core.cli import main
 from aegis_core.interceptor import AegisInterceptor
 from aegis_core.parser import from_argv, git_config_runs_program
-from aegis_core.shell import intents_from_command
+from aegis_core.shell import ShellRejected, intents_from_command
 from aegis_core.store import Constraint, ConstraintStore
 
 CONSTRAINTS = "data/constraints.example.yaml"
@@ -1089,9 +1089,9 @@ MUST_ASK = {
 }
 MUST_NOT_ASK = {
     "git": ["LANG", "LC_ALL", "LC_MESSAGES", "TZ", "TERM", "NO_COLOR", "CI",
-            "GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS", "GIT_AUTHOR_NAME", "GIT_INDEX_FILE",
-            "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-            "GIT_CEILING_DIRECTORIES", "GIT_DIR", "GIT_WORK_TREE", "GIT_NAMESPACE"],
+            "GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS", "GIT_AUTHOR_NAME", "GIT_INDEX_VERSION",
+            "GIT_NO_REPLACE_OBJECTS", "GIT_CEILING_DIRECTORIES", "GIT_DIR", "GIT_WORK_TREE",
+            "GIT_NAMESPACE"],
     "gh": ["LANG", "NO_COLOR", "GH_TOKEN", "GITHUB_TOKEN", "GH_PROMPT_DISABLED", "GH_HOST",
            "GIT_TERMINAL_PROMPT", "GIT_DIR"],
     "kubectl": ["LANG", "TERM", "KUBECONFIG", "KUBECTL_COMMAND_HEADERS", "PAGER"],
@@ -1212,3 +1212,94 @@ def test_the_hook_never_allows_a_prefix_or_export_it_cannot_read(tmp_path, monke
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     assert hook.decide(command, opt_in(tmp_path)).decision != "allow"
+
+
+
+# --- review round 2 -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tool", sorted(TOOL_COMMANDS))
+@pytest.mark.parametrize("form", [
+    # bash reads options only up to the first operand or --: -n after it is an operand
+    "export SSH_AUTH_SOCK=/tmp/a -n; {cmd}",
+    "export -- SSH_AUTH_SOCK=/tmp/a -n; {cmd}",
+    "export -- -n SSH_AUTH_SOCK=/tmp/a; {cmd}",
+    "declare -x SSH_AUTH_SOCK=/tmp/a +x; {cmd}",
+    "typeset -x SSH_AUTH_SOCK=/tmp/a -n; {cmd}",
+    "declare -x -- SSH_AUTH_SOCK=/tmp/a; {cmd}",
+    "export -f SSH_AUTH_SOCK; {cmd}",
+])
+def test_round2_options_end_at_the_first_operand(tool, form):
+    """Never allowed: the export asks, or (typeset ... -n, read as a possible nameref by the
+    shell reader) the line is refused as before."""
+    command = form.format(cmd=TOOL_COMMANDS[tool])
+    try:
+        assert _unknown(command), command
+    except ShellRejected:
+        pass
+
+
+@pytest.mark.parametrize("tool", sorted(TOOL_COMMANDS))
+@pytest.mark.parametrize("form", [
+    "export -np; {cmd}", "export -pn SSH_AUTH_SOCK=/tmp/a; {cmd}",
+    "export -n SSH_AUTH_SOCK; {cmd}", "export -n -- SSH_AUTH_SOCK=/tmp/a; {cmd}",
+    "declare SSH_AUTH_SOCK=/tmp/a -x; {cmd}",
+])
+def test_round2_unexport_and_non_export_forms_stay_as_before(tool, form):
+    """-n before the operands un-exports; declare without -x before its operands exports
+    nothing (a trailing -x is an operand)."""
+    command = form.format(cmd=TOOL_COMMANDS[tool])
+    assert not _unknown(command), command
+
+
+@pytest.mark.parametrize("tool", ["git", "gh"])
+@pytest.mark.parametrize("name", ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                                  "GIT_INDEX_FILE", "GIT_REPLACE_REF_BASE"])
+def test_round2_git_names_with_an_indirect_path_ask(tool, name):
+    for command in (f"{name}=/tmp/x {TOOL_COMMANDS[tool]}",
+                    f"export {name}=/tmp/x; {TOOL_COMMANDS[tool]}"):
+        assert _unknown(command), command
+    assert _unknown(f"{name}=/tmp/x git rev-list --alternate-refs --all")
+
+
+@pytest.mark.parametrize("value", ["", "auto", "dark", "light", "notty", "ascii", "pink",
+                                   "dracula", "tokyo-night"])
+def test_round2_glamour_style_built_in_names_keep_their_verdict(value):
+    for command in (f"GLAMOUR_STYLE={value} gh pr list",
+                    f"export GLAMOUR_STYLE={value}; gh pr list"):
+        assert not _unknown(command), command
+
+
+@pytest.mark.parametrize("value", ["/tmp/style.json", "./s.json", "dark.json", "Dark",
+                                   "dark ", "~/s.json", "https://h/s.json"])
+def test_round2_glamour_style_other_values_ask(value):
+    for command in (f"GLAMOUR_STYLE={shlex.quote(value)} gh pr list",
+                    f"export GLAMOUR_STYLE={shlex.quote(value)}; gh pr list"):
+        assert _unknown(command), command
+
+
+@pytest.mark.parametrize("tool", ["git", "kubectl", "helm"])
+def test_round2_glamour_style_asks_for_the_tools_that_do_not_read_it(tool):
+    assert _unknown(f"GLAMOUR_STYLE=dark {TOOL_COMMANDS[tool]}")
+
+
+@pytest.mark.parametrize("variable, flag, rule", [
+    ("GH_REPO=o/r gh pr merge 1", "gh pr merge 1 -R o/r",
+     _rule("pr/*", ["merge"], "github", scope={"repo": "o/r"})),
+    ("HELM_NAMESPACE=prod helm uninstall api", "helm uninstall api -n prod",
+     _rule("release/*", ["delete"], "helm", scope={"namespace": "prod"})),
+    ("KUBECONFIG=/tmp/k kubectl delete pod x -n d",
+     "kubectl --kubeconfig /tmp/k delete pod x -n d",
+     _rule("pod/*", ["delete"], "kubernetes", scope={"kubeconfig": "/tmp/k"})),
+    ("GIT_DIR=/tmp/x.git git push origin main", "git --git-dir=/tmp/x.git push origin main",
+     _rule("ref/main", ["push"], "git")),
+])
+def test_round2_a_selector_is_allowed_only_where_its_flag_is(variable, flag, rule):
+    """The variable never gets ALLOW where the flag form does not. It is not always the same
+    verdict: GH_REPO leaves ``repo`` unresolved, so a rule scoped on it asks where -R
+    blocks."""
+    other = _rule(rule.resource_pattern, sorted(rule.actions), rule.provider, cid="other",
+                  scope={k: "elsewhere" for k in rule.scope})
+    for rules in ([], [rule], [other], [_rule("*", ["*"], rule.provider, cid="all")]):
+        if _verdict(rules, flag) != "ALLOW":
+            assert _verdict(rules, variable) != "ALLOW", rules

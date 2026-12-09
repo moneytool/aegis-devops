@@ -3126,7 +3126,7 @@ _PROGRAM_ENV = {
     "git": _GIT_PROGRAM_ENV,
     "github": {**_GIT_PROGRAM_ENV, "GH_BROWSER": "browser", "BROWSER": "browser",
                "GH_PAGER": "pager", "GH_EDITOR": "editor", "GH_CONFIG_DIR": "program",
-               "GH_PATH": "program"},
+               "GH_PATH": "program", "GLAMOUR_STYLE": "glamour_style"},
     "kubernetes": {**_LOADER_ENV, "KUBECTL_EXTERNAL_DIFF": "diff", "KUBE_EDITOR": "editor",
                    "EDITOR": "editor"},
     "helm": {**_LOADER_ENV, "HELM_PLUGINS": "program", "HELM_DATA_HOME": "program",
@@ -3161,25 +3161,29 @@ _INERT_PROCESS_ENV = frozenset({
     "CLICOLOR", "CLICOLOR_FORCE", "FORCE_COLOR", "CI", "USER", "LOGNAME",
 })
 _INERT_ENV_PATTERN = re.compile(r"LC_[A-Z_]+")
-# git 2.52 git(1) ENVIRONMENT VARIABLES, inert: the index file and the object store (data
-# only: no configuration or program is read from them), GIT_CEILING_DIRECTORIES (it can only
-# stop the upward search for a repository earlier), the hash and ref format of a new
-# repository; identity and dates; the diff, merge and pathspec switches; progress, locks,
-# prompts and advice; the reflog message and replace refs; the user agent and low-speed
-# limits sent over HTTP.
-# GIT_SSH_VARIANT only picks the argument style for the ssh program the line or the
-# configuration already names. GIT_CONFIG_NOSYSTEM skips a file. GIT_LFS_SKIP_SMUDGE makes
-# the git-lfs filter download less. GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n> are read
-# only through GIT_CONFIG_COUNT, which is checked. Left out, so they ask: GIT_TRACE* and
-# GIT_CURL_VERBOSE (a path value writes a file), GIT_SSL_* (certificates, TLS checks),
-# GIT_ATTR_SOURCE and GIT_ATTR_NOSYSTEM (attributes pick filter and diff drivers),
-# GIT_PROTOCOL_FROM_USER, the proxies, GIT_REDIRECT_*, GIT_COMMON_DIR (the common directory
-# holds the repository's config and hooks, and no flag names it) and
-# GIT_DISCOVERY_ACROSS_FILESYSTEM (lets git find, and read the config of, a repository past
-# a filesystem boundary it would stop at).
+# git 2.52 git(1) ENVIRONMENT VARIABLES, inert: the index format version git writes,
+# GIT_CEILING_DIRECTORIES (it can only stop the upward search for a repository earlier), the
+# hash and ref format of a new repository; identity and dates; the diff, merge and pathspec
+# switches; progress, locks, prompts and advice; the reflog message; turning replace refs
+# off; the user agent and low-speed limits sent over HTTP. GIT_SSH_VARIANT only picks one of
+# git's fixed argument styles for the ssh program the line or the configuration already
+# names. GIT_CONFIG_NOSYSTEM drops a file whose settings every other file overrides, leaving
+# git's defaults. GIT_LFS_SKIP_SMUDGE makes the git-lfs filter download less.
+# GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n> are read only through GIT_CONFIG_COUNT, which
+# is checked. Left out, so they ask: GIT_TRACE* and GIT_CURL_VERBOSE (a path value writes a
+# file), GIT_SSL_* (certificates, TLS checks), GIT_ATTR_SOURCE and GIT_ATTR_NOSYSTEM
+# (attributes pick filter and diff drivers), GIT_PROTOCOL_FROM_USER, the proxies,
+# GIT_REDIRECT_*, GIT_COMMON_DIR (the common directory holds the repository's config and
+# hooks, and no flag names it), GIT_DISCOVERY_ACROSS_FILESYSTEM (lets git find, and read the
+# config of, a repository past a filesystem boundary it would stop at), GIT_OBJECT_DIRECTORY
+# and GIT_ALTERNATE_OBJECT_DIRECTORIES (an alternate is a repository: rev-list
+# --alternate-refs runs git --git-dir=<alternate> for-each-ref, which reads its config, and
+# an object directory reaches one through info/alternates), GIT_INDEX_FILE (another index
+# can mark a work tree directory as a submodule, which status and diff then enter, reading
+# its config) and GIT_REPLACE_REF_BASE (picks other replacement objects, so git sees other
+# trees, with their attributes and .gitmodules).
 _GIT_INERT_ENV = frozenset({
-    "GIT_INDEX_FILE", "GIT_INDEX_VERSION", "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES", "GIT_DEFAULT_HASH",
+    "GIT_INDEX_VERSION", "GIT_CEILING_DIRECTORIES", "GIT_DEFAULT_HASH",
     "GIT_DEFAULT_REF_FORMAT", "GIT_CONFIG_NOSYSTEM",
     "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_NAME",
     "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE", "EMAIL",
@@ -3188,7 +3192,7 @@ _GIT_INERT_ENV = frozenset({
     "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
     "GIT_TERMINAL_PROMPT", "GIT_FLUSH", "GIT_PROGRESS_DELAY", "GIT_ADVICE",
     "GIT_OPTIONAL_LOCKS", "GIT_REFLOG_ACTION", "GIT_REF_PARANOIA", "GIT_NO_REPLACE_OBJECTS",
-    "GIT_REPLACE_REF_BASE", "GIT_NO_LAZY_FETCH", "GIT_PRINT_SHA1_ELLIPSIS",
+    "GIT_NO_LAZY_FETCH", "GIT_PRINT_SHA1_ELLIPSIS",
     "GIT_HTTP_USER_AGENT", "GIT_HTTP_LOW_SPEED_LIMIT", "GIT_HTTP_LOW_SPEED_TIME",
     "GIT_SSH_VARIANT", "GIT_LFS_SKIP_SMUDGE",
 })
@@ -3199,13 +3203,13 @@ _GIT_INERT_ENV_PATTERN = re.compile(r"GIT_CONFIG_(?:KEY|VALUE)_[0-9]+")
 _GIT_FLAG_ENV = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_NAMESPACE"})
 # gh (`gh help environment`), inert: the token (an identity, which runs nothing), debug
 # output, prompts, spinner, update notices, accessibility, colours and the markdown width and
-# style. gh runs git, so git's lists apply too.
+# style names (GLAMOUR_STYLE is checked by value in _PROGRAM_ENV: a path names a JSON
+# style file). gh runs git, so git's lists apply too.
 _GH_INERT_ENV = frozenset({
     "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_DEBUG",
     "DEBUG", "GH_FORCE_TTY", "GH_PROMPT_DISABLED", "GH_SPINNER_DISABLED",
     "GH_NO_UPDATE_NOTIFIER", "GH_NO_EXTENSION_UPDATE_NOTIFIER", "GH_ACCESSIBLE_PROMPTER",
     "GH_ACCESSIBLE_COLORS", "GH_COLOR_LABELS", "GH_MDWIDTH",
-    "GLAMOUR_STYLE",
 })
 # gh, selectors with an accepted flag: GH_HOST (gh api --hostname, the host part of -R) and
 # GH_REPO (-R/--repo). Not inert: gh sends the enterprise token to that host.
@@ -3287,16 +3291,25 @@ def exported_names(words: list[str]) -> list[str]:
     already exported, which is the inherited environment)."""
     if not words or _basename(words[0]) not in ("export", "declare", "typeset"):
         return []
-    flags = [w for w in words[1:] if w.startswith(("-", "+")) and w != "--"]
+    # options as bash's internal_getopt reads them: up to the first operand or `--`; every
+    # word after that is an operand (`export X=1 -n` exports X and only complains about -n)
+    k, flags = 1, []
+    while k < len(words):
+        word = words[k]
+        if word == "--":
+            k += 1
+            break
+        if len(word) < 2 or word[0] not in "-+":
+            break
+        flags.append(word)
+        k += 1
     if any(w.startswith("-") and "n" in w[1:] for w in flags):
-        return []
+        return []  # export -n, declare -n: un-export, nameref (followed in _env_change)
     if _basename(words[0]) != "export" and not any(
             w.startswith("-") and "x" in w[1:] for w in flags):
         return []
     found = []
-    for word in words[1:]:
-        if word.startswith(("-", "+")) and word != "--" or word == "--":
-            continue
+    for word in words[k:]:
         name = word.partition("=")[0].rstrip("+").partition("[")[0]
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) and not _infra_env(name):
             found.append(name)
