@@ -3147,8 +3147,9 @@ _NOOP_EDITORS = frozenset({"true", ":"})
 # check it by value (_PROGRAM_ENV, the companions, GIT_ALLOW_PROTOCOL, GIT_CONFIG_COUNT,
 # KUBERC) or it is on this allowlist. The allowlist has two groups. Inert names load or run
 # nothing and move no credentials. Selectors with an accepted flag do exactly what a
-# command-line flag does that the gate already accepts and records, so the variable keeps
-# the flag's verdict; they are not inert (a kubeconfig can name an exec plugin, a git
+# command-line flag does that the gate already accepts and records, so the variable is
+# allowed only where the flag form is (under a rule scoped on what the flag names it can
+# ask where the flag form decides); they are not inert (a kubeconfig can name an exec plugin, a git
 # directory brings its own configuration and hooks, a host receives the token), and the flag
 # and the variable share that documented gap. A missing name costs an escalation, never an
 # allow. Other tools keep the named list above.
