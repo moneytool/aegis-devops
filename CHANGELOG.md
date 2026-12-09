@@ -8,6 +8,8 @@ behaviour.
 
 ## [Unreleased]
 
+## [1.5.0] — 2026-12-08
+
 Gaps found by a replay of recorded agent kubectl commands, and by review of the fixes.
 
 ### Added
@@ -2320,6 +2322,7 @@ See "Project status" in the README and [`docs/dev/PLAN.md`](docs/dev/PLAN.md) §
 rather than real connectors, signing uses a shared secret, and a principal is a signed name
 rather than a bound identity.
 
+[1.5.0]: https://github.com/moneytool/aegis-devops/releases/tag/v1.5.0
 [1.4.0]: https://github.com/moneytool/aegis-devops/releases/tag/v1.4.0
 [1.3.4]: https://github.com/moneytool/aegis-devops/releases/tag/v1.3.4
 [1.3.3]: https://github.com/moneytool/aegis-devops/releases/tag/v1.3.3
