@@ -1070,3 +1070,145 @@ def test_the_hook_keeps_an_export_it_cannot_read(tmp_path, monkeypatch, command)
         "kubectl get pods -n dev", "echo hi").replace("helm list -n dev", "echo hi").replace(
         "gh pr list", "echo hi")
     assert hook.decide(other, config).decision == "allow"
+
+
+# --- review round 1: hand-written expectations, independent of _ENV_ALLOWLIST ----------
+
+MUST_ASK = {
+    "git": ["GIT_COMMON_DIR", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "SSH_AUTH_SOCK", "AWS_PROFILE",
+            "GIT_SSL_NO_VERIFY", "GIT_TRACE", "GIT_ATTR_SOURCE", "HTTPS_PROXY", "TMPDIR",
+            "HELM_REGISTRY_CONFIG", "KUBECONFIG", "GH_HOST"],
+    "gh": ["GIT_COMMON_DIR", "SSH_AUTH_SOCK", "AWS_PROFILE", "GIT_SSL_NO_VERIFY",
+           "HELM_REGISTRY_CONFIG", "GH_CONFIG_DIR", "KUBECONFIG"],
+    "kubectl": ["SSH_AUTH_SOCK", "AWS_PROFILE", "HELM_REGISTRY_CONFIG", "GIT_SSL_NO_VERIFY",
+                "GIT_COMMON_DIR", "KUBECACHEDIR", "XDG_CONFIG_HOME", "HELM_NAMESPACE",
+                "GIT_DIR", "GH_TOKEN"],
+    "helm": ["SSH_AUTH_SOCK", "AWS_PROFILE", "HELM_REGISTRY_CONFIG", "HELM_CONFIG_HOME",
+             "HELM_REPOSITORY_CONFIG", "HELM_KUBEASUSER", "HELM_KUBETOKEN", "GIT_SSL_NO_VERIFY",
+             "GIT_COMMON_DIR", "XDG_CONFIG_HOME", "GIT_DIR"],
+}
+MUST_NOT_ASK = {
+    "git": ["LANG", "LC_ALL", "LC_MESSAGES", "TZ", "TERM", "NO_COLOR", "CI",
+            "GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS", "GIT_AUTHOR_NAME", "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_CEILING_DIRECTORIES", "GIT_DIR", "GIT_WORK_TREE", "GIT_NAMESPACE"],
+    "gh": ["LANG", "NO_COLOR", "GH_TOKEN", "GITHUB_TOKEN", "GH_PROMPT_DISABLED", "GH_HOST",
+           "GIT_TERMINAL_PROMPT", "GIT_DIR"],
+    "kubectl": ["LANG", "TERM", "KUBECONFIG", "KUBECTL_COMMAND_HEADERS", "PAGER"],
+    "helm": ["LANG", "KUBECONFIG", "HELM_NAMESPACE", "HELM_KUBECONTEXT", "HELM_DEBUG",
+             "HELM_MAX_HISTORY"],
+}
+_HAND_VALUES = {"HELM_NAMESPACE": "dev", "GH_REPO": "o/r"}
+
+
+@pytest.mark.parametrize("tool, name", [(t, n) for t, names in MUST_ASK.items() for n in names])
+def test_hand_written_names_that_ask(tool, name):
+    command = f"{name}={_HAND_VALUES.get(name, '/tmp/a')} {TOOL_COMMANDS[tool]}"
+    assert _unknown(command), command
+    assert _verdict([], command) == "ESCALATE"
+
+
+@pytest.mark.parametrize("tool, name",
+                         [(t, n) for t, names in MUST_NOT_ASK.items() for n in names])
+def test_hand_written_names_that_do_not_ask(tool, name):
+    command = f"{name}={_HAND_VALUES.get(name, '1')} {TOOL_COMMANDS[tool]}"
+    assert not _unknown(command), command
+    assert _verdict([], command) == "ALLOW"
+
+
+@pytest.mark.parametrize("tool", sorted(TOOL_COMMANDS))
+@pytest.mark.parametrize("form", [
+    "export -p SSH_AUTH_SOCK=/tmp/a; {cmd}",
+    "declare -px SSH_AUTH_SOCK=/tmp/a; {cmd}",
+    "typeset -px SSH_AUTH_SOCK=/tmp/a; {cmd}",
+    # an assignment in front of a special builtin stays set in POSIX sh
+    "SSH_AUTH_SOCK=/tmp/a export LANG=C; {cmd}",
+    "sh -c 'SSH_AUTH_SOCK=/tmp/a export LANG=C; {cmd}'",
+    "SSH_AUTH_SOCK=/tmp/a readonly Z=1; {cmd}",
+    "SSH_AUTH_SOCK=/tmp/a :; {cmd}",
+    "SSH_AUTH_SOCK=/tmp/a set -e; {cmd}",
+    "SSH_AUTH_SOCK=/tmp/a shift; {cmd}",
+    "SSH_AUTH_SOCK=/tmp/a times; {cmd}",
+])
+def test_round1_export_forms_ask(tool, form):
+    command = form.format(cmd=TOOL_COMMANDS[tool])
+    assert _unknown(command), command
+
+
+@pytest.mark.parametrize("tool", sorted(TOOL_COMMANDS))
+@pytest.mark.parametrize("form", [
+    "export -p; {cmd}", "declare -p; {cmd}", "export -n SSH_AUTH_SOCK; {cmd}",
+    "declare +x SSH_AUTH_SOCK; {cmd}", "LANG=C export LC_ALL=C; {cmd}",
+])
+def test_round1_forms_that_export_nothing_off_the_list(tool, form):
+    command = form.format(cmd=TOOL_COMMANDS[tool])
+    assert not _unknown(command), command
+
+
+@pytest.mark.parametrize("command", [
+    "SSH_AUTH_SOCK=/tmp/a export LANG=C; aws s3 ls s3://b",
+    "SSH_AUTH_SOCK=/tmp/a :; terraform plan",
+])
+def test_round1_special_builtin_prefix_leaves_other_tools_alone(command):
+    assert not _unknown(command), command
+
+
+# Each selector with an accepted flag, beside its flag form, and a rule the flag form trips.
+SELECTOR_PAIRS = [
+    ("KUBECONFIG=/tmp/k kubectl delete pod x -n d",
+     "kubectl --kubeconfig /tmp/k delete pod x -n d",
+     _rule("pod/*", ["delete"], "kubernetes", scope={"kubeconfig": "/tmp/k"})),
+    ("KUBECONFIG=/tmp/k helm uninstall api -n prod",
+     "helm uninstall api -n prod --kubeconfig /tmp/k",
+     _rule("release/*", ["delete"], "helm", scope={"kubeconfig": "/tmp/k"})),
+    ("HELM_NAMESPACE=prod helm uninstall api", "helm uninstall api -n prod",
+     _rule("release/*", ["delete"], "helm", scope={"namespace": "prod"})),
+    ("HELM_KUBECONTEXT=c helm uninstall api -n prod",
+     "helm uninstall api -n prod --kube-context c",
+     _rule("release/*", ["delete"], "helm", scope={"context": "c"})),
+    ("GIT_DIR=/tmp/x.git git push origin main", "git --git-dir=/tmp/x.git push origin main",
+     _rule("ref/main", ["push"], "git")),
+    ("GIT_WORK_TREE=/w git push origin main", "git --work-tree=/w push origin main",
+     _rule("ref/main", ["push"], "git")),
+    ("GIT_NAMESPACE=n git push origin main", "git --namespace=n push origin main",
+     _rule("ref/main", ["push"], "git")),
+    ("GH_HOST=h.example gh api user", "gh api --hostname h.example user",
+     _rule("api/*", ["read"], "github")),
+    ("GH_REPO=o/r gh pr merge 1", "gh pr merge 1 -R o/r", _rule("pr/*", ["merge"], "github")),
+]
+
+
+@pytest.mark.parametrize("variable, flag, rule", SELECTOR_PAIRS,
+                         ids=[p[0].split("=")[0] + "-" + p[1].split()[0] for p in SELECTOR_PAIRS])
+def test_a_selector_keeps_its_flags_verdict(variable, flag, rule):
+    assert _verdict([], flag) == "ALLOW"
+    assert _verdict([], variable) == _verdict([], flag)
+    assert _verdict([rule], flag) == "BLOCK"
+    assert _verdict([rule], variable) == _verdict([rule], flag)
+
+
+def test_gh_repo_stays_stricter_than_its_flag_under_a_repo_scope():
+    """gh's parser leaves ``repo`` unresolved without -R whatever GH_REPO says (as before
+    this change), so a rule scoped on the repository escalates where -R blocks."""
+    rule = _rule("pr/*", ["merge"], "github", scope={"repo": "o/r"})
+    assert _verdict([rule], "gh pr merge 1 -R o/r") == "BLOCK"
+    assert _verdict([rule], "GH_REPO=o/r gh pr merge 1") == "ESCALATE"
+
+
+@pytest.mark.parametrize("command", [
+    "SSH_AUTH_SOCK=/tmp/a . ./x.sh; git fetch", "SSH_AUTH_SOCK=/tmp/a source ./x.sh; git fetch",
+    "SSH_AUTH_SOCK=/tmp/a eval true; git fetch", "SSH_AUTH_SOCK=$X export LANG=C; git fetch",
+    "export -p SSH_AUTH_SOCK=$X; git fetch",
+])
+def test_the_hook_never_allows_a_prefix_or_export_it_cannot_read(tmp_path, monkeypatch,
+                                                                    command):
+    """``.``, ``source`` and ``eval`` are refused by the parser; a computed value is not
+    read. None of these reaches an allow."""
+    from aegis_core import hook
+    from aegis_core.signing import load_key
+    from tests.test_hook import EXAMPLE_SIGNING_KEY_PATH, opt_in
+
+    monkeypatch.setenv("AEGIS_SIGNING_KEY", load_key(f"file:{EXAMPLE_SIGNING_KEY_PATH}").hex())
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    assert hook.decide(command, opt_in(tmp_path)).decision != "allow"

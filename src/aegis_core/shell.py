@@ -3145,9 +3145,13 @@ _NOOP_EDITORS = frozenset({"true", ":"})
 
 # git, gh, kubectl and helm: a variable set on the checked line asks unless the tables above
 # check it by value (_PROGRAM_ENV, the companions, GIT_ALLOW_PROTOCOL, GIT_CONFIG_COUNT,
-# KUBERC) or it is on this allowlist of names known not to make the tool, or a library or
-# interpreter it starts, load or run something else. A missing name costs an escalation,
-# never an allow. Other tools keep the named list above.
+# KUBERC) or it is on this allowlist. The allowlist has two groups. Inert names load or run
+# nothing and move no credentials. Selectors with an accepted flag do exactly what a
+# command-line flag does that the gate already accepts and records, so the variable keeps
+# the flag's verdict; they are not inert (a kubeconfig can name an exec plugin, a git
+# directory brings its own configuration and hooks, a host receives the token), and the flag
+# and the variable share that documented gap. A missing name costs an escalation, never an
+# allow. Other tools keep the named list above.
 #
 # Every one of the four: the locale and message language (gettext and the C library read
 # data files with them; GCONV_PATH, which loads code, asks), the time zone, the terminal
@@ -3157,22 +3161,25 @@ _INERT_PROCESS_ENV = frozenset({
     "CLICOLOR", "CLICOLOR_FORCE", "FORCE_COLOR", "CI", "USER", "LOGNAME",
 })
 _INERT_ENV_PATTERN = re.compile(r"LC_[A-Z_]+")
-# git 2.52 git(1) ENVIRONMENT VARIABLES: which repository, index and object store (the
-# repository's own configuration and hooks are outside the gate's view for every
-# repository, as with git -C, so GIT_DIR and the discovery variables are fine); identity
-# and dates; the diff, merge and pathspec switches; progress, locks, prompts and advice;
-# the reflog message and replace refs; the user agent and low-speed limits sent over HTTP.
+# git 2.52 git(1) ENVIRONMENT VARIABLES, inert: the index file and the object store (data
+# only: no configuration or program is read from them), GIT_CEILING_DIRECTORIES (it can only
+# stop the upward search for a repository earlier), the hash and ref format of a new
+# repository; identity and dates; the diff, merge and pathspec switches; progress, locks,
+# prompts and advice; the reflog message and replace refs; the user agent and low-speed
+# limits sent over HTTP.
 # GIT_SSH_VARIANT only picks the argument style for the ssh program the line or the
 # configuration already names. GIT_CONFIG_NOSYSTEM skips a file. GIT_LFS_SKIP_SMUDGE makes
 # the git-lfs filter download less. GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n> are read
 # only through GIT_CONFIG_COUNT, which is checked. Left out, so they ask: GIT_TRACE* and
 # GIT_CURL_VERBOSE (a path value writes a file), GIT_SSL_* (certificates, TLS checks),
 # GIT_ATTR_SOURCE and GIT_ATTR_NOSYSTEM (attributes pick filter and diff drivers),
-# GIT_PROTOCOL_FROM_USER, the proxies, GIT_REDIRECT_*.
+# GIT_PROTOCOL_FROM_USER, the proxies, GIT_REDIRECT_*, GIT_COMMON_DIR (the common directory
+# holds the repository's config and hooks, and no flag names it) and
+# GIT_DISCOVERY_ACROSS_FILESYSTEM (lets git find, and read the config of, a repository past
+# a filesystem boundary it would stop at).
 _GIT_INERT_ENV = frozenset({
-    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_INDEX_VERSION",
-    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
-    "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_DEFAULT_HASH",
+    "GIT_INDEX_FILE", "GIT_INDEX_VERSION", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES", "GIT_DEFAULT_HASH",
     "GIT_DEFAULT_REF_FORMAT", "GIT_CONFIG_NOSYSTEM",
     "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_NAME",
     "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE", "EMAIL",
@@ -3186,40 +3193,55 @@ _GIT_INERT_ENV = frozenset({
     "GIT_SSH_VARIANT", "GIT_LFS_SKIP_SMUDGE",
 })
 _GIT_INERT_ENV_PATTERN = re.compile(r"GIT_CONFIG_(?:KEY|VALUE)_[0-9]+")
-# gh (`gh help environment`): the token and host it talks to (an identity, which runs
-# nothing), the repository, debug output, prompts, spinner, update notices, accessibility,
-# colours and the markdown width and style. gh runs git, so git's list applies too.
+# git and gh, selectors with an accepted flag: GIT_DIR (git --git-dir), GIT_WORK_TREE
+# (--work-tree), GIT_NAMESPACE (--namespace). Not inert: the git directory brings its own
+# configuration (core.fsmonitor, hooks), as --git-dir does.
+_GIT_FLAG_ENV = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_NAMESPACE"})
+# gh (`gh help environment`), inert: the token (an identity, which runs nothing), debug
+# output, prompts, spinner, update notices, accessibility, colours and the markdown width and
+# style. gh runs git, so git's lists apply too.
 _GH_INERT_ENV = frozenset({
-    "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST",
-    "GH_REPO", "GH_DEBUG", "DEBUG", "GH_FORCE_TTY", "GH_PROMPT_DISABLED",
-    "GH_SPINNER_DISABLED", "GH_NO_UPDATE_NOTIFIER", "GH_NO_EXTENSION_UPDATE_NOTIFIER",
-    "GH_ACCESSIBLE_PROMPTER", "GH_ACCESSIBLE_COLORS", "GH_COLOR_LABELS", "GH_MDWIDTH",
+    "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_DEBUG",
+    "DEBUG", "GH_FORCE_TTY", "GH_PROMPT_DISABLED", "GH_SPINNER_DISABLED",
+    "GH_NO_UPDATE_NOTIFIER", "GH_NO_EXTENSION_UPDATE_NOTIFIER", "GH_ACCESSIBLE_PROMPTER",
+    "GH_ACCESSIBLE_COLORS", "GH_COLOR_LABELS", "GH_MDWIDTH",
     "GLAMOUR_STYLE",
 })
-# kubectl: KUBECONFIG (recorded for policy, as before; an exec plugin a kubeconfig names is
-# outside the gate's view for every kubeconfig), whether it sends command headers, and the
-# pager and VISUAL, which kubectl never runs (its editor is KUBE_EDITOR, then EDITOR).
-_KUBECTL_INERT_ENV = frozenset({"KUBECONFIG", "KUBECTL_COMMAND_HEADERS", "PAGER", "VISUAL"})
-# helm (`helm --help` environment table): KUBECONFIG, HELM_NAMESPACE and HELM_KUBECONTEXT
-# (recorded for policy), debug output, history length, client rate limits, the storage
-# driver (one helm has built in), HELM_NO_PLUGINS (turns plugins off), and the pager and
-# editors, which helm never runs. Left out, so they ask: the cache, configuration and
-# registry and repository files (a registry configuration names credential helper
-# programs, a repository file names URLs a downloader plugin may serve), the API server,
-# its CA file, TLS checks, token and impersonation, the SQL connection string, and
+# gh, selectors with an accepted flag: GH_HOST (gh api --hostname, the host part of -R) and
+# GH_REPO (-R/--repo). Not inert: gh sends the enterprise token to that host.
+_GH_FLAG_ENV = frozenset({"GH_HOST", "GH_REPO"})
+# kubectl, inert: whether it sends command headers, and the pager and VISUAL, which kubectl
+# never runs (its editor is KUBE_EDITOR, then EDITOR).
+_KUBECTL_INERT_ENV = frozenset({"KUBECTL_COMMAND_HEADERS", "PAGER", "VISUAL"})
+# kubectl and helm, selector with an accepted flag: KUBECONFIG (--kubeconfig), recorded for
+# policy as the flag is. Not inert: a kubeconfig can name an exec plugin and another cluster.
+_KUBECTL_FLAG_ENV = frozenset({"KUBECONFIG"})
+# helm (`helm --help` environment table), inert: debug output, history length, client rate
+# limits, the storage driver (one helm has built in), HELM_NO_PLUGINS (turns plugins off),
+# and the pager and editors, which helm never runs. Left out, so they ask: the cache,
+# configuration and registry and repository files (a registry configuration names credential
+# helper programs, a repository file names URLs a downloader plugin may serve), the API
+# server, its CA file, TLS checks, token and impersonation, the SQL connection string, and
 # XDG_CACHE_HOME and XDG_CONFIG_HOME.
 _HELM_INERT_ENV = frozenset({
-    "KUBECONFIG", "HELM_NAMESPACE", "HELM_KUBECONTEXT", "HELM_DEBUG", "HELM_MAX_HISTORY",
-    "HELM_BURST_LIMIT", "HELM_QPS", "HELM_DRIVER", "HELM_NO_PLUGINS", "PAGER", "EDITOR",
-    "VISUAL",
+    "HELM_DEBUG", "HELM_MAX_HISTORY", "HELM_BURST_LIMIT", "HELM_QPS", "HELM_DRIVER",
+    "HELM_NO_PLUGINS", "PAGER", "EDITOR", "VISUAL",
 })
-# The program each allowlist is for, and the _PROGRAM_ENV table whose names it checks by value.
-_ENV_ALLOWLIST = {
-    "git": ("git", _INERT_PROCESS_ENV | _GIT_INERT_ENV),
-    "gh": ("github", _INERT_PROCESS_ENV | _GIT_INERT_ENV | _GH_INERT_ENV),
-    "kubectl": ("kubernetes", _INERT_PROCESS_ENV | _KUBECTL_INERT_ENV),
-    "helm": ("helm", _INERT_PROCESS_ENV | _HELM_INERT_ENV),
+# helm, selectors with an accepted flag: KUBECONFIG (--kubeconfig), HELM_NAMESPACE
+# (-n/--namespace), HELM_KUBECONTEXT (--kube-context), recorded for policy as the flags are.
+_HELM_FLAG_ENV = frozenset({"KUBECONFIG", "HELM_NAMESPACE", "HELM_KUBECONTEXT"})
+# Per program: the _PROGRAM_ENV table whose names it checks by value, its inert names and its
+# selectors with an accepted flag.
+_ENV_GROUPS = {
+    "git": ("git", _INERT_PROCESS_ENV | _GIT_INERT_ENV, _GIT_FLAG_ENV),
+    "gh": ("github", _INERT_PROCESS_ENV | _GIT_INERT_ENV | _GH_INERT_ENV,
+           _GIT_FLAG_ENV | _GH_FLAG_ENV),
+    "kubectl": ("kubernetes", _INERT_PROCESS_ENV | _KUBECTL_INERT_ENV, _KUBECTL_FLAG_ENV),
+    "helm": ("helm", _INERT_PROCESS_ENV | _HELM_INERT_ENV, _HELM_FLAG_ENV),
 }
+# The whole allowlist per program: both groups.
+_ENV_ALLOWLIST = {program: (provider, inert | flagged)
+                  for program, (provider, inert, flagged) in _ENV_GROUPS.items()}
 _VALUE_CHECKED_ENV = frozenset({"GIT_ALLOW_PROTOCOL", "GIT_CONFIG_COUNT"})
 
 
@@ -3258,13 +3280,15 @@ def exported_names(words: list[str]) -> list[str]:
     """The names an ``export``, ``declare -x`` or ``typeset -x`` (``words``, the program
     first) exports that :func:`_infra_env` does not watch (those are followed by value in
     :func:`_env_change`): what a later git, gh, kubectl or helm on the line starts with.
-    ``export -n`` and ``-p`` export nothing; ``export -f NAME`` exports a function, kept by its
-    name. A bare assignment exports nothing of its own (the name reaches a program only when
-    it is already exported, which is the inherited environment)."""
+    ``export -n`` (and ``declare +x``) un-exports and counts as nothing; ``-p`` alone prints,
+    but with operands (``export -p NAME=value``, ``declare -px NAME=value``) bash exports
+    them, so they count; ``export -f NAME`` exports a function, kept by its name. A bare
+    assignment exports nothing of its own (the name reaches a program only when it is
+    already exported, which is the inherited environment)."""
     if not words or _basename(words[0]) not in ("export", "declare", "typeset"):
         return []
     flags = [w for w in words[1:] if w.startswith(("-", "+")) and w != "--"]
-    if any(w.startswith("-") and ("n" in w[1:] or "p" in w[1:]) for w in flags):
+    if any(w.startswith("-") and "n" in w[1:] for w in flags):
         return []
     if _basename(words[0]) != "export" and not any(
             w.startswith("-") and "x" in w[1:] for w in flags):
@@ -3635,6 +3659,12 @@ def intents_from_command(command: str, *,
                 lost = lost or shlex.join(simple.argv) or " ".join(f"{k}=" for k in values)
             else:
                 exported.update(values)
+        if simple.argv and env and _basename(simple.argv[0]) in _SPECIAL_BUILTINS:
+            # POSIX sh keeps an assignment in front of a special builtin (bash outside POSIX
+            # mode does not, and the line does not say which runs): a later git, gh, kubectl
+            # or helm checks a name off the watched list against its allowlist
+            exported_other.update(dict.fromkeys(
+                (k for k in env if not _infra_env(k)), ""))
         if simple.argv and env and _basename(simple.argv[0]) in _SPECIAL_BUILTINS and any(
                 _infra_env(k) for k in env):
             # POSIX sh keeps an assignment in front of a special builtin (`AWS_PROFILE=x :`)
