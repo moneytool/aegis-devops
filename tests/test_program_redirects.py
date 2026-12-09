@@ -894,3 +894,179 @@ def test_round3_escalates(capsys, command):
 def test_round3_keeps_its_verdict(capsys, command):
     code, verdicts, err = _check(capsys, command)
     assert verdicts == {"ALLOW"}, (code, verdicts, err)
+
+
+# --- environment allowlist for git, gh, kubectl and helm --------------------------------
+# A variable set on the checked line asks unless it is on the tool's allowlist or checked by
+# value. Other tools keep the named list.
+
+from aegis_core import shell as _shell  # noqa: E402
+
+TOOL_COMMANDS = {
+    "git": "git status",
+    "gh": "gh pr list",
+    "kubectl": "kubectl get pods -n dev",
+    "helm": "helm list -n dev",
+}
+# every way the parser sees a variable set for the command
+FORMS = [
+    "{var}=x {cmd}",
+    "env {var}=x {cmd}",
+    "env -- {var}=x {cmd}",
+    "sudo {var}=x {cmd}",
+    "{var}=x timeout 5 {cmd}",
+    "nice env {var}=x {cmd}",
+    "sh -c '{var}=x {cmd}'",
+    "export {var}=x; {cmd}",
+    "export {var}=x && {cmd}",
+    "export {var}; {cmd}",
+    "declare -x {var}=x; {cmd}",
+    "typeset -gx {var}=x; {cmd}",
+    "export -f {var}; {cmd}",
+    "true && export {var}=x; {cmd}",
+    "export A=1 {var}=x; {cmd}",
+]
+
+
+def _unknown(command: str) -> bool:
+    return any(i.params.get("unknown_target") for i in intents_from_command(command))
+
+
+@pytest.mark.parametrize("tool", sorted(TOOL_COMMANDS))
+@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize("var", ["AEGIS_TEST_UNKNOWN", "SSH_AUTH_SOCK"])
+def test_a_variable_off_the_allowlist_asks(tool, form, var):
+    command = form.format(var=var, cmd=TOOL_COMMANDS[tool])
+    assert _unknown(command), command
+    assert _verdict([], command) == "ESCALATE"
+
+
+@pytest.mark.parametrize("tool", sorted(TOOL_COMMANDS))
+@pytest.mark.parametrize("form", FORMS[:9] + ["declare -x {var}=x; {cmd}"])
+def test_a_watched_variable_off_the_allowlist_asks(tool, form):
+    """AWS_PROFILE picks a profile whose credential_process is a program. A watched name is
+    followed by value where it is set (an export where it may not reach the command, or of a
+    function, is refused as before)."""
+    command = form.format(var="AWS_PROFILE", cmd=TOOL_COMMANDS[tool])
+    assert _unknown(command), command
+
+
+@pytest.mark.parametrize("tool", sorted(TOOL_COMMANDS))
+@pytest.mark.parametrize("form", ["{var}=1 {cmd}", "env {var}=1 {cmd}",
+                                  "export {var}=1; {cmd}"])
+def test_the_bare_command_and_a_listed_name_keep_their_verdict(tool, form):
+    command = form.format(var="LC_ALL", cmd=TOOL_COMMANDS[tool])
+    assert not _unknown(TOOL_COMMANDS[tool])
+    assert not _unknown(command), command
+    assert _verdict([], command) == "ALLOW"
+
+
+# a value a name takes without being refused by the parser for other reasons
+_VALUES = {"GH_REPO": "o/r", "HELM_NAMESPACE": "dev", "KUBECONFIG": "/tmp/k",
+           "HELM_KUBECONTEXT": "dev", "HELM_DRIVER": "secret"}
+
+
+@pytest.mark.parametrize("tool, name", sorted(
+    (tool, name) for tool, (_provider, names) in _shell._ENV_ALLOWLIST.items()
+    for name in names))
+def test_each_allowlisted_name_keeps_its_verdict(tool, name):
+    command = f"{name}={_VALUES.get(name, '1')} {TOOL_COMMANDS[tool]}"
+    assert not _unknown(command), command
+    assert not _unknown(f"export {name}={_VALUES.get(name, '1')}; {TOOL_COMMANDS[tool]}")
+
+
+@pytest.mark.parametrize("command", [
+    "LC_MESSAGES=C git status", "LC_CTYPE=UTF-8 kubectl get pods -n dev",
+    "GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=/tmp/x git status",
+    "GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 LANG=C NO_COLOR=1 git fetch",
+    "GH_TOKEN=t GH_PROMPT_DISABLED=1 GH_PAGER=cat gh pr list",
+    "TERM=dumb PAGER=cat kubectl get pods -n dev", "KUBERC=off kubectl get pods -n dev",
+    "LESSOPEN=/tmp/x kubectl get pods -n dev", "LESSOPEN=/tmp/x helm list -n dev",
+])
+def test_patterns_and_value_checked_names_keep_their_verdict(command):
+    """LC_*, GIT_CONFIG_KEY_<n>/VALUE_<n> without a count, and the names checked by value or
+    only where a pager or editor can run, keep the verdict they had."""
+    assert not _unknown(command), command
+
+
+@pytest.mark.parametrize("command", [
+    # value-checked names: unchanged, a bad value asks and a harmless one does not
+    "GIT_PAGER=/tmp/x git log", "EDITOR=/tmp/x git commit", "GIT_EXEC_PATH=/tmp/x git status",
+    "GIT_CONFIG_GLOBAL=/tmp/c git status", "KUBE_EDITOR=/tmp/x kubectl edit deploy/w -n d",
+    "HELM_PLUGINS=/tmp/p helm list -n dev", "PATH=/usr/bin git status",
+    "HOME=/home/agent gh pr list", "XDG_CONFIG_HOME=/tmp/c git status",
+    "LESSOPEN=/tmp/x git log",
+    # left off the allowlist on purpose
+    "GIT_TRACE=/tmp/t git status", "GIT_SSL_NO_VERIFY=1 git fetch",
+    "GIT_ATTR_SOURCE=HEAD git diff", "HTTPS_PROXY=http://p git fetch",
+    "HELM_KUBEASUSER=admin helm list -n dev", "HELM_KUBETOKEN=t helm list -n dev",
+    "HELM_KUBEAPISERVER=https://h helm list -n dev",
+    "HELM_REGISTRY_CONFIG=/tmp/c helm list -n dev",
+    "HELM_REPOSITORY_CONFIG=/tmp/r helm list -n dev", "HELM_CONFIG_HOME=/tmp/c helm list -n dev",
+    "XDG_CONFIG_HOME=/tmp/c helm list -n dev", "KUBECACHEDIR=/tmp/c kubectl get pods -n dev",
+    "KUBECTL_ENABLE_CMD_SHADOW=true kubectl get pods -n dev",
+])
+def test_these_ask(command):
+    assert _unknown(command), command
+
+
+@pytest.mark.parametrize("command", [
+    "GIT_PAGER=cat git log", "GIT_PAGER= git log", "EDITOR=vim git commit",
+    "GIT_EXEC_PATH= git status", "GIT_CONFIG_GLOBAL=/dev/null git status",
+    "GIT_SSH_COMMAND=ssh git fetch", "GIT_ALLOW_PROTOCOL=https:ssh git fetch",
+    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=me git log",
+    "LESS=FRX git log", "KUBE_EDITOR=vim kubectl edit deploy/w -n d",
+    "KUBECTL_EXTERNAL_DIFF=diff kubectl get pods -n dev", "HELM_PLUGINS= helm list -n dev",
+])
+def test_harmless_values_of_checked_names_keep_their_verdict(command):
+    assert not _unknown(command), command
+
+
+@pytest.mark.parametrize("command", [
+    "AEGIS_TEST_UNKNOWN=1 terraform plan", "AEGIS_TEST_UNKNOWN=1 aws s3 ls s3://b",
+    "export AEGIS_TEST_UNKNOWN=1; aws s3 ls s3://b",
+    "AEGIS_TEST_UNKNOWN=1 flux get kustomizations -n dev",
+    "AEGIS_TEST_UNKNOWN=1 argocd app get x", "AEGIS_TEST_UNKNOWN=1 psql -c 'select 1'",
+    # a bare assignment, a loop and a removal set nothing a later program starts with
+    "for f in a b; do git add a; done", "env -u LANG git status",
+    "export -n AEGIS_TEST_UNKNOWN; git status", "export -p; git status",
+    "declare AEGIS_TEST_UNKNOWN=1; git status",
+])
+def test_other_tools_and_forms_that_export_nothing_keep_their_verdict(command):
+    assert not _unknown(command), command
+
+
+def test_exported_names_reads_the_declaration():
+    names = _shell.exported_names
+    assert names(["export", "A=1", "B", "C+=x", "D[1]=y"]) == ["A", "B", "C", "D"]
+    assert names(["declare", "-x", "A=1"]) == ["A"]
+    assert names(["declare", "A=1"]) == []
+    assert names(["export", "-n", "A"]) == []
+    assert names(["export", "PATH=/x", "KUBECONFIG=/k", "A=1"]) == ["A"]  # watched: by value
+    assert names(["echo", "A=1"]) == []
+
+
+@pytest.mark.parametrize("command", [
+    "export AEGIS_TEST_UNKNOWN=$X; git status",
+    "export AEGIS_TEST_UNKNOWN=\"$X\"; kubectl get pods -n dev",
+    "declare -x AEGIS_TEST_UNKNOWN=$X; helm list -n dev",
+    "for i in 1 2; do export AEGIS_TEST_UNKNOWN=$i; done; gh pr list",
+    # was allowed (test_hook's benign expansion list) before the allowlist
+    'kubectl get ns && export X="$HOME" && kubectl get pods -n dev',
+])
+def test_the_hook_keeps_an_export_it_cannot_read(tmp_path, monkeypatch, command):
+    """In a part the parser rejects (a computed value), the hook drops the assignment and
+    checks the rest; the exported name stays, so the tool after it still asks."""
+    from aegis_core import hook
+    from aegis_core.signing import load_key
+    from tests.test_hook import EXAMPLE_SIGNING_KEY_PATH, opt_in
+
+    monkeypatch.setenv("AEGIS_SIGNING_KEY", load_key(f"file:{EXAMPLE_SIGNING_KEY_PATH}").hex())
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    config = opt_in(tmp_path)
+    assert hook.decide(command, config).decision == "ask"
+    other = command.replace("git status", "echo hi").replace(
+        "kubectl get pods -n dev", "echo hi").replace("helm list -n dev", "echo hi").replace(
+        "gh pr list", "echo hi")
+    assert hook.decide(other, config).decision == "allow"

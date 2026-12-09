@@ -3061,8 +3061,10 @@ _ENV_EXTRA_FLAGS = {"argocd": ("ARGOCD_OPTS",), "kubernetes": ("KUBERC",)}
 
 # Variables whose value is a program the tool runs, a directory of programs or hooks, or a
 # configuration that can name one, with the HARMLESS_PROGRAMS category (parser.py) whose
-# values run nothing a caller chose. A list by name, and not exhaustive: a hardened
-# deployment runs the agent with a fixed environment (docs/constraints.md).
+# values run nothing a caller chose. For git, gh, kubectl and helm any other name set on the
+# line asks too (_ENV_ALLOWLIST below); for other tools this is a list by name, and not
+# exhaustive: a hardened deployment runs the agent with a fixed environment
+# (docs/constraints.md).
 #
 # Every tool: the loader and the interpreters and libraries a tool or its helpers start
 # (ld.so(8): LD_PRELOAD, LD_LIBRARY_PATH, LD_AUDIT; dyld: DYLD_INSERT_LIBRARIES and the
@@ -3140,6 +3142,141 @@ _PROGRAM_ENV_NAMES = frozenset(
     for name in table if not name.startswith(("GIT_", "GH_", "KUBE", "HELM_")))
 # Editors that run nothing: with one of these chosen, no editor companion matters.
 _NOOP_EDITORS = frozenset({"true", ":"})
+
+# git, gh, kubectl and helm: a variable set on the checked line asks unless the tables above
+# check it by value (_PROGRAM_ENV, the companions, GIT_ALLOW_PROTOCOL, GIT_CONFIG_COUNT,
+# KUBERC) or it is on this allowlist of names known not to make the tool, or a library or
+# interpreter it starts, load or run something else. A missing name costs an escalation,
+# never an allow. Other tools keep the named list above.
+#
+# Every one of the four: the locale and message language (gettext and the C library read
+# data files with them; GCONV_PATH, which loads code, asks), the time zone, the terminal
+# type and size, colour switches, CI, and the user name git puts in an identity.
+_INERT_PROCESS_ENV = frozenset({
+    "LANG", "LANGUAGE", "LC_ALL", "TZ", "TERM", "COLORTERM", "COLUMNS", "LINES", "NO_COLOR",
+    "CLICOLOR", "CLICOLOR_FORCE", "FORCE_COLOR", "CI", "USER", "LOGNAME",
+})
+_INERT_ENV_PATTERN = re.compile(r"LC_[A-Z_]+")
+# git 2.52 git(1) ENVIRONMENT VARIABLES: which repository, index and object store (the
+# repository's own configuration and hooks are outside the gate's view for every
+# repository, as with git -C, so GIT_DIR and the discovery variables are fine); identity
+# and dates; the diff, merge and pathspec switches; progress, locks, prompts and advice;
+# the reflog message and replace refs; the user agent and low-speed limits sent over HTTP.
+# GIT_SSH_VARIANT only picks the argument style for the ssh program the line or the
+# configuration already names. GIT_CONFIG_NOSYSTEM skips a file. GIT_LFS_SKIP_SMUDGE makes
+# the git-lfs filter download less. GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n> are read
+# only through GIT_CONFIG_COUNT, which is checked. Left out, so they ask: GIT_TRACE* and
+# GIT_CURL_VERBOSE (a path value writes a file), GIT_SSL_* (certificates, TLS checks),
+# GIT_ATTR_SOURCE and GIT_ATTR_NOSYSTEM (attributes pick filter and diff drivers),
+# GIT_PROTOCOL_FROM_USER, the proxies, GIT_REDIRECT_*.
+_GIT_INERT_ENV = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_INDEX_VERSION",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+    "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_DEFAULT_HASH",
+    "GIT_DEFAULT_REF_FORMAT", "GIT_CONFIG_NOSYSTEM",
+    "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE", "EMAIL",
+    "GIT_DIFF_OPTS", "GIT_DIFF_PATH_COUNTER", "GIT_DIFF_PATH_TOTAL", "GIT_MERGE_VERBOSITY",
+    "GIT_MERGE_AUTOEDIT", "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
+    "GIT_TERMINAL_PROMPT", "GIT_FLUSH", "GIT_PROGRESS_DELAY", "GIT_ADVICE",
+    "GIT_OPTIONAL_LOCKS", "GIT_REFLOG_ACTION", "GIT_REF_PARANOIA", "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE", "GIT_NO_LAZY_FETCH", "GIT_PRINT_SHA1_ELLIPSIS",
+    "GIT_HTTP_USER_AGENT", "GIT_HTTP_LOW_SPEED_LIMIT", "GIT_HTTP_LOW_SPEED_TIME",
+    "GIT_SSH_VARIANT", "GIT_LFS_SKIP_SMUDGE",
+})
+_GIT_INERT_ENV_PATTERN = re.compile(r"GIT_CONFIG_(?:KEY|VALUE)_[0-9]+")
+# gh (`gh help environment`): the token and host it talks to (an identity, which runs
+# nothing), the repository, debug output, prompts, spinner, update notices, accessibility,
+# colours and the markdown width and style. gh runs git, so git's list applies too.
+_GH_INERT_ENV = frozenset({
+    "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST",
+    "GH_REPO", "GH_DEBUG", "DEBUG", "GH_FORCE_TTY", "GH_PROMPT_DISABLED",
+    "GH_SPINNER_DISABLED", "GH_NO_UPDATE_NOTIFIER", "GH_NO_EXTENSION_UPDATE_NOTIFIER",
+    "GH_ACCESSIBLE_PROMPTER", "GH_ACCESSIBLE_COLORS", "GH_COLOR_LABELS", "GH_MDWIDTH",
+    "GLAMOUR_STYLE",
+})
+# kubectl: KUBECONFIG (recorded for policy, as before; an exec plugin a kubeconfig names is
+# outside the gate's view for every kubeconfig), whether it sends command headers, and the
+# pager and VISUAL, which kubectl never runs (its editor is KUBE_EDITOR, then EDITOR).
+_KUBECTL_INERT_ENV = frozenset({"KUBECONFIG", "KUBECTL_COMMAND_HEADERS", "PAGER", "VISUAL"})
+# helm (`helm --help` environment table): KUBECONFIG, HELM_NAMESPACE and HELM_KUBECONTEXT
+# (recorded for policy), debug output, history length, client rate limits, the storage
+# driver (one helm has built in), HELM_NO_PLUGINS (turns plugins off), and the pager and
+# editors, which helm never runs. Left out, so they ask: the cache, configuration and
+# registry and repository files (a registry configuration names credential helper
+# programs, a repository file names URLs a downloader plugin may serve), the API server,
+# its CA file, TLS checks, token and impersonation, the SQL connection string, and
+# XDG_CACHE_HOME and XDG_CONFIG_HOME.
+_HELM_INERT_ENV = frozenset({
+    "KUBECONFIG", "HELM_NAMESPACE", "HELM_KUBECONTEXT", "HELM_DEBUG", "HELM_MAX_HISTORY",
+    "HELM_BURST_LIMIT", "HELM_QPS", "HELM_DRIVER", "HELM_NO_PLUGINS", "PAGER", "EDITOR",
+    "VISUAL",
+})
+# The program each allowlist is for, and the _PROGRAM_ENV table whose names it checks by value.
+_ENV_ALLOWLIST = {
+    "git": ("git", _INERT_PROCESS_ENV | _GIT_INERT_ENV),
+    "gh": ("github", _INERT_PROCESS_ENV | _GIT_INERT_ENV | _GH_INERT_ENV),
+    "kubectl": ("kubernetes", _INERT_PROCESS_ENV | _KUBECTL_INERT_ENV),
+    "helm": ("helm", _INERT_PROCESS_ENV | _HELM_INERT_ENV),
+}
+_VALUE_CHECKED_ENV = frozenset({"GIT_ALLOW_PROTOCOL", "GIT_CONFIG_COUNT"})
+
+
+def env_unlisted(program: str, env: dict[str, str]) -> list[str]:
+    """The variables in ``env`` (set on the checked line: inline, after env or sudo, or
+    exported earlier) that ``program`` (git, gh, kubectl or helm) may load or run something
+    with: every name neither on its allowlist (:data:`_ENV_ALLOWLIST`) nor checked by value
+    (:func:`env_program_reasons`, the pager and editor companions, ``KUBERC``). ``[]`` for
+    any other program, which keeps the named list."""
+    entry = _ENV_ALLOWLIST.get(program)
+    if entry is None:
+        return []
+    provider, inert = entry
+    checked = _PROGRAM_ENV[provider]
+    extra = _ENV_EXTRA_FLAGS.get(provider, ())
+    return [name for name in env
+            if name not in inert and name not in checked and name not in _PAGER_COMPANIONS
+            and name not in _EDITOR_COMPANIONS and name not in extra
+            and name not in _VALUE_CHECKED_ENV and not _INERT_ENV_PATTERN.fullmatch(name)
+            and not (provider in ("git", "github") and _GIT_INERT_ENV_PATTERN.fullmatch(name))]
+
+
+def segment_exported_names(segment: str) -> list[str]:
+    """:func:`exported_names` for one part of a command the parser rejected, read as
+    :func:`plain_binary` reads it (``[]`` when its words cannot be read)."""
+    words = _top_level_words(segment)
+    if not words:
+        return []
+    try:
+        return exported_names(_strip_reserved(words))
+    except ShellRejected:
+        return []
+
+
+def exported_names(words: list[str]) -> list[str]:
+    """The names an ``export``, ``declare -x`` or ``typeset -x`` (``words``, the program
+    first) exports that :func:`_infra_env` does not watch (those are followed by value in
+    :func:`_env_change`): what a later git, gh, kubectl or helm on the line starts with.
+    ``export -n`` and ``-p`` export nothing; ``export -f NAME`` exports a function, kept by its
+    name. A bare assignment exports nothing of its own (the name reaches a program only when
+    it is already exported, which is the inherited environment)."""
+    if not words or _basename(words[0]) not in ("export", "declare", "typeset"):
+        return []
+    flags = [w for w in words[1:] if w.startswith(("-", "+")) and w != "--"]
+    if any(w.startswith("-") and ("n" in w[1:] or "p" in w[1:]) for w in flags):
+        return []
+    if _basename(words[0]) != "export" and not any(
+            w.startswith("-") and "x" in w[1:] for w in flags):
+        return []
+    found = []
+    for word in words[1:]:
+        if word.startswith(("-", "+")) and word != "--" or word == "--":
+            continue
+        name = word.partition("=")[0].rstrip("+").partition("[")[0]
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) and not _infra_env(name):
+            found.append(name)
+    return found
 
 
 def _pager_reachable(provider: str, env: dict[str, str], intent: Any,
@@ -3361,9 +3498,11 @@ def _annotate(
                 for given in {key, *(("github_host",) if var == "GH_REPO" else ())}:
                     if given in metadata:
                         lift_config_mark(intent, given)
-        if env_program_reasons(intent.provider, env, intent, simple.argv):
+        if env_program_reasons(intent.provider, env, intent, simple.argv) or env_unlisted(
+                _basename(simple.argv[0]), env):
             # as git --exec-path=<dir> or -c core.sshCommand=<cmd> (parser.from_git_multi):
-            # the tool runs a program the variable names, so what runs is not in the argv
+            # the tool runs a program the variable names, so what runs is not in the argv;
+            # for git, gh, kubectl and helm any variable off their allowlist may do so
             from aegis_core.parser import escalate_program
 
             escalate_program([intent])
@@ -3481,10 +3620,14 @@ def intents_from_command(command: str, *,
     intents: list[InfrastructureIntent] = []
     previous: SimpleCommand | None = None
     exported: dict[str, str] = {}  # literal settings that reach every later command
+    # names off the watched list exported earlier: git, gh, kubectl and helm check them
+    # against their allowlist (env_unlisted); the value does not matter there
+    exported_other: dict[str, str] = {}
     lost: str | None = None  # a change that cannot be followed came first
     for simple, env, wrappers in _expand(command, 0):
         if any(_may_name_scope_variable(name) for name in simple.loop_names):
             lost = lost or "for " + simple.loop_names[0]  # a loop sets it: not followed
+        exported_other.update(dict.fromkeys(exported_names(simple.argv), ""))
         change = _env_change(simple.argv, env)
         if change is not None:
             values, unsure = change
@@ -3514,6 +3657,8 @@ def intents_from_command(command: str, *,
             raise ShellRejected(ENV_CHANGE_REASON, shlex.join(simple.argv))
         if exported:
             env = {**exported, **env}
+        if exported_other and name in _ENV_ALLOWLIST:
+            env = {**exported_other, **env}
         destroy = (
             from_terraform_argv(simple.argv) if name in ("terraform", "tofu") else None
         )

@@ -1023,7 +1023,9 @@ def _ask_reason(out: str) -> str:
     'terraform plan | tail -n 20; echo "rc=$?"',
     'X="$HOME/out"; kubectl get pods',
     'kubectl get ns; X="$HOME/out"; kubectl get pods',     # a dropped part mid-command
-    'kubectl get ns && export X="$HOME" && kubectl get pods',
+    # an exported name off the allowlist makes a later git, gh, kubectl or helm ask
+    # (test_program_redirects); terraform keeps the named list
+    'kubectl get ns && export X="$HOME" && terraform plan',
     'cd "$HOME/src" && git status',
     'if kubectl get ns default; then echo "found $?"; fi',
 ])
@@ -2067,7 +2069,8 @@ def test_round8_hidden_inputs_ask(opted_in_project, command):
 
 @pytest.mark.parametrize("command", [
     "{ cat; } < notes.txt", "while read l; do echo $l; done < notes.txt",
-    "export PATH=$PATH:/x; ls", "export FOO=1; git status",
+    # export FOO=1; git status asks now: FOO is off git's environment allowlist
+    "export PATH=$PATH:/x; ls", "export LANG=C; git status",
 ])
 def test_round8_ordinary_commands_are_allowed(opted_in_project, command):
     (opted_in_project / "notes.txt").write_text("hello\n")

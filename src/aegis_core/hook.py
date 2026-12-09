@@ -109,6 +109,7 @@ from aegis_core.shell import (
     plain_binary,
     runs_expansion,
     script_runs_loosely,
+    segment_exported_names,
     shell_option,
     split_segments,
     stdin_feeders,
@@ -1256,7 +1257,12 @@ def _checkable_part(command: str, exc: ShellRejected, config_dir: Path,
         if binary is None:
             opaque = opaque or (shown, reason)
             continue
-        if binary in ("cd", "pushd"):
+        exports = segment_exported_names(text) if binary == "" else []
+        if exports:
+            # export X=$Y: a later git, gh, kubectl or helm checks the name against its
+            # allowlist and needs no value, so the name stays (empty)
+            kept.append(("export " + " ".join(f"{n}=" for n in exports), sep))
+        elif binary in ("cd", "pushd"):
             kept.append(("cd -", sep))  # a cd to a place only known at run time
         elif binary:
             kept.append((shlex.quote(binary), sep))
