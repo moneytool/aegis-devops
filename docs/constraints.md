@@ -390,7 +390,8 @@ child starts with what the line had exported by then. A literal `unset X`, `expo
 `declare +x X` that always runs takes the name away again for the programs after it in that
 shell (`export X=1; unset X; git status` keeps its verdict); one that may be skipped, may
 fail or runs apart (after `&&` or `||`, in a loop or `if` body, a pipeline, the background or
-behind a launcher, with a redirection or an assignment in front of it, written as a path,
+behind a launcher, with a redirection or any word in front of it, with a `NAME=value`
+operand, written as a path,
 after a `readonly`, `alias` or `enable`, or on a line with a background `&` or a
 `coproc` anywhere) leaves the name in place, and
 `unset X` leaves an exported function of that name.

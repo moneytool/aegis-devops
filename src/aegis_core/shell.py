@@ -94,6 +94,9 @@ class SimpleCommand:
     scope: int = 0
     # how many of the wrappers launched that child (the rest are the command's own)
     launch_wrappers: int = 0
+    # the words as written were more than the command itself: a launcher, an assignment,
+    # `!`, `{`, a reserved word or `coproc` stood in front and was passed over
+    unwrapped: bool = False
 
 
 # --- tokenising --------------------------------------------------------------
@@ -313,12 +316,14 @@ def split_compound(command: str) -> list[SimpleCommand]:
         nested = depth > 0 or opening
         if opening and k + 1 < len(argv):
             loop_names.append(argv[k + 1])  # for/select NAME sets NAME (exported if it was)
+        written = len(argv)
         argv = _strip_reserved(argv)
         if argv:
             _check_builtin(argv)
             commands.append(SimpleCommand(argv, redirects, pipeline, in_pipeline,
                                           unsettled=background or conditional or nested,
-                                          loop_names=tuple(loop_names)))
+                                          loop_names=tuple(loop_names),
+                                          unwrapped=len(argv) != written))
             loop_names.clear()
         depth = max(depth + opening - closing, 0)
         argv, redirects = [], []
@@ -3343,8 +3348,8 @@ def unexported_names(words: list[str]) -> tuple[list[str], bool]:
     takes out of what later programs start with, and whether they are functions --
     ``unset NAME`` and ``unset -v NAME`` (variables), ``unset -f NAME`` (functions),
     ``export -n NAME`` (``-nf``: functions) and ``declare +x NAME`` / ``typeset +x NAME``.
-    Any other option (``unset -n``, ``declare -g +x``) or a name that is not a plain
-    literal (``$N``, ``A[0]``) gives nothing for that word: the name stays, which only
+    Any other option (``unset -n``, ``declare -g +x``) or a word that is not a plain
+    literal name (``$N``, ``A[0]``, ``A=1``) gives nothing for that word: the name stays, which only
     keeps a later git, gh, kubectl or helm asking."""
     if not words:
         return [], False
@@ -3366,11 +3371,9 @@ def unexported_names(words: list[str]) -> tuple[list[str], bool]:
         if flags != ["+x"]:
             return [], False
         functions = False
-    names = [word.partition("=")[0] for word in operands]
-    if head == "unset" or functions:
-        # unset and the function forms take names only: `unset A=1` and `export -nf
-        # f=x` fail for that word and remove nothing
-        names = list(operands)
+    # names only: `unset A=1` and `export -nf f=x` fail for that word, and `export -n
+    # A=1` or `declare +x A=1` assigns, which exports again under `set -a`
+    names = list(operands)
     return [n for n in names if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n)], functions
 
 
@@ -3542,7 +3545,8 @@ def _expand(
         if string is None:
             yield (SimpleCommand(argv, simple.redirects, simple.in_pipeline, simple.stdin_pipe,
                                  bool(argv) and globbed(argv[0], wrappers), simple.unsettled,
-                                 simple.loop_names),
+                                 simple.loop_names,
+                                 unwrapped=simple.unwrapped or argv != simple.argv),
                    env, wrappers)
             for inner_argv in find_exec_commands(argv):
                 # find runs CMD without a shell, but the outer shell has already
@@ -3567,6 +3571,7 @@ def _expand(
                     inner.loop_names,
                     scope,
                     len(wrappers),
+                    inner.unwrapped,
                 ),
                 {**env, **inner_env},
                 [*wrappers, *inner_wrappers],
@@ -3768,14 +3773,16 @@ def intents_from_command(command: str, *,
             frozen.add(simple.scope)
         if (len(wrappers) == simple.launch_wrappers and not simple.in_pipeline
                 and not simple.unsettled and not env and not simple.redirects
+                and not simple.unwrapped
                 and simple.scope not in frozen and 0 not in frozen
                 and simple.argv and "/" not in simple.argv[0]):
             # a literal `unset NAME`, `export -n NAME` or `declare +x NAME` that always
             # runs, in this shell: the name no longer reaches the programs after it. One
             # that may be skipped, may fail or runs apart leaves the name in place: after
             # && or ||, in a body, a pipeline or the background, behind a launcher, with a
-            # redirection (the builtin is skipped when it fails) or an assignment in front
-            # (bash restores the exported value afterwards), written as a path (a program,
+            # redirection (the builtin is skipped when it fails), an assignment in front
+            # (bash restores the exported value afterwards) or any other word passed over
+            # in front (`!`, `{`, coproc, however spelt), written as a path (a program,
             # which cannot change the shell), or after a readonly, an alias or an enable
             gone, are_functions = unexported_names(simple.argv)
             (functions if are_functions else variables).difference_update(gone)
