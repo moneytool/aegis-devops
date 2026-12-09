@@ -387,8 +387,10 @@ exported earlier on it (`export`, `declare -x`, `typeset -x`; an export whose va
 cannot read, `export X=$Y`, keeps its name). An export belongs to the shell it runs in: one
 inside `sh -c '…'` reaches the programs of that child and nothing after it on the line, and a
 child starts with what the line had exported by then and with what its launcher was given
-(`X=1 sh -c 'unset X; git status'` keeps its verdict). A list that runs in the background
-(`export X=1 & wait; git status`) is a shell of its own in the same way. A literal `unset X` or bash's
+(`X=1 sh -c 'unset X; git status'` keeps its verdict). A pipeline, group or body that runs
+in the background (`export X=1 & wait; git status`) is a shell of its own in the same way;
+in `export X=1 && true &` only the last part is, since zsh runs the parts before it in the
+line's own shell. A literal `unset X` or bash's
 `export -n X` that always runs takes a name the line exported with a value away again for
 the programs after it in that shell (`export X=1; unset X; git status` keeps its verdict;
 `export -n` counts in the line's own shell and under `bash -c`, `declare +x` does not count); one that may be skipped, may

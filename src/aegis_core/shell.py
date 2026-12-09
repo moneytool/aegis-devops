@@ -308,7 +308,7 @@ def split_compound(command: str) -> list[SimpleCommand]:
     conditional = False  # after `&&` / `||`
     depth = 0  # open if/while/until/for/select bodies and { … } groups
     loop_names: list[str] = []  # for/select names set before the next command
-    list_start = 0  # where the and/or list (or the group or body around it) began
+    list_start = 0  # where the pipeline (or the group or body around it) began
 
     def flush(pipeline: bool, background: bool = False) -> None:
         nonlocal argv, redirects, depth
@@ -354,13 +354,17 @@ def split_compound(command: str) -> list[SimpleCommand]:
         if tok in _SEPARATORS:
             is_pipe = tok in _PIPE_SEPARATORS
             flush(in_pipeline or is_pipe, tok == "&")
-            if tok == "&":
-                # the whole list runs apart, in a shell of its own: what it exports or
-                # unsets stays there (`export X=1 & wait; git status`)
+            if tok == "&" and depth == 0:
+                # the pipeline, group or body the `&` ends runs apart, in a shell of its
+                # own: what it exports or unsets stays there (`export X=1 & wait; git
+                # status`). Only the last pipeline of an and/or list: zsh runs the ones
+                # before it in the line's own shell (`export X=1 && true &`). An `&` inside
+                # an open group or body is left alone: what came before it in there ran
+                # in the foreground
                 scope = next(_SCOPES)
                 for k in range(list_start, len(commands)):
                     commands[k] = replace(commands[k], scope=scope)
-            if depth == 0 and not is_pipe and tok not in ("&&", "||"):
+            if depth == 0 and not is_pipe:
                 list_start = len(commands)
             in_pipeline = is_pipe
             conditional = tok in ("&&", "||") or (conditional and is_pipe)
