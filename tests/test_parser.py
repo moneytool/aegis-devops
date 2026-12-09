@@ -1745,6 +1745,11 @@ DRY_RUN_TRUTHY_CASES = [
 @pytest.mark.parametrize("argv", DRY_RUN_TRUTHY_CASES, ids=lambda a: " ".join(a))
 def test_dry_run_bare_or_truthy_sets_dry_run(argv):
     for intent in from_argv(argv):
+        if intent.params.get("helm_lookup"):
+            # helm --dry-run=server renders with a live lookup: that read is real
+            # (tests/test_program_redirects.py)
+            assert "dry_run" not in intent.params
+            continue
         assert intent.params.get("dry_run") is True
 
 

@@ -432,6 +432,15 @@ AUDIT = [
     ("C44", "az", "az group update -n rg --tags env=safe --se tags.env=prod",
      param("tags", {"env": "prod"})),
     ("C31", "az", "az group update -n rg --tags env=@.git", unres("tags.*")),
+    # C45 a program or code the command line makes the tool run escalates
+    ("C45", "git", "git -c core.sshCommand=/tmp/x ls-remote origin",
+     param("unknown_target", True)),
+    ("C45", "git", "git push --receive-pack=/tmp/x origin main", param("unknown_target", True)),
+    ("C45", "git", "git config core.fsmonitor /tmp/x", param("unknown_target", True)),
+    ("C45", "git", "git ls-remote ext::/tmp/x", param("unknown_target", True)),
+    ("C45", "git", "git -c core.pager=cat log", ("no_param", "unknown_target")),
+    # C46 a read the tool makes under a dry run is not a rehearsal
+    ("C46", "helm", "helm install a ./c -n prod --dry-run=server", ("has", "*/*", "get")),
 ]
 
 
