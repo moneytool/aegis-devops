@@ -18,6 +18,9 @@ identifiers:
     value: "10.5281/zenodo.22950337"
     description: "Concept DOI: all versions, resolves to the latest."
   - type: doi
+    value: "10.5281/zenodo.25031824"
+    description: "v1.5.1 (environment allowlist for git, gh, kubectl and helm; real helm installs carry the lookup read)"
+  - type: doi
     value: "10.5281/zenodo.24992058"
     description: "v1.5.0 (kubectl set resources/env, unknown command words refused, programs a command line names escalate)"
   - type: doi
