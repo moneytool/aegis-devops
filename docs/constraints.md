@@ -388,8 +388,8 @@ cannot read, `export X=$Y`, keeps its name). An export belongs to the shell it r
 inside `sh -c '…'` reaches the programs of that child and nothing after it on the line, and a
 child starts with what the line had exported by then and with what its launcher was given
 (`X=1 sh -c 'unset X; git status'` keeps its verdict). A pipeline that runs in the
-background (`export X=1 & wait; git status`) is a shell of its own in the same way, on a
-line with no group, `if`, loop or `case`; in `export X=1 && true &` only the last part is,
+background (`export X=1 & wait; git status`) is a shell of its own in the same way, at the
+top of the line or inside a `sh -c '…'` string, when that text has no group, `if`, loop or `case`; in `export X=1 && true &` only the last part is,
 since zsh runs the parts before it in the line's own shell. A literal `unset X` or bash's
 `export -n X` that always runs takes a name the line exported with a value away again for
 the programs after it in that shell (`export X=1; unset X; git status` keeps its verdict;

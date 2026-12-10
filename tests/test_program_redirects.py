@@ -1336,6 +1336,14 @@ def test_round2_a_selector_is_allowed_only_where_its_flag_is(variable, flag, rul
     "true && export BUILD_LABEL=test & wait; {cmd}",
     "export BUILD_LABEL=test | cat & {cmd}",
     "sh -c 'export BUILD_LABEL=test' & {cmd}",
+    # third maintainer recheck: the same background export inside a child shell
+    "sh -c 'export BUILD_LABEL=test & wait; {cmd}'",
+    "bash -c 'export BUILD_LABEL=test & {cmd}'",
+    "sudo sh -c 'export BUILD_LABEL=test & wait; {cmd}'",
+    "sh -c 'true && export BUILD_LABEL=test & wait; {cmd}'",
+    "sh -c 'export BUILD_LABEL=test | cat & {cmd}'",
+    "sh -c 'export BUILD_LABEL=test & wait'; {cmd}",
+    "true & sh -c 'export BUILD_LABEL=test & wait; {cmd}'",
     # removed inside the child, before the tool the child runs
     "export BUILD_LABEL=test; sh -c 'unset BUILD_LABEL; {cmd}'",
     "sh -c 'export BUILD_LABEL=test; unset BUILD_LABEL; {cmd}'",
@@ -1448,6 +1456,17 @@ def test_a_removed_or_child_shell_export_keeps_the_verdict(tool, form):
     "export BUILD_LABEL=test; true & {cmd}",
     "export BUILD_LABEL=test; {cmd} &",
     "export BUILD_LABEL=test; sh -c '{cmd}' &",
+    # the same inside a child shell: what the child or its launcher holds still reaches
+    # the tool, in the child's foreground and in its background pipeline
+    "sh -c 'export BUILD_LABEL=test; true & wait; {cmd}'",
+    "sh -c 'export BUILD_LABEL=test; {cmd} & wait'",
+    "sh -c 'export BUILD_LABEL=test && {cmd} &'",
+    "sh -c 'export BUILD_LABEL=test && true & wait; {cmd}'",
+    "sh -c 'export BUILD_LABEL=test & wait; export BUILD_LABEL=again; {cmd}'",
+    "BUILD_LABEL=test sh -c 'true & wait; {cmd}'",
+    "BUILD_LABEL=test sh -c '{cmd} & wait'",
+    "export BUILD_LABEL=test; sh -c 'true & {cmd}'",
+    "export BUILD_LABEL=test; sh -c '{cmd} &'",
     # round 6: a reserved word split over a line continuation
     'export BUILD_LABEL=test; i\\\nf false; th\\\nen "f\\\ni"; unset BUILD_LABEL; f\\\ni; {cmd}',
     # round 4: a quoted word that ends a body, and a plain name next to an assigning one

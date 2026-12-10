@@ -97,8 +97,10 @@ class SimpleCommand:
     # the words as written were more than the command itself: a launcher, an assignment,
     # `!`, `{`, a reserved word or `coproc` stood in front and was passed over
     unwrapped: bool = False
-    # the shell `scope` was started from (a child inside a background list)
-    parent_scope: int = 0
+    # the shells this command runs inside, outermost first and ending with `scope`: each
+    # with the variables its launcher was given (none for a background pipeline, which
+    # starts as a copy of the shell around it). Empty in the line's own shell
+    ancestry: tuple[tuple[int, tuple[str, ...]], ...] = ()
     # the variables the child's launcher was given (`X=1 sh -c '…'`): the child starts
     # with them once; and the ones written in front of this command itself
     launch_env: tuple[str, ...] = ()
@@ -3564,11 +3566,14 @@ def _expand(
 
     for simple in split_compound(command):
         argv, env, wrappers, string = _unwrap_inner(simple.argv, depth)
+        # a background pipeline at this level is a shell of its own (split_compound)
+        around = ((simple.scope, ()),) if simple.scope else ()
         if string is None:
             yield (SimpleCommand(argv, simple.redirects, simple.in_pipeline, simple.stdin_pipe,
                                  bool(argv) and globbed(argv[0], wrappers), simple.unsettled,
                                  simple.loop_names, simple.scope,
                                  unwrapped=simple.unwrapped or argv != simple.argv,
+                                 ancestry=around,
                                  own_env=tuple(env)),
                    env, wrappers)
             for inner_argv in find_exec_commands(argv):
@@ -3579,7 +3584,8 @@ def _expand(
                     inner_globbed = inner.globbed or bool(inner.argv) and globbed(
                         inner.argv[0], [])
                     yield (SimpleCommand(inner.argv, inner.redirects, globbed=inner_globbed,
-                                         scope=simple.scope, unwrapped=True),
+                                         scope=simple.scope, unwrapped=True,
+                                         ancestry=around),
                            {**env, **inner_env}, [*wrappers, "find -exec", *inner_wrappers])
             continue
         scope = next(_SCOPES)  # one child shell per command string
@@ -3593,10 +3599,12 @@ def _expand(
                     inner.globbed,
                     simple.unsettled or inner.unsettled,
                     inner.loop_names,
-                    scope,
+                    # a background pipeline inside the string keeps its own shell, under
+                    # this child (`sh -c 'export X=1 & wait; git status'`)
+                    inner.scope or scope,
                     len(wrappers),
                     inner.unwrapped,
-                    simple.scope,
+                    (*around, (scope, tuple(env)), *inner.ancestry),
                     tuple(env),
                     tuple(inner_env),
                 ),
@@ -3783,14 +3791,16 @@ def intents_from_command(command: str, *,
         if any(_may_name_scope_variable(name) for name in simple.loop_names):
             lost = lost or "for " + simple.loop_names[0]  # a loop sets it: not followed
         if simple.scope not in shells:
-            if simple.parent_scope not in shells:
-                shells[simple.parent_scope] = tuple(set(part) for part in shells[0])
-            shells[simple.scope] = tuple(set(part) for part in shells[simple.parent_scope])
-            # what the launcher was given (`X=1 sh -c '…'`) the child starts with, once:
-            # its own `unset X` takes it away for the programs after it
-            given = {k for k in simple.launch_env if not _infra_env(k)}
-            shells[simple.scope][0].update(given)
-            shells[simple.scope][2].update(given)
+            parent = 0
+            for scope, launch_env in simple.ancestry:
+                if scope not in shells:
+                    shells[scope] = tuple(set(part) for part in shells[parent])
+                    # what the launcher was given (`X=1 sh -c '…'`) the child starts
+                    # with, once: its own `unset X` takes it away for the programs after
+                    given = {k for k in launch_env if not _infra_env(k)}
+                    shells[scope][0].update(given)
+                    shells[scope][2].update(given)
+                parent = scope
         variables, functions, assigned = shells[simple.scope]
         own = {k: env[k] for k in simple.own_env if k in env} if simple.own_env else {}
         head = _basename(simple.argv[0]) if simple.argv else ""
