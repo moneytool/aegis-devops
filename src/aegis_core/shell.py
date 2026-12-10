@@ -311,7 +311,8 @@ def split_compound(command: str) -> list[SimpleCommand]:
     list_start = 0  # where the pipeline began
     # a group or reserved word anywhere, quoted or not (`"}"` reads as the word that ends
     # a group once the quoting is dropped): no background shell is told apart on the line
-    plain = _CONTROL_RE.search(_QUOTING_RE.sub("", command)) is None
+    # (read only when an `&` is met)
+    plain: bool | None = None
 
     def flush(pipeline: bool, background: bool = False) -> None:
         nonlocal argv, redirects, depth
@@ -357,6 +358,8 @@ def split_compound(command: str) -> list[SimpleCommand]:
         if tok in _SEPARATORS:
             is_pipe = tok in _PIPE_SEPARATORS
             flush(in_pipeline or is_pipe, tok == "&")
+            if tok == "&" and depth == 0 and plain is None:
+                plain = _CONTROL_RE.search(_QUOTING_RE.sub("", command)) is None
             if tok == "&" and depth == 0 and plain:
                 # the pipeline the `&` ends runs apart, in a shell of its own: what it
                 # exports or unsets stays there (`export X=1 & wait; git status`). Only
@@ -3770,12 +3773,11 @@ def intents_from_command(command: str, *,
     # holds the variables exported with a value
     shells: dict[int, tuple[set[str], ...]] = {0: (set(), set(), set())}
     frozen: set[int] = set()  # shells where a removal is no longer trusted
-    if _RUNS_APART_RE.search(_QUOTING_RE.sub("", command)):
-        # a background list (`unset X && true & git status` runs the whole list apart,
-        # and only its last command is marked), a coproc, or any if, loop, case or group
-        # (a quoted `"fi"` reads as the word that ends a body), anywhere on the line,
-        # quoted or not: no removal is trusted on it
-        frozen.add(0)
+    # a background list (`unset X && true & git status`: zsh runs all but its last part
+    # in the line's own shell), a coproc, or any if, loop, case or group (a quoted `"fi"`
+    # reads as the word that ends a body), anywhere on the line, quoted or not: no removal
+    # is trusted on it (read when the first removal is met)
+    runs_apart: bool | None = None
     lost: str | None = None  # a change that cannot be followed came first
     for simple, env, wrappers in _expand(command, 0):
         if any(_may_name_scope_variable(name) for name in simple.loop_names):
@@ -3790,8 +3792,13 @@ def intents_from_command(command: str, *,
             shells[simple.scope][0].update(given)
             shells[simple.scope][2].update(given)
         variables, functions, assigned = shells[simple.scope]
-        own = {k: env[k] for k in simple.own_env if k in env}
-        if exports_functions(simple.argv):
+        own = {k: env[k] for k in simple.own_env if k in env} if simple.own_env else {}
+        head = _basename(simple.argv[0]) if simple.argv else ""
+        # most commands are no declaration: the option words are read once, for those
+        flags = _declaration_flags(simple.argv)[0] if head in _DECLARATION_BUILTINS else None
+        if flags is None:
+            pass
+        elif any(w.startswith("-") and "f" in w[1:] for w in flags):  # exports_functions
             functions.update(exported_names(simple.argv))
         else:
             names = exported_names(simple.argv)
@@ -3813,19 +3820,19 @@ def intents_from_command(command: str, *,
             # or helm checks a name off the watched list against its allowlist
             variables.update(k for k in own if not _infra_env(k))
             assigned.update(k for k in own if not _infra_env(k))
-        if simple.argv and (_basename(simple.argv[0]) in ("readonly", "alias", "enable")
-                            or _basename(simple.argv[0]) in _DECLARATION_BUILTINS and any(
-                                w.startswith("-") and "r" in w[1:]
-                                for w in _declaration_flags(simple.argv)[0])):
+        if head in ("readonly", "alias", "enable") or flags and any(
+                w.startswith("-") and "r" in w[1:] for w in flags):
             # a readonly name cannot be unset, and an alias or `enable -n` may put
             # something else in a builtin's place (a function definition is rejected
             # earlier): no removal is trusted after one, in this shell or the line's own
             frozen.add(simple.scope)
-        if (len(wrappers) == simple.launch_wrappers and not simple.in_pipeline
+        if (head in ("unset", "export") and simple.argv[0] == head
+                and len(wrappers) == simple.launch_wrappers and not simple.in_pipeline
                 and not simple.unsettled and not own and not simple.redirects
                 and not simple.unwrapped
-                and simple.scope not in frozen and 0 not in frozen
-                and simple.argv and "/" not in simple.argv[0]):
+                and simple.scope not in frozen and 0 not in frozen):
+            if runs_apart is None:
+                runs_apart = _RUNS_APART_RE.search(_QUOTING_RE.sub("", command)) is not None
             # a literal `unset NAME` or `export -n NAME` that always
             # runs, in this shell: the name no longer reaches the programs after it. One
             # that may be skipped, may fail or runs apart leaves the name in place: after
@@ -3838,7 +3845,7 @@ def intents_from_command(command: str, *,
             # not in a child another shell runs (dash rejects it and the name stays). A
             # variable goes only when the line gave it a value (a shell's own readonly
             # variables, `export SHELLOPTS; unset SHELLOPTS`, cannot be unset)
-            gone, are_functions = unexported_names(simple.argv)
+            gone, are_functions = ([], False) if runs_apart else unexported_names(simple.argv)
             if simple.argv[0] == "export" and simple.scope and (
                     not simple.launch_wrappers
                     or wrappers[simple.launch_wrappers - 1] != "bash -c"):
