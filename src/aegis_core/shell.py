@@ -308,7 +308,10 @@ def split_compound(command: str) -> list[SimpleCommand]:
     conditional = False  # after `&&` / `||`
     depth = 0  # open if/while/until/for/select bodies and { … } groups
     loop_names: list[str] = []  # for/select names set before the next command
-    list_start = 0  # where the pipeline (or the group or body around it) began
+    list_start = 0  # where the pipeline began
+    # a group or reserved word anywhere, quoted or not (`"}"` reads as the word that ends
+    # a group once the quoting is dropped): no background shell is told apart on the line
+    plain = _CONTROL_RE.search(_QUOTING_RE.sub("", command)) is None
 
     def flush(pipeline: bool, background: bool = False) -> None:
         nonlocal argv, redirects, depth
@@ -354,13 +357,12 @@ def split_compound(command: str) -> list[SimpleCommand]:
         if tok in _SEPARATORS:
             is_pipe = tok in _PIPE_SEPARATORS
             flush(in_pipeline or is_pipe, tok == "&")
-            if tok == "&" and depth == 0:
-                # the pipeline, group or body the `&` ends runs apart, in a shell of its
-                # own: what it exports or unsets stays there (`export X=1 & wait; git
-                # status`). Only the last pipeline of an and/or list: zsh runs the ones
-                # before it in the line's own shell (`export X=1 && true &`). An `&` inside
-                # an open group or body is left alone: what came before it in there ran
-                # in the foreground
+            if tok == "&" and depth == 0 and plain:
+                # the pipeline the `&` ends runs apart, in a shell of its own: what it
+                # exports or unsets stays there (`export X=1 & wait; git status`). Only
+                # the last pipeline of an and/or list: zsh runs the ones before it in the
+                # line's own shell (`export X=1 && true &`). On a line with a group or a
+                # body the export stays with the line's own shell, which only asks more
                 scope = next(_SCOPES)
                 for k in range(list_start, len(commands)):
                     commands[k] = replace(commands[k], scope=scope)
@@ -3729,6 +3731,9 @@ def _env_change(argv: list[str], env: dict[str, str]) -> tuple[dict[str, str], b
 _RUNS_APART_RE = re.compile(
     r"(?<![&><|])&(?![&>])|[{}()]|\b(?:coproc|if|then|else|elif|fi|for|select|while|until|do"
     r"|done|case|esac|function|time)\b")
+_CONTROL_RE = re.compile(
+    r"[{}()]|\b(?:coproc|if|then|else|elif|fi|for|select|while|until|do|done|case|esac"
+    r"|function|time)\b")
 _QUOTING_RE = re.compile(r"\\\n|[\"'\\]")  # a line continuation joins a split word
 
 

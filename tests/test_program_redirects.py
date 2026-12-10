@@ -1335,8 +1335,6 @@ def test_round2_a_selector_is_allowed_only_where_its_flag_is(variable, flag, rul
     "export BUILD_LABEL=test & {cmd}",
     "true && export BUILD_LABEL=test & wait; {cmd}",
     "export BUILD_LABEL=test | cat & {cmd}",
-    "{{ export BUILD_LABEL=test; }} & {cmd}",
-    "if true; then export BUILD_LABEL=test; fi & {cmd}",
     "sh -c 'export BUILD_LABEL=test' & {cmd}",
     # removed inside the child, before the tool the child runs
     "export BUILD_LABEL=test; sh -c 'unset BUILD_LABEL; {cmd}'",
@@ -1438,6 +1436,9 @@ def test_a_removed_or_child_shell_export_keeps_the_verdict(tool, form):
     "{{ {{ export BUILD_LABEL=test; true & }}; wait; }}; {cmd}",
     "if true; then export BUILD_LABEL=test; true & wait; fi; {cmd}",
     "for i in 1; do export BUILD_LABEL=test; true & wait; done; {cmd}",
+    '{{ export BUILD_LABEL=test; "}}" & wait; }}; {cmd}',
+    'if true; then export BUILD_LABEL=test; "fi" & wait; fi; {cmd}',
+    "{{ export BUILD_LABEL=test; }} & {cmd}",
     "export BUILD_LABEL=test && true & wait; {cmd}",
     "export BUILD_LABEL=test || true & wait; {cmd}",
     "true; export BUILD_LABEL=test && true & wait; {cmd}",
