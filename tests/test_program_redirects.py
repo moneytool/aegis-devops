@@ -24,7 +24,7 @@ import pytest
 from aegis_core.cli import main
 from aegis_core.interceptor import AegisInterceptor
 from aegis_core.parser import from_argv, git_config_runs_program
-from aegis_core.shell import intents_from_command
+from aegis_core.shell import ShellRejected, intents_from_command
 from aegis_core.store import Constraint, ConstraintStore
 
 CONSTRAINTS = "data/constraints.example.yaml"
@@ -443,6 +443,46 @@ def test_a_server_dry_run_reads_what_lookup_reaches(command):
 
 
 @pytest.mark.parametrize("command", [
+    "helm install api ./chart -n prod",
+    "helm upgrade api ./chart -n prod",
+    "helm upgrade --install api ./chart -n prod",
+    "helm upgrade api ./chart -n prod --install --atomic --wait",
+    "helm install ./chart --generate-name -n prod",
+    # none and false run for real, and the last --dry-run decides
+    "helm install api ./chart -n prod --dry-run=none",
+    "helm upgrade api ./chart -n prod --dry-run=false",
+    "helm install api ./chart -n prod --dry-run=client --dry-run=none",
+])
+def test_a_real_install_or_upgrade_reads_what_lookup_reaches(command):
+    """A real install or upgrade renders with the live lookup too: the same read as a server
+    dry run, and the release change is real."""
+    intents = from_argv(shlex.split(command))
+    reads = [i for i in intents if i.provider == "kubernetes" and i.action == "get"]
+    assert len(reads) == 1
+    assert reads[0].resource == "*/*"
+    assert reads[0].params["helm_lookup"] is True
+    assert not reads[0].params.get("dry_run")
+    assert reads[0].metadata.get("all_namespaces") is True
+    assert not any(i.params.get("dry_run") for i in intents if i.provider == "helm")
+    assert _verdict([SECRET_READ], command) == "ESCALATE"
+    assert _verdict([_rule("configmap/*", ["get"], "kubernetes")], command) == "ESCALATE"
+    assert _verdict([_rule("*", ["get"], "kubernetes")], command) == "BLOCK"
+    assert _verdict([RELEASE_CREATE], command) == "BLOCK"
+    assert _verdict([], command) == "ALLOW"
+
+
+@pytest.mark.parametrize("command", [
+    "helm rollback api 1 -n prod", "helm uninstall api -n prod", "helm status api -n prod",
+    "helm get values api -n prod", "helm history api -n prod", "helm list -n prod",
+    "helm pull oci://r/chart",
+])
+def test_helm_commands_that_render_no_chart_read_nothing(command):
+    """rollback uses the stored release's manifest; the others render nothing."""
+    intents = from_argv(shlex.split(command))
+    assert not [i for i in intents if i.params.get("helm_lookup")]
+
+
+@pytest.mark.parametrize("command", [
     "helm install api ./chart -n prod --dry-run",
     "helm install api ./chart -n prod --dry-run=client",
     "helm install api ./chart -n prod --dry-run=server --dry-run=client",
@@ -854,3 +894,612 @@ def test_round3_escalates(capsys, command):
 def test_round3_keeps_its_verdict(capsys, command):
     code, verdicts, err = _check(capsys, command)
     assert verdicts == {"ALLOW"}, (code, verdicts, err)
+
+
+# --- environment allowlist for git, gh, kubectl and helm --------------------------------
+# A variable set on the checked line asks unless it is on the tool's allowlist or checked by
+# value. Other tools keep the named list.
+
+from aegis_core import shell as _shell  # noqa: E402
+
+TOOL_COMMANDS = {
+    "git": "git status",
+    "gh": "gh pr list",
+    "kubectl": "kubectl get pods -n dev",
+    "helm": "helm list -n dev",
+}
+# every way the parser sees a variable set for the command
+FORMS = [
+    "{var}=x {cmd}",
+    "env {var}=x {cmd}",
+    "env -- {var}=x {cmd}",
+    "sudo {var}=x {cmd}",
+    "{var}=x timeout 5 {cmd}",
+    "nice env {var}=x {cmd}",
+    "sh -c '{var}=x {cmd}'",
+    "export {var}=x; {cmd}",
+    "export {var}=x && {cmd}",
+    "export {var}; {cmd}",
+    "declare -x {var}=x; {cmd}",
+    "typeset -gx {var}=x; {cmd}",
+    "export -f {var}; {cmd}",
+    "true && export {var}=x; {cmd}",
+    "export A=1 {var}=x; {cmd}",
+]
+
+
+def _unknown(command: str) -> bool:
+    return any(i.params.get("unknown_target") for i in intents_from_command(command))
+
+
+@pytest.mark.parametrize("tool", sorted(TOOL_COMMANDS))
+@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize("var", ["AEGIS_TEST_UNKNOWN", "SSH_AUTH_SOCK"])
+def test_a_variable_off_the_allowlist_asks(tool, form, var):
+    command = form.format(var=var, cmd=TOOL_COMMANDS[tool])
+    assert _unknown(command), command
+    assert _verdict([], command) == "ESCALATE"
+
+
+@pytest.mark.parametrize("tool", sorted(TOOL_COMMANDS))
+@pytest.mark.parametrize("form", FORMS[:9] + ["declare -x {var}=x; {cmd}"])
+def test_a_watched_variable_off_the_allowlist_asks(tool, form):
+    """AWS_PROFILE picks a profile whose credential_process is a program. A watched name is
+    followed by value where it is set (an export where it may not reach the command, or of a
+    function, is refused as before)."""
+    command = form.format(var="AWS_PROFILE", cmd=TOOL_COMMANDS[tool])
+    assert _unknown(command), command
+
+
+@pytest.mark.parametrize("tool", sorted(TOOL_COMMANDS))
+@pytest.mark.parametrize("form", ["{var}=1 {cmd}", "env {var}=1 {cmd}",
+                                  "export {var}=1; {cmd}"])
+def test_the_bare_command_and_a_listed_name_keep_their_verdict(tool, form):
+    command = form.format(var="LC_ALL", cmd=TOOL_COMMANDS[tool])
+    assert not _unknown(TOOL_COMMANDS[tool])
+    assert not _unknown(command), command
+    assert _verdict([], command) == "ALLOW"
+
+
+# a value a name takes without being refused by the parser for other reasons
+_VALUES = {"GH_REPO": "o/r", "HELM_NAMESPACE": "dev", "KUBECONFIG": "/tmp/k",
+           "HELM_KUBECONTEXT": "dev", "HELM_DRIVER": "secret"}
+
+
+@pytest.mark.parametrize("tool, name", sorted(
+    (tool, name) for tool, (_provider, names) in _shell._ENV_ALLOWLIST.items()
+    for name in names))
+def test_each_allowlisted_name_keeps_its_verdict(tool, name):
+    command = f"{name}={_VALUES.get(name, '1')} {TOOL_COMMANDS[tool]}"
+    assert not _unknown(command), command
+    assert not _unknown(f"export {name}={_VALUES.get(name, '1')}; {TOOL_COMMANDS[tool]}")
+
+
+@pytest.mark.parametrize("command", [
+    "LC_MESSAGES=C git status", "LC_CTYPE=UTF-8 kubectl get pods -n dev",
+    "GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=/tmp/x git status",
+    "GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 LANG=C NO_COLOR=1 git fetch",
+    "GH_TOKEN=t GH_PROMPT_DISABLED=1 GH_PAGER=cat gh pr list",
+    "TERM=dumb PAGER=cat kubectl get pods -n dev", "KUBERC=off kubectl get pods -n dev",
+    "LESSOPEN=/tmp/x kubectl get pods -n dev", "LESSOPEN=/tmp/x helm list -n dev",
+])
+def test_patterns_and_value_checked_names_keep_their_verdict(command):
+    """LC_*, GIT_CONFIG_KEY_<n>/VALUE_<n> without a count, and the names checked by value or
+    only where a pager or editor can run, keep the verdict they had."""
+    assert not _unknown(command), command
+
+
+@pytest.mark.parametrize("command", [
+    # value-checked names: unchanged, a bad value asks and a harmless one does not
+    "GIT_PAGER=/tmp/x git log", "EDITOR=/tmp/x git commit", "GIT_EXEC_PATH=/tmp/x git status",
+    "GIT_CONFIG_GLOBAL=/tmp/c git status", "KUBE_EDITOR=/tmp/x kubectl edit deploy/w -n d",
+    "HELM_PLUGINS=/tmp/p helm list -n dev", "PATH=/usr/bin git status",
+    "HOME=/home/agent gh pr list", "XDG_CONFIG_HOME=/tmp/c git status",
+    "LESSOPEN=/tmp/x git log",
+    # left off the allowlist on purpose
+    "GIT_TRACE=/tmp/t git status", "GIT_SSL_NO_VERIFY=1 git fetch",
+    "GIT_ATTR_SOURCE=HEAD git diff", "HTTPS_PROXY=http://p git fetch",
+    "HELM_KUBEASUSER=admin helm list -n dev", "HELM_KUBETOKEN=t helm list -n dev",
+    "HELM_KUBEAPISERVER=https://h helm list -n dev",
+    "HELM_REGISTRY_CONFIG=/tmp/c helm list -n dev",
+    "HELM_REPOSITORY_CONFIG=/tmp/r helm list -n dev", "HELM_CONFIG_HOME=/tmp/c helm list -n dev",
+    "XDG_CONFIG_HOME=/tmp/c helm list -n dev", "KUBECACHEDIR=/tmp/c kubectl get pods -n dev",
+    "KUBECTL_ENABLE_CMD_SHADOW=true kubectl get pods -n dev",
+])
+def test_these_ask(command):
+    assert _unknown(command), command
+
+
+@pytest.mark.parametrize("command", [
+    "GIT_PAGER=cat git log", "GIT_PAGER= git log", "EDITOR=vim git commit",
+    "GIT_EXEC_PATH= git status", "GIT_CONFIG_GLOBAL=/dev/null git status",
+    "GIT_SSH_COMMAND=ssh git fetch", "GIT_ALLOW_PROTOCOL=https:ssh git fetch",
+    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=me git log",
+    "LESS=FRX git log", "KUBE_EDITOR=vim kubectl edit deploy/w -n d",
+    "KUBECTL_EXTERNAL_DIFF=diff kubectl get pods -n dev", "HELM_PLUGINS= helm list -n dev",
+])
+def test_harmless_values_of_checked_names_keep_their_verdict(command):
+    assert not _unknown(command), command
+
+
+@pytest.mark.parametrize("command", [
+    "AEGIS_TEST_UNKNOWN=1 terraform plan", "AEGIS_TEST_UNKNOWN=1 aws s3 ls s3://b",
+    "export AEGIS_TEST_UNKNOWN=1; aws s3 ls s3://b",
+    "AEGIS_TEST_UNKNOWN=1 flux get kustomizations -n dev",
+    "AEGIS_TEST_UNKNOWN=1 argocd app get x", "AEGIS_TEST_UNKNOWN=1 psql -c 'select 1'",
+    # a bare assignment, a loop and a removal set nothing a later program starts with
+    "for f in a b; do git add a; done", "env -u LANG git status",
+    "export -n AEGIS_TEST_UNKNOWN; git status", "export -p; git status",
+    "declare AEGIS_TEST_UNKNOWN=1; git status",
+])
+def test_other_tools_and_forms_that_export_nothing_keep_their_verdict(command):
+    assert not _unknown(command), command
+
+
+def test_exported_names_reads_the_declaration():
+    names = _shell.exported_names
+    assert names(["export", "A=1", "B", "C+=x", "D[1]=y"]) == ["A", "B", "C", "D"]
+    assert names(["declare", "-x", "A=1"]) == ["A"]
+    assert names(["declare", "A=1"]) == []
+    assert names(["export", "-n", "A"]) == []
+    assert names(["export", "PATH=/x", "KUBECONFIG=/k", "A=1"]) == ["A"]  # watched: by value
+    assert names(["echo", "A=1"]) == []
+
+
+@pytest.mark.parametrize("command", [
+    "export AEGIS_TEST_UNKNOWN=$X; git status",
+    "export AEGIS_TEST_UNKNOWN=\"$X\"; kubectl get pods -n dev",
+    "declare -x AEGIS_TEST_UNKNOWN=$X; helm list -n dev",
+    "for i in 1 2; do export AEGIS_TEST_UNKNOWN=$i; done; gh pr list",
+    # was allowed (test_hook's benign expansion list) before the allowlist
+    'kubectl get ns && export X="$HOME" && kubectl get pods -n dev',
+])
+def test_the_hook_keeps_an_export_it_cannot_read(tmp_path, monkeypatch, command):
+    """In a part the parser rejects (a computed value), the hook drops the assignment and
+    checks the rest; the exported name stays, so the tool after it still asks."""
+    from aegis_core import hook
+    from aegis_core.signing import load_key
+    from tests.test_hook import EXAMPLE_SIGNING_KEY_PATH, opt_in
+
+    monkeypatch.setenv("AEGIS_SIGNING_KEY", load_key(f"file:{EXAMPLE_SIGNING_KEY_PATH}").hex())
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    config = opt_in(tmp_path)
+    assert hook.decide(command, config).decision == "ask"
+    other = command.replace("git status", "echo hi").replace(
+        "kubectl get pods -n dev", "echo hi").replace("helm list -n dev", "echo hi").replace(
+        "gh pr list", "echo hi")
+    assert hook.decide(other, config).decision == "allow"
+
+
+# --- review round 1: hand-written expectations, independent of _ENV_ALLOWLIST ----------
+
+MUST_ASK = {
+    "git": ["GIT_COMMON_DIR", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "SSH_AUTH_SOCK", "AWS_PROFILE",
+            "GIT_SSL_NO_VERIFY", "GIT_TRACE", "GIT_ATTR_SOURCE", "HTTPS_PROXY", "TMPDIR",
+            "HELM_REGISTRY_CONFIG", "KUBECONFIG", "GH_HOST"],
+    "gh": ["GIT_COMMON_DIR", "SSH_AUTH_SOCK", "AWS_PROFILE", "GIT_SSL_NO_VERIFY",
+           "HELM_REGISTRY_CONFIG", "GH_CONFIG_DIR", "KUBECONFIG"],
+    "kubectl": ["SSH_AUTH_SOCK", "AWS_PROFILE", "HELM_REGISTRY_CONFIG", "GIT_SSL_NO_VERIFY",
+                "GIT_COMMON_DIR", "KUBECACHEDIR", "XDG_CONFIG_HOME", "HELM_NAMESPACE",
+                "GIT_DIR", "GH_TOKEN"],
+    "helm": ["SSH_AUTH_SOCK", "AWS_PROFILE", "HELM_REGISTRY_CONFIG", "HELM_CONFIG_HOME",
+             "HELM_REPOSITORY_CONFIG", "HELM_KUBEASUSER", "HELM_KUBETOKEN", "GIT_SSL_NO_VERIFY",
+             "GIT_COMMON_DIR", "XDG_CONFIG_HOME", "GIT_DIR"],
+}
+MUST_NOT_ASK = {
+    "git": ["LANG", "LC_ALL", "LC_MESSAGES", "TZ", "TERM", "NO_COLOR", "CI",
+            "GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS", "GIT_AUTHOR_NAME", "GIT_INDEX_VERSION",
+            "GIT_NO_REPLACE_OBJECTS", "GIT_CEILING_DIRECTORIES", "GIT_DIR", "GIT_WORK_TREE",
+            "GIT_NAMESPACE"],
+    "gh": ["LANG", "NO_COLOR", "GH_TOKEN", "GITHUB_TOKEN", "GH_PROMPT_DISABLED", "GH_HOST",
+           "GIT_TERMINAL_PROMPT", "GIT_DIR"],
+    "kubectl": ["LANG", "TERM", "KUBECONFIG", "KUBECTL_COMMAND_HEADERS", "PAGER"],
+    "helm": ["LANG", "KUBECONFIG", "HELM_NAMESPACE", "HELM_KUBECONTEXT", "HELM_DEBUG",
+             "HELM_MAX_HISTORY"],
+}
+_HAND_VALUES = {"HELM_NAMESPACE": "dev", "GH_REPO": "o/r"}
+
+
+@pytest.mark.parametrize("tool, name", [(t, n) for t, names in MUST_ASK.items() for n in names])
+def test_hand_written_names_that_ask(tool, name):
+    command = f"{name}={_HAND_VALUES.get(name, '/tmp/a')} {TOOL_COMMANDS[tool]}"
+    assert _unknown(command), command
+    assert _verdict([], command) == "ESCALATE"
+
+
+@pytest.mark.parametrize("tool, name",
+                         [(t, n) for t, names in MUST_NOT_ASK.items() for n in names])
+def test_hand_written_names_that_do_not_ask(tool, name):
+    command = f"{name}={_HAND_VALUES.get(name, '1')} {TOOL_COMMANDS[tool]}"
+    assert not _unknown(command), command
+    assert _verdict([], command) == "ALLOW"
+
+
+@pytest.mark.parametrize("tool", sorted(TOOL_COMMANDS))
+@pytest.mark.parametrize("form", [
+    "export -p SSH_AUTH_SOCK=/tmp/a; {cmd}",
+    "declare -px SSH_AUTH_SOCK=/tmp/a; {cmd}",
+    "typeset -px SSH_AUTH_SOCK=/tmp/a; {cmd}",
+    # an assignment in front of a special builtin stays set in POSIX sh
+    "SSH_AUTH_SOCK=/tmp/a export LANG=C; {cmd}",
+    "sh -c 'SSH_AUTH_SOCK=/tmp/a export LANG=C; {cmd}'",
+    "SSH_AUTH_SOCK=/tmp/a readonly Z=1; {cmd}",
+    "SSH_AUTH_SOCK=/tmp/a :; {cmd}",
+    "SSH_AUTH_SOCK=/tmp/a set -e; {cmd}",
+    "SSH_AUTH_SOCK=/tmp/a shift; {cmd}",
+    "SSH_AUTH_SOCK=/tmp/a times; {cmd}",
+])
+def test_round1_export_forms_ask(tool, form):
+    command = form.format(cmd=TOOL_COMMANDS[tool])
+    assert _unknown(command), command
+
+
+@pytest.mark.parametrize("tool", sorted(TOOL_COMMANDS))
+@pytest.mark.parametrize("form", [
+    "export -p; {cmd}", "declare -p; {cmd}", "export -n SSH_AUTH_SOCK; {cmd}",
+    "declare +x SSH_AUTH_SOCK; {cmd}", "LANG=C export LC_ALL=C; {cmd}",
+])
+def test_round1_forms_that_export_nothing_off_the_list(tool, form):
+    command = form.format(cmd=TOOL_COMMANDS[tool])
+    assert not _unknown(command), command
+
+
+@pytest.mark.parametrize("command", [
+    "SSH_AUTH_SOCK=/tmp/a export LANG=C; aws s3 ls s3://b",
+    "SSH_AUTH_SOCK=/tmp/a :; terraform plan",
+])
+def test_round1_special_builtin_prefix_leaves_other_tools_alone(command):
+    assert not _unknown(command), command
+
+
+# Each selector with an accepted flag, beside its flag form, and a rule the flag form trips.
+SELECTOR_PAIRS = [
+    ("KUBECONFIG=/tmp/k kubectl delete pod x -n d",
+     "kubectl --kubeconfig /tmp/k delete pod x -n d",
+     _rule("pod/*", ["delete"], "kubernetes", scope={"kubeconfig": "/tmp/k"})),
+    ("KUBECONFIG=/tmp/k helm uninstall api -n prod",
+     "helm uninstall api -n prod --kubeconfig /tmp/k",
+     _rule("release/*", ["delete"], "helm", scope={"kubeconfig": "/tmp/k"})),
+    ("HELM_NAMESPACE=prod helm uninstall api", "helm uninstall api -n prod",
+     _rule("release/*", ["delete"], "helm", scope={"namespace": "prod"})),
+    ("HELM_KUBECONTEXT=c helm uninstall api -n prod",
+     "helm uninstall api -n prod --kube-context c",
+     _rule("release/*", ["delete"], "helm", scope={"context": "c"})),
+    ("GIT_DIR=/tmp/x.git git push origin main", "git --git-dir=/tmp/x.git push origin main",
+     _rule("ref/main", ["push"], "git")),
+    ("GIT_WORK_TREE=/w git push origin main", "git --work-tree=/w push origin main",
+     _rule("ref/main", ["push"], "git")),
+    ("GIT_NAMESPACE=n git push origin main", "git --namespace=n push origin main",
+     _rule("ref/main", ["push"], "git")),
+    ("GH_HOST=h.example gh api user", "gh api --hostname h.example user",
+     _rule("api/*", ["read"], "github")),
+    ("GH_REPO=o/r gh pr merge 1", "gh pr merge 1 -R o/r", _rule("pr/*", ["merge"], "github")),
+]
+
+
+@pytest.mark.parametrize("variable, flag, rule", SELECTOR_PAIRS,
+                         ids=[p[0].split("=")[0] + "-" + p[1].split()[0] for p in SELECTOR_PAIRS])
+def test_a_selector_keeps_its_flags_verdict(variable, flag, rule):
+    assert _verdict([], flag) == "ALLOW"
+    assert _verdict([], variable) == _verdict([], flag)
+    assert _verdict([rule], flag) == "BLOCK"
+    assert _verdict([rule], variable) == _verdict([rule], flag)
+
+
+def test_gh_repo_stays_stricter_than_its_flag_under_a_repo_scope():
+    """gh's parser leaves ``repo`` unresolved without -R whatever GH_REPO says (as before
+    this change), so a rule scoped on the repository escalates where -R blocks."""
+    rule = _rule("pr/*", ["merge"], "github", scope={"repo": "o/r"})
+    assert _verdict([rule], "gh pr merge 1 -R o/r") == "BLOCK"
+    assert _verdict([rule], "GH_REPO=o/r gh pr merge 1") == "ESCALATE"
+
+
+@pytest.mark.parametrize("command", [
+    "SSH_AUTH_SOCK=/tmp/a . ./x.sh; git fetch", "SSH_AUTH_SOCK=/tmp/a source ./x.sh; git fetch",
+    "SSH_AUTH_SOCK=/tmp/a eval true; git fetch", "SSH_AUTH_SOCK=$X export LANG=C; git fetch",
+    "export -p SSH_AUTH_SOCK=$X; git fetch",
+])
+def test_the_hook_never_allows_a_prefix_or_export_it_cannot_read(tmp_path, monkeypatch,
+                                                                    command):
+    """``.``, ``source`` and ``eval`` are refused by the parser; a computed value is not
+    read. None of these reaches an allow."""
+    from aegis_core import hook
+    from aegis_core.signing import load_key
+    from tests.test_hook import EXAMPLE_SIGNING_KEY_PATH, opt_in
+
+    monkeypatch.setenv("AEGIS_SIGNING_KEY", load_key(f"file:{EXAMPLE_SIGNING_KEY_PATH}").hex())
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    assert hook.decide(command, opt_in(tmp_path)).decision != "allow"
+
+
+
+# --- review round 2 -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tool", sorted(TOOL_COMMANDS))
+@pytest.mark.parametrize("form", [
+    # bash reads options only up to the first operand or --: -n after it is an operand
+    "export SSH_AUTH_SOCK=/tmp/a -n; {cmd}",
+    "export -- SSH_AUTH_SOCK=/tmp/a -n; {cmd}",
+    "export -- -n SSH_AUTH_SOCK=/tmp/a; {cmd}",
+    "declare -x SSH_AUTH_SOCK=/tmp/a +x; {cmd}",
+    "typeset -x SSH_AUTH_SOCK=/tmp/a -n; {cmd}",
+    "declare -x -- SSH_AUTH_SOCK=/tmp/a; {cmd}",
+    "export -f SSH_AUTH_SOCK; {cmd}",
+])
+def test_round2_options_end_at_the_first_operand(tool, form):
+    """Never allowed: the export asks, or (typeset ... -n, read as a possible nameref by the
+    shell reader) the line is refused as before."""
+    command = form.format(cmd=TOOL_COMMANDS[tool])
+    try:
+        assert _unknown(command), command
+    except ShellRejected:
+        pass
+
+
+@pytest.mark.parametrize("tool", sorted(TOOL_COMMANDS))
+@pytest.mark.parametrize("form", [
+    "export -np; {cmd}", "export -pn SSH_AUTH_SOCK=/tmp/a; {cmd}",
+    "export -n SSH_AUTH_SOCK; {cmd}", "export -n -- SSH_AUTH_SOCK=/tmp/a; {cmd}",
+    "declare SSH_AUTH_SOCK=/tmp/a -x; {cmd}",
+])
+def test_round2_unexport_and_non_export_forms_stay_as_before(tool, form):
+    """-n before the operands un-exports; declare without -x before its operands exports
+    nothing (a trailing -x is an operand)."""
+    command = form.format(cmd=TOOL_COMMANDS[tool])
+    assert not _unknown(command), command
+
+
+@pytest.mark.parametrize("tool", ["git", "gh"])
+@pytest.mark.parametrize("name", ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                                  "GIT_INDEX_FILE", "GIT_REPLACE_REF_BASE"])
+def test_round2_git_names_with_an_indirect_path_ask(tool, name):
+    for command in (f"{name}=/tmp/x {TOOL_COMMANDS[tool]}",
+                    f"export {name}=/tmp/x; {TOOL_COMMANDS[tool]}"):
+        assert _unknown(command), command
+    assert _unknown(f"{name}=/tmp/x git rev-list --alternate-refs --all")
+
+
+@pytest.mark.parametrize("value", ["", "auto", "dark", "light", "notty", "ascii", "pink",
+                                   "dracula"])
+def test_round2_glamour_style_built_in_names_keep_their_verdict(value):
+    for command in (f"GLAMOUR_STYLE={value} gh pr list",
+                    f"export GLAMOUR_STYLE={value}; gh pr list"):
+        assert not _unknown(command), command
+
+
+@pytest.mark.parametrize("value", ["/tmp/style.json", "./s.json", "dark.json", "Dark",
+                                   "dark ", "~/s.json", "https://h/s.json"])
+def test_round2_glamour_style_other_values_ask(value):
+    for command in (f"GLAMOUR_STYLE={shlex.quote(value)} gh pr list",
+                    f"export GLAMOUR_STYLE={shlex.quote(value)}; gh pr list"):
+        assert _unknown(command), command
+
+
+@pytest.mark.parametrize("tool", ["git", "kubectl", "helm"])
+def test_round2_glamour_style_asks_for_the_tools_that_do_not_read_it(tool):
+    assert _unknown(f"GLAMOUR_STYLE=dark {TOOL_COMMANDS[tool]}")
+
+
+@pytest.mark.parametrize("variable, flag, rule", [
+    ("GH_REPO=o/r gh pr merge 1", "gh pr merge 1 -R o/r",
+     _rule("pr/*", ["merge"], "github", scope={"repo": "o/r"})),
+    ("HELM_NAMESPACE=prod helm uninstall api", "helm uninstall api -n prod",
+     _rule("release/*", ["delete"], "helm", scope={"namespace": "prod"})),
+    ("KUBECONFIG=/tmp/k kubectl delete pod x -n d",
+     "kubectl --kubeconfig /tmp/k delete pod x -n d",
+     _rule("pod/*", ["delete"], "kubernetes", scope={"kubeconfig": "/tmp/k"})),
+    ("GIT_DIR=/tmp/x.git git push origin main", "git --git-dir=/tmp/x.git push origin main",
+     _rule("ref/main", ["push"], "git")),
+])
+def test_round2_a_selector_is_allowed_only_where_its_flag_is(variable, flag, rule):
+    """The variable never gets ALLOW where the flag form does not. It is not always the same
+    verdict: GH_REPO leaves ``repo`` unresolved, so a rule scoped on it asks where -R
+    blocks."""
+    other = _rule(rule.resource_pattern, sorted(rule.actions), rule.provider, cid="other",
+                  scope={k: "elsewhere" for k in rule.scope})
+    for rules in ([], [rule], [other], [_rule("*", ["*"], rule.provider, cid="all")]):
+        if _verdict(rules, flag) != "ALLOW":
+            assert _verdict(rules, variable) != "ALLOW", rules
+
+
+# -- an export reaches the programs of its own shell, until it is removed (PR 88 review)
+@pytest.mark.parametrize("tool", sorted(TOOL_COMMANDS))
+@pytest.mark.parametrize("form", [
+    # removed for certain before the tool runs
+    "export BUILD_LABEL=test; unset BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; unset -v BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; unset OTHER BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; export -n BUILD_LABEL; {cmd}",
+    "bash -c 'export BUILD_LABEL=test; export -n BUILD_LABEL; {cmd}'",
+    "declare -x BUILD_LABEL=test; unset BUILD_LABEL; {cmd}",
+    "export -f build_label; unset -f build_label; {cmd}",
+    "export -f build_label; export -nf build_label; {cmd}",
+    "BUILD_LABEL=test :; unset BUILD_LABEL; {cmd}",
+    # exported in a child shell: the line's own shell never has it
+    "sh -c 'export BUILD_LABEL=test'; {cmd}",
+    "bash -c 'export BUILD_LABEL=test; echo hi'; {cmd}",
+    "sh -c 'BUILD_LABEL=test :'; {cmd}",
+    "sh -c 'export BUILD_LABEL=test'; sh -c '{cmd}'",
+    "sudo sh -c 'export BUILD_LABEL=test'; {cmd}",
+    # second maintainer recheck: the launcher gives the child a variable once and the child
+    # removes it; an export in a background list stays in that list
+    "BUILD_LABEL=test sh -c 'unset BUILD_LABEL; {cmd}'",
+    "env BUILD_LABEL=test sh -c 'unset BUILD_LABEL; {cmd}'",
+    "BUILD_LABEL=test bash -c 'export -n BUILD_LABEL; {cmd}'",
+    "BUILD_LABEL=test sh -c 'unset BUILD_LABEL; set -e; {cmd}'",
+    "BUILD_LABEL=test sh -c 'unset BUILD_LABEL'; {cmd}",
+    "export BUILD_LABEL=test & wait; {cmd}",
+    "export BUILD_LABEL=test & {cmd}",
+    "true && export BUILD_LABEL=test & wait; {cmd}",
+    "export BUILD_LABEL=test | cat & {cmd}",
+    "sh -c 'export BUILD_LABEL=test' & {cmd}",
+    # third maintainer recheck: the same background export inside a child shell
+    "sh -c 'export BUILD_LABEL=test & wait; {cmd}'",
+    "bash -c 'export BUILD_LABEL=test & {cmd}'",
+    "sudo sh -c 'export BUILD_LABEL=test & wait; {cmd}'",
+    "sh -c 'true && export BUILD_LABEL=test & wait; {cmd}'",
+    "sh -c 'export BUILD_LABEL=test | cat & {cmd}'",
+    "sh -c 'export BUILD_LABEL=test & wait'; {cmd}",
+    "true & sh -c 'export BUILD_LABEL=test & wait; {cmd}'",
+    # removed inside the child, before the tool the child runs
+    "export BUILD_LABEL=test; sh -c 'unset BUILD_LABEL; {cmd}'",
+    "sh -c 'export BUILD_LABEL=test; unset BUILD_LABEL; {cmd}'",
+])
+def test_a_removed_or_child_shell_export_keeps_the_verdict(tool, form):
+    command = form.format(cmd=TOOL_COMMANDS[tool])
+    assert not _unknown(command), command
+
+
+@pytest.mark.parametrize("tool", sorted(TOOL_COMMANDS))
+@pytest.mark.parametrize("form", [
+    # the tool runs before the removal, or inside the child that exported
+    "export BUILD_LABEL=test; {cmd}; unset BUILD_LABEL",
+    "export BUILD_LABEL=test; {cmd}; export -n BUILD_LABEL",
+    "sh -c 'export BUILD_LABEL=test; {cmd}'",
+    "sh -c 'export BUILD_LABEL=test; {cmd}; unset BUILD_LABEL'",
+    "sh -c 'export BUILD_LABEL=test'; sh -c 'export BUILD_LABEL=test; {cmd}'",
+    # a child starts with what the line exported, and its removal stays in the child
+    "export BUILD_LABEL=test; sh -c '{cmd}'",
+    "export BUILD_LABEL=test; sh -c 'unset BUILD_LABEL'; {cmd}",
+    "export BUILD_LABEL=test; sh -c 'unset BUILD_LABEL; echo hi'; sh -c '{cmd}'",
+    # a removal that may not run, runs apart, or is not this shell's builtin
+    "export BUILD_LABEL=test; true && unset BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; false || unset BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; unset BUILD_LABEL & {cmd}",
+    "export BUILD_LABEL=test; unset BUILD_LABEL | cat; {cmd}",
+    "export BUILD_LABEL=test; if true; then unset BUILD_LABEL; fi; {cmd}",
+    "export BUILD_LABEL=test; env unset BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; sh -c 'true && unset BUILD_LABEL; {cmd}'",
+    # a removal of something else
+    "export BUILD_LABEL=test; unset OTHER; {cmd}",
+    "export BUILD_LABEL=test; unset BUILD_LABEL=x; {cmd}",
+    "export BUILD_LABEL=test; unset -f BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; unset -n BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; export -nf BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; declare -g +x BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; export -p -n; {cmd}",
+    # a removal that fails or is undone (review of the fix): readonly, an assignment in
+    # front (bash restores the exported value), a failed redirection, a program by path
+    "export BUILD_LABEL=test; readonly BUILD_LABEL; unset BUILD_LABEL; {cmd}",
+    "readonly BUILD_LABEL=test; export BUILD_LABEL; unset BUILD_LABEL; {cmd}",
+    "declare -rx BUILD_LABEL=test; unset BUILD_LABEL; {cmd}",
+    "export -r BUILD_LABEL=test; unset BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; readonly OTHER; unset BUILD_LABEL; {cmd}",
+    "readonly BUILD_LABEL; sh -c 'export BUILD_LABEL=test; unset BUILD_LABEL; {cmd}'",
+    "export BUILD_LABEL=test; BUILD_LABEL=other unset BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; BUILD_LABEL=other export -n BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; BUILD_LABEL=other declare +x BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; OTHER=1 unset BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; unset BUILD_LABEL </dev/null/nope; {cmd}",
+    "export BUILD_LABEL=test; unset BUILD_LABEL >/nonexistent/x; {cmd}",
+    "export BUILD_LABEL=test; /does/not/exist/unset BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; ./unset BUILD_LABEL; {cmd}",
+    "alias unset=:; export BUILD_LABEL=test; unset BUILD_LABEL; {cmd}",
+    # round 2: a background list runs whole apart, a coproc too, a function operand
+    # with a value fails
+    "export BUILD_LABEL=test; unset BUILD_LABEL && true & {cmd}",
+    "export BUILD_LABEL=test; unset BUILD_LABEL || true & {cmd}",
+    "export BUILD_LABEL=test; coproc unset BUILD_LABEL; {cmd}",
+    "export -f build_label; export -nf build_label=foo; {cmd}",
+    "export -f build_label; unset -f build_label=foo; {cmd}",
+    "sh -c 'export BUILD_LABEL=test; unset BUILD_LABEL && true & {cmd}'",
+    # round 3: a word passed over in front however it is spelt, and an assigning
+    # removal (exported again under set -a)
+    'export BUILD_LABEL=test; co"proc" unset BUILD_LABEL; {cmd}',
+    "export BUILD_LABEL=test; ! unset BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; {{ unset BUILD_LABEL; }}; {cmd}",
+    "export BUILD_LABEL=test; command unset BUILD_LABEL; {cmd}",
+    "set -a; export BUILD_LABEL=test; declare +x BUILD_LABEL=other; {cmd}",
+    "set -a; export BUILD_LABEL=test; typeset +x BUILD_LABEL=other; {cmd}",
+    "set -a; export BUILD_LABEL=test; export -n BUILD_LABEL=other; {cmd}",
+    "export BUILD_LABEL=test; export -n BUILD_LABEL=other; {cmd}",
+    # round 5: a shell's own readonly variables, a name the line gave no value, and
+    # removals a POSIX sh does not have
+    "bash -c 'export SHELLOPTS; unset SHELLOPTS; {cmd}'",
+    "export SHELLOPTS=x; unset SHELLOPTS; {cmd}",
+    "export UID=1 EUID=1 PPID=1; unset UID EUID PPID; {cmd}",
+    "export BUILD_LABEL; unset BUILD_LABEL; {cmd}",
+    "dash -c 'export BUILD_LABEL=test; declare +x BUILD_LABEL; {cmd}'",
+    "export BUILD_LABEL=test; declare +x BUILD_LABEL; {cmd}",
+    "export BUILD_LABEL=test; typeset +x BUILD_LABEL; {cmd}",
+    "sh -c 'export BUILD_LABEL=test; export -n BUILD_LABEL; {cmd}'",
+    "dash -c 'export BUILD_LABEL=test; export -n BUILD_LABEL; {cmd}'",
+    # second maintainer recheck: the launcher's variable still reaches the tool, and a
+    # background list's export reaches the tools of that list
+    "BUILD_LABEL=test sh -c '{cmd}'",
+    "BUILD_LABEL=test sh -c '{cmd}; unset BUILD_LABEL'",
+    "BUILD_LABEL=test sh -c 'unset OTHER; {cmd}'",
+    "BUILD_LABEL=test sh -c 'true && unset BUILD_LABEL; {cmd}'",
+    "BUILD_LABEL=test sh -c 'unset BUILD_LABEL; BUILD_LABEL=2 {cmd}'",
+    "BUILD_LABEL=test sh -c 'BUILD_LABEL=2 true; {cmd}'",
+    "BUILD_LABEL=test sh -c 'unset BUILD_LABEL >/dev/null; {cmd}'",
+    "BUILD_LABEL=test sh -c 'export -n BUILD_LABEL; {cmd}'",
+    "SHELLOPTS=x bash -c 'unset SHELLOPTS; {cmd}'",
+    # review: an & inside a group or body leaves what ran before it in the foreground,
+    # and zsh runs all but the last pipeline of a background list in the line's own shell
+    "{{ export BUILD_LABEL=test; true & wait; }}; {cmd}",
+    "{{ {{ export BUILD_LABEL=test; true & }}; wait; }}; {cmd}",
+    "if true; then export BUILD_LABEL=test; true & wait; fi; {cmd}",
+    "for i in 1; do export BUILD_LABEL=test; true & wait; done; {cmd}",
+    '{{ export BUILD_LABEL=test; "}}" & wait; }}; {cmd}',
+    'if true; then export BUILD_LABEL=test; "fi" & wait; fi; {cmd}',
+    "{{ export BUILD_LABEL=test; }} & {cmd}",
+    "export BUILD_LABEL=test && true & wait; {cmd}",
+    "export BUILD_LABEL=test || true & wait; {cmd}",
+    "true; export BUILD_LABEL=test && true & wait; {cmd}",
+    "export BUILD_LABEL=test && {cmd} &",
+    "export BUILD_LABEL=test && sh -c '{cmd}' &",
+    "{{ export BUILD_LABEL=test; {cmd}; }} &",
+    "export BUILD_LABEL=test; true & {cmd}",
+    "export BUILD_LABEL=test; {cmd} &",
+    "export BUILD_LABEL=test; sh -c '{cmd}' &",
+    # the same inside a child shell: what the child or its launcher holds still reaches
+    # the tool, in the child's foreground and in its background pipeline
+    "sh -c 'export BUILD_LABEL=test; true & wait; {cmd}'",
+    "sh -c 'export BUILD_LABEL=test; {cmd} & wait'",
+    "sh -c 'export BUILD_LABEL=test && {cmd} &'",
+    "sh -c 'export BUILD_LABEL=test && true & wait; {cmd}'",
+    "sh -c 'export BUILD_LABEL=test & wait; export BUILD_LABEL=again; {cmd}'",
+    "BUILD_LABEL=test sh -c 'true & wait; {cmd}'",
+    "BUILD_LABEL=test sh -c '{cmd} & wait'",
+    "export BUILD_LABEL=test; sh -c 'true & {cmd}'",
+    "export BUILD_LABEL=test; sh -c '{cmd} &'",
+    # round 6: a reserved word split over a line continuation
+    'export BUILD_LABEL=test; i\\\nf false; th\\\nen "f\\\ni"; unset BUILD_LABEL; f\\\ni; {cmd}',
+    # round 4: a quoted word that ends a body, and a plain name next to an assigning one
+    'export BUILD_LABEL=test; if false; then "fi"; unset BUILD_LABEL; fi; {cmd}',
+    'export BUILD_LABEL=test; if false; then f"i"; unset BUILD_LABEL; fi; {cmd}',
+    'export BUILD_LABEL=test; {{ false && "}}"; unset BUILD_LABEL; }}; {cmd}',
+    "set -a; export BUILD_LABEL=test; declare +x BUILD_LABEL BUILD_LABEL=other; {cmd}",
+    "set -a; export BUILD_LABEL=test; typeset +x BUILD_LABEL BUILD_LABEL=other; {cmd}",
+    "export BUILD_LABEL=test; export -n BUILD_LABEL BUILD_LABEL=other; {cmd}",
+    "export BUILD_LABEL=test; enable -n unset; unset BUILD_LABEL; {cmd}",
+    # a function of that name stays exported when the variable goes
+    "export -f build_label; unset build_label; {cmd}",
+    "export -f build_label; export -n build_label; {cmd}",
+    # exported again after the removal
+    "export BUILD_LABEL=test; unset BUILD_LABEL; export BUILD_LABEL=again; {cmd}",
+])
+def test_an_export_that_still_reaches_the_tool_asks(tool, form):
+    command = form.format(cmd=TOOL_COMMANDS[tool])
+    assert _unknown(command), command
+    assert _verdict([], command) == "ESCALATE"
+
+
+def test_unexported_names_reads_the_removal():
+    gone = _shell.unexported_names
+    assert gone(["unset", "A", "B"]) == (["A", "B"], False)
+    assert gone(["unset", "-v", "A"]) == (["A"], False)
+    assert gone(["unset", "-f", "A"]) == (["A"], True)
+    assert gone(["unset", "-n", "A"]) == ([], False)
+    assert gone(["unset", "A=1", "$N", "B[0]", "C"]) == ([], False)
+    assert gone(["export", "-n", "A", "B=2"]) == ([], False)
+    assert gone(["export", "-nf", "A"]) == (["A"], True)
+    assert gone(["export", "-nf", "A=x", "B"]) == ([], True)
+    assert gone(["export", "A"]) == ([], False)
+    assert gone(["declare", "+x", "A"]) == ([], False)
+    assert gone(["/bin/unset", "A"]) == ([], False)
+    assert gone(["echo", "unset", "A"]) == ([], False)

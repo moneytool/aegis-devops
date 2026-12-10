@@ -43,10 +43,11 @@ launchers that were stripped are listed in ``metadata["wrappers"]``.
 """
 
 import functools
+import itertools
 import re
 import shlex
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -87,6 +88,23 @@ class SimpleCommand:
     unsettled: bool = False
     # the for/select loop variables set just before this command (the loop's body)
     loop_names: tuple[str, ...] = ()
+    # the child shell this command runs in: 0 for the line's own shell, else a number
+    # shared by the commands of one `sh -c STRING` (watch, script -c, mise exec -c); what
+    # such a command exports or unsets stays in that child
+    scope: int = 0
+    # how many of the wrappers launched that child (the rest are the command's own)
+    launch_wrappers: int = 0
+    # the words as written were more than the command itself: a launcher, an assignment,
+    # `!`, `{`, a reserved word or `coproc` stood in front and was passed over
+    unwrapped: bool = False
+    # the shells this command runs inside, outermost first and ending with `scope`: each
+    # with the variables its launcher was given (none for a background pipeline, which
+    # starts as a copy of the shell around it). Empty in the line's own shell
+    ancestry: tuple[tuple[int, tuple[str, ...]], ...] = ()
+    # the variables the child's launcher was given (`X=1 sh -c '…'`): the child starts
+    # with them once; and the ones written in front of this command itself
+    launch_env: tuple[str, ...] = ()
+    own_env: tuple[str, ...] = ()
 
 
 # --- tokenising --------------------------------------------------------------
@@ -110,6 +128,9 @@ SHELL_OPTIONS_END = frozenset({"--", "-"})
 _LEADING_RESERVED = frozenset({"if", "then", "else", "elif", "do", "while", "until"})
 _CLOSING_RESERVED = frozenset({"fi", "done", "esac"})
 _HEADER_RESERVED = frozenset({"for", "select"})
+
+
+_SCOPES = itertools.count(1)  # names for child shells (SimpleCommand.scope)
 
 
 def _strip_reserved(argv: list[str]) -> list[str]:
@@ -289,6 +310,11 @@ def split_compound(command: str) -> list[SimpleCommand]:
     conditional = False  # after `&&` / `||`
     depth = 0  # open if/while/until/for/select bodies and { … } groups
     loop_names: list[str] = []  # for/select names set before the next command
+    list_start = 0  # where the pipeline began
+    # a group or reserved word anywhere, quoted or not (`"}"` reads as the word that ends
+    # a group once the quoting is dropped): no background shell is told apart on the line
+    # (read only when an `&` is met)
+    plain: bool | None = None
 
     def flush(pipeline: bool, background: bool = False) -> None:
         nonlocal argv, redirects, depth
@@ -306,12 +332,14 @@ def split_compound(command: str) -> list[SimpleCommand]:
         nested = depth > 0 or opening
         if opening and k + 1 < len(argv):
             loop_names.append(argv[k + 1])  # for/select NAME sets NAME (exported if it was)
+        written = len(argv)
         argv = _strip_reserved(argv)
         if argv:
             _check_builtin(argv)
             commands.append(SimpleCommand(argv, redirects, pipeline, in_pipeline,
                                           unsettled=background or conditional or nested,
-                                          loop_names=tuple(loop_names)))
+                                          loop_names=tuple(loop_names),
+                                          unwrapped=len(argv) != written))
             loop_names.clear()
         depth = max(depth + opening - closing, 0)
         argv, redirects = [], []
@@ -332,6 +360,19 @@ def split_compound(command: str) -> list[SimpleCommand]:
         if tok in _SEPARATORS:
             is_pipe = tok in _PIPE_SEPARATORS
             flush(in_pipeline or is_pipe, tok == "&")
+            if tok == "&" and depth == 0 and plain is None:
+                plain = _CONTROL_RE.search(_QUOTING_RE.sub("", command)) is None
+            if tok == "&" and depth == 0 and plain:
+                # the pipeline the `&` ends runs apart, in a shell of its own: what it
+                # exports or unsets stays there (`export X=1 & wait; git status`). Only
+                # the last pipeline of an and/or list: zsh runs the ones before it in the
+                # line's own shell (`export X=1 && true &`). On a line with a group or a
+                # body the export stays with the line's own shell, which only asks more
+                scope = next(_SCOPES)
+                for k in range(list_start, len(commands)):
+                    commands[k] = replace(commands[k], scope=scope)
+            if depth == 0 and not is_pipe:
+                list_start = len(commands)
             in_pipeline = is_pipe
             conditional = tok in ("&&", "||") or (conditional and is_pipe)
             continue
@@ -3061,8 +3102,10 @@ _ENV_EXTRA_FLAGS = {"argocd": ("ARGOCD_OPTS",), "kubernetes": ("KUBERC",)}
 
 # Variables whose value is a program the tool runs, a directory of programs or hooks, or a
 # configuration that can name one, with the HARMLESS_PROGRAMS category (parser.py) whose
-# values run nothing a caller chose. A list by name, and not exhaustive: a hardened
-# deployment runs the agent with a fixed environment (docs/constraints.md).
+# values run nothing a caller chose. For git, gh, kubectl and helm any other name set on the
+# line asks too (_ENV_ALLOWLIST below); for other tools this is a list by name, and not
+# exhaustive: a hardened deployment runs the agent with a fixed environment
+# (docs/constraints.md).
 #
 # Every tool: the loader and the interpreters and libraries a tool or its helpers start
 # (ld.so(8): LD_PRELOAD, LD_LIBRARY_PATH, LD_AUDIT; dyld: DYLD_INSERT_LIBRARIES and the
@@ -3124,7 +3167,7 @@ _PROGRAM_ENV = {
     "git": _GIT_PROGRAM_ENV,
     "github": {**_GIT_PROGRAM_ENV, "GH_BROWSER": "browser", "BROWSER": "browser",
                "GH_PAGER": "pager", "GH_EDITOR": "editor", "GH_CONFIG_DIR": "program",
-               "GH_PATH": "program"},
+               "GH_PATH": "program", "GLAMOUR_STYLE": "glamour_style"},
     "kubernetes": {**_LOADER_ENV, "KUBECTL_EXTERNAL_DIFF": "diff", "KUBE_EDITOR": "editor",
                    "EDITOR": "editor"},
     "helm": {**_LOADER_ENV, "HELM_PLUGINS": "program", "HELM_DATA_HOME": "program",
@@ -3140,6 +3183,225 @@ _PROGRAM_ENV_NAMES = frozenset(
     for name in table if not name.startswith(("GIT_", "GH_", "KUBE", "HELM_")))
 # Editors that run nothing: with one of these chosen, no editor companion matters.
 _NOOP_EDITORS = frozenset({"true", ":"})
+
+# git, gh, kubectl and helm: a variable set on the checked line asks unless the tables above
+# check it by value (_PROGRAM_ENV, the companions, GIT_ALLOW_PROTOCOL, GIT_CONFIG_COUNT,
+# KUBERC) or it is on this allowlist. The allowlist has two groups. Inert names load or run
+# nothing and move no credentials. Selectors with an accepted flag do exactly what a
+# command-line flag does that the gate already accepts and records, so the variable is
+# allowed only where the flag form is (under a rule scoped on what the flag names it can
+# ask where the flag form decides); they are not inert (a kubeconfig can name an exec plugin, a git
+# directory brings its own configuration and hooks, a host receives the token), and the flag
+# and the variable share that documented gap. A missing name costs an escalation, never an
+# allow. Other tools keep the named list above.
+#
+# Every one of the four: the locale and message language (gettext and the C library read
+# data files with them; GCONV_PATH, which loads code, asks), the time zone, the terminal
+# type and size, colour switches, CI, and the user name git puts in an identity.
+_INERT_PROCESS_ENV = frozenset({
+    "LANG", "LANGUAGE", "LC_ALL", "TZ", "TERM", "COLORTERM", "COLUMNS", "LINES", "NO_COLOR",
+    "CLICOLOR", "CLICOLOR_FORCE", "FORCE_COLOR", "CI", "USER", "LOGNAME",
+})
+_INERT_ENV_PATTERN = re.compile(r"LC_[A-Z_]+")
+# git 2.52 git(1) ENVIRONMENT VARIABLES, inert: the index format version git writes,
+# GIT_CEILING_DIRECTORIES (it can only stop the upward search for a repository earlier), the
+# hash and ref format of a new repository; identity and dates; the diff, merge and pathspec
+# switches; progress, locks, prompts and advice; the reflog message; turning replace refs
+# off; the user agent and low-speed limits sent over HTTP. GIT_SSH_VARIANT only picks one of
+# git's fixed argument styles for the ssh program the line or the configuration already
+# names. GIT_CONFIG_NOSYSTEM drops a file whose settings every other file overrides, leaving
+# git's defaults. GIT_LFS_SKIP_SMUDGE makes the git-lfs filter download less.
+# GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n> are read only through GIT_CONFIG_COUNT, which
+# is checked. Left out, so they ask: GIT_TRACE* and GIT_CURL_VERBOSE (a path value writes a
+# file), GIT_SSL_* (certificates, TLS checks), GIT_ATTR_SOURCE and GIT_ATTR_NOSYSTEM
+# (attributes pick filter and diff drivers), GIT_PROTOCOL_FROM_USER, the proxies,
+# GIT_REDIRECT_*, GIT_COMMON_DIR (the common directory holds the repository's config and
+# hooks, and no flag names it), GIT_DISCOVERY_ACROSS_FILESYSTEM (lets git find, and read the
+# config of, a repository past a filesystem boundary it would stop at), GIT_OBJECT_DIRECTORY
+# and GIT_ALTERNATE_OBJECT_DIRECTORIES (an alternate is a repository: rev-list
+# --alternate-refs runs git --git-dir=<alternate> for-each-ref, which reads its config, and
+# an object directory reaches one through info/alternates), GIT_INDEX_FILE (another index
+# can mark a work tree directory as a submodule, which status and diff then enter, reading
+# its config) and GIT_REPLACE_REF_BASE (picks other replacement objects, so git sees other
+# trees, with their attributes and .gitmodules).
+_GIT_INERT_ENV = frozenset({
+    "GIT_INDEX_VERSION", "GIT_CEILING_DIRECTORIES", "GIT_DEFAULT_HASH",
+    "GIT_DEFAULT_REF_FORMAT", "GIT_CONFIG_NOSYSTEM",
+    "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE", "EMAIL",
+    "GIT_DIFF_OPTS", "GIT_DIFF_PATH_COUNTER", "GIT_DIFF_PATH_TOTAL", "GIT_MERGE_VERBOSITY",
+    "GIT_MERGE_AUTOEDIT", "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
+    "GIT_TERMINAL_PROMPT", "GIT_FLUSH", "GIT_PROGRESS_DELAY", "GIT_ADVICE",
+    "GIT_OPTIONAL_LOCKS", "GIT_REFLOG_ACTION", "GIT_REF_PARANOIA", "GIT_NO_REPLACE_OBJECTS",
+    "GIT_NO_LAZY_FETCH", "GIT_PRINT_SHA1_ELLIPSIS",
+    "GIT_HTTP_USER_AGENT", "GIT_HTTP_LOW_SPEED_LIMIT", "GIT_HTTP_LOW_SPEED_TIME",
+    "GIT_SSH_VARIANT", "GIT_LFS_SKIP_SMUDGE",
+})
+_GIT_INERT_ENV_PATTERN = re.compile(r"GIT_CONFIG_(?:KEY|VALUE)_[0-9]+")
+# git and gh, selectors with an accepted flag: GIT_DIR (git --git-dir), GIT_WORK_TREE
+# (--work-tree), GIT_NAMESPACE (--namespace). Not inert: the git directory brings its own
+# configuration (core.fsmonitor, hooks), as --git-dir does.
+_GIT_FLAG_ENV = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_NAMESPACE"})
+# gh (`gh help environment`), inert: the token (an identity, which runs nothing), debug
+# output, prompts, spinner, update notices, accessibility, colours and the markdown width and
+# style names (GLAMOUR_STYLE is checked by value in _PROGRAM_ENV: a path names a JSON
+# style file). gh runs git, so git's lists apply too.
+_GH_INERT_ENV = frozenset({
+    "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_DEBUG",
+    "DEBUG", "GH_FORCE_TTY", "GH_PROMPT_DISABLED", "GH_SPINNER_DISABLED",
+    "GH_NO_UPDATE_NOTIFIER", "GH_NO_EXTENSION_UPDATE_NOTIFIER", "GH_ACCESSIBLE_PROMPTER",
+    "GH_ACCESSIBLE_COLORS", "GH_COLOR_LABELS", "GH_MDWIDTH",
+})
+# gh, selectors with an accepted flag: GH_HOST (gh api --hostname, the host part of -R) and
+# GH_REPO (-R/--repo). Not inert: gh sends the enterprise token to that host.
+_GH_FLAG_ENV = frozenset({"GH_HOST", "GH_REPO"})
+# kubectl, inert: whether it sends command headers, and the pager and VISUAL, which kubectl
+# never runs (its editor is KUBE_EDITOR, then EDITOR).
+_KUBECTL_INERT_ENV = frozenset({"KUBECTL_COMMAND_HEADERS", "PAGER", "VISUAL"})
+# kubectl and helm, selector with an accepted flag: KUBECONFIG (--kubeconfig), recorded for
+# policy as the flag is. Not inert: a kubeconfig can name an exec plugin and another cluster.
+_KUBECTL_FLAG_ENV = frozenset({"KUBECONFIG"})
+# helm (`helm --help` environment table), inert: debug output, history length, client rate
+# limits, the storage driver (one helm has built in), HELM_NO_PLUGINS (turns plugins off),
+# and the pager and editors, which helm never runs. Left out, so they ask: the cache,
+# configuration and registry and repository files (a registry configuration names credential
+# helper programs, a repository file names URLs a downloader plugin may serve), the API
+# server, its CA file, TLS checks, token and impersonation, the SQL connection string, and
+# XDG_CACHE_HOME and XDG_CONFIG_HOME.
+_HELM_INERT_ENV = frozenset({
+    "HELM_DEBUG", "HELM_MAX_HISTORY", "HELM_BURST_LIMIT", "HELM_QPS", "HELM_DRIVER",
+    "HELM_NO_PLUGINS", "PAGER", "EDITOR", "VISUAL",
+})
+# helm, selectors with an accepted flag: KUBECONFIG (--kubeconfig), HELM_NAMESPACE
+# (-n/--namespace), HELM_KUBECONTEXT (--kube-context), recorded for policy as the flags are.
+_HELM_FLAG_ENV = frozenset({"KUBECONFIG", "HELM_NAMESPACE", "HELM_KUBECONTEXT"})
+# Per program: the _PROGRAM_ENV table whose names it checks by value, its inert names and its
+# selectors with an accepted flag.
+_ENV_GROUPS = {
+    "git": ("git", _INERT_PROCESS_ENV | _GIT_INERT_ENV, _GIT_FLAG_ENV),
+    "gh": ("github", _INERT_PROCESS_ENV | _GIT_INERT_ENV | _GH_INERT_ENV,
+           _GIT_FLAG_ENV | _GH_FLAG_ENV),
+    "kubectl": ("kubernetes", _INERT_PROCESS_ENV | _KUBECTL_INERT_ENV, _KUBECTL_FLAG_ENV),
+    "helm": ("helm", _INERT_PROCESS_ENV | _HELM_INERT_ENV, _HELM_FLAG_ENV),
+}
+# The whole allowlist per program: both groups.
+_ENV_ALLOWLIST = {program: (provider, inert | flagged)
+                  for program, (provider, inert, flagged) in _ENV_GROUPS.items()}
+_VALUE_CHECKED_ENV = frozenset({"GIT_ALLOW_PROTOCOL", "GIT_CONFIG_COUNT"})
+
+
+def env_unlisted(program: str, env: dict[str, str]) -> list[str]:
+    """The variables in ``env`` (set on the checked line: inline, after env or sudo, or
+    exported earlier) that ``program`` (git, gh, kubectl or helm) may load or run something
+    with: every name neither on its allowlist (:data:`_ENV_ALLOWLIST`) nor checked by value
+    (:func:`env_program_reasons`, the pager and editor companions, ``KUBERC``). ``[]`` for
+    any other program, which keeps the named list."""
+    entry = _ENV_ALLOWLIST.get(program)
+    if entry is None:
+        return []
+    provider, inert = entry
+    checked = _PROGRAM_ENV[provider]
+    extra = _ENV_EXTRA_FLAGS.get(provider, ())
+    return [name for name in env
+            if name not in inert and name not in checked and name not in _PAGER_COMPANIONS
+            and name not in _EDITOR_COMPANIONS and name not in extra
+            and name not in _VALUE_CHECKED_ENV and not _INERT_ENV_PATTERN.fullmatch(name)
+            and not (provider in ("git", "github") and _GIT_INERT_ENV_PATTERN.fullmatch(name))]
+
+
+def segment_exported_names(segment: str) -> list[str]:
+    """:func:`exported_names` for one part of a command the parser rejected, read as
+    :func:`plain_binary` reads it (``[]`` when its words cannot be read)."""
+    words = _top_level_words(segment)
+    if not words:
+        return []
+    try:
+        return exported_names(_strip_reserved(words))
+    except ShellRejected:
+        return []
+
+
+def exported_names(words: list[str]) -> list[str]:
+    """The names an ``export``, ``declare -x`` or ``typeset -x`` (``words``, the program
+    first) exports that :func:`_infra_env` does not watch (those are followed by value in
+    :func:`_env_change`): what a later git, gh, kubectl or helm on the line starts with.
+    ``export -n`` (and ``declare +x``) un-exports and counts as nothing; ``-p`` alone prints,
+    but with operands (``export -p NAME=value``, ``declare -px NAME=value``) bash exports
+    them, so they count; ``export -f NAME`` exports a function, kept by its name. A bare
+    assignment exports nothing of its own (the name reaches a program only when it is
+    already exported, which is the inherited environment)."""
+    if not words or _basename(words[0]) not in ("export", "declare", "typeset"):
+        return []
+    # every word after the options is an operand (`export X=1 -n` exports X and only
+    # complains about -n)
+    flags, operands = _declaration_flags(words)
+    if any(w.startswith("-") and "n" in w[1:] for w in flags):
+        return []  # export -n, declare -n: un-export, nameref (followed in _env_change)
+    if _basename(words[0]) != "export" and not any(
+            w.startswith("-") and "x" in w[1:] for w in flags):
+        return []
+    found = []
+    for word in operands:
+        name = word.partition("=")[0].rstrip("+").partition("[")[0]
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) and not _infra_env(name):
+            found.append(name)
+    return found
+
+
+def _declaration_flags(words: list[str]) -> tuple[list[str], list[str]]:
+    """The option words of a builtin (``words``, the program first) as bash's
+    internal_getopt reads them, up to the first operand or ``--``, and the operands."""
+    k, flags = 1, []
+    while k < len(words):
+        word = words[k]
+        if word == "--":
+            k += 1
+            break
+        if len(word) < 2 or word[0] not in "-+":
+            break
+        flags.append(word)
+        k += 1
+    return flags, words[k:]
+
+
+def exports_functions(words: list[str]) -> bool:
+    """Whether the names :func:`exported_names` gives for ``words`` are functions
+    (``export -f``, ``declare -fx``): a later ``unset NAME`` removes a variable of that
+    name first and leaves the function exported."""
+    return any(w.startswith("-") and "f" in w[1:] for w in _declaration_flags(words)[0])
+
+
+# Variables bash itself keeps readonly: `unset` of one fails and it stays exported.
+_SHELL_READONLY = frozenset({"SHELLOPTS", "BASHOPTS", "BASH_VERSINFO", "EUID", "PPID", "UID"})
+
+
+def unexported_names(words: list[str]) -> tuple[list[str], bool]:
+    """``(names, functions)``: the literal names a command (``words``, the program first)
+    takes out of what later programs start with, and whether they are functions --
+    ``unset NAME`` and ``unset -v NAME`` (variables), ``unset -f NAME`` (functions) and
+    bash's ``export -n NAME`` (``-nf``: functions). Any other option (``unset -n``), any
+    other builtin (``declare +x``, which a POSIX sh does not have) or a word that is not a
+    plain literal name (``$N``, ``A[0]``, ``A=1``) gives nothing for the whole command
+    (``export -n A A=1`` exports A again under ``set -a``): the names stay, which only
+    keeps a later git, gh, kubectl or helm asking."""
+    if not words or words[0] not in ("unset", "export"):
+        return [], False
+    flags, operands = _declaration_flags(words)
+    letters = "".join(w[1:] for w in flags)
+    if any(w.startswith("+") for w in flags):
+        return [], False
+    if words[0] == "unset":
+        if letters not in ("", "v", "f"):
+            return [], False
+        functions = letters == "f"
+    else:
+        if "n" not in letters or set(letters) - set("nf"):
+            return [], False
+        functions = "f" in letters
+    if not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", word) for word in operands):
+        return [], functions  # one word that is not a plain name: nothing is trusted
+    return list(operands), functions
 
 
 def _pager_reachable(provider: str, env: dict[str, str], intent: Any,
@@ -3304,10 +3566,15 @@ def _expand(
 
     for simple in split_compound(command):
         argv, env, wrappers, string = _unwrap_inner(simple.argv, depth)
+        # a background pipeline at this level is a shell of its own (split_compound)
+        around = ((simple.scope, ()),) if simple.scope else ()
         if string is None:
             yield (SimpleCommand(argv, simple.redirects, simple.in_pipeline, simple.stdin_pipe,
                                  bool(argv) and globbed(argv[0], wrappers), simple.unsettled,
-                                 simple.loop_names),
+                                 simple.loop_names, simple.scope,
+                                 unwrapped=simple.unwrapped or argv != simple.argv,
+                                 ancestry=around,
+                                 own_env=tuple(env)),
                    env, wrappers)
             for inner_argv in find_exec_commands(argv):
                 # find runs CMD without a shell, but the outer shell has already
@@ -3316,9 +3583,12 @@ def _expand(
                                                                 depth + 1):
                     inner_globbed = inner.globbed or bool(inner.argv) and globbed(
                         inner.argv[0], [])
-                    yield (SimpleCommand(inner.argv, inner.redirects, globbed=inner_globbed),
+                    yield (SimpleCommand(inner.argv, inner.redirects, globbed=inner_globbed,
+                                         scope=simple.scope, unwrapped=True,
+                                         ancestry=around),
                            {**env, **inner_env}, [*wrappers, "find -exec", *inner_wrappers])
             continue
+        scope = next(_SCOPES)  # one child shell per command string
         for inner, inner_env, inner_wrappers in _expand(string, depth + 1):
             yield (
                 SimpleCommand(
@@ -3329,6 +3599,14 @@ def _expand(
                     inner.globbed,
                     simple.unsettled or inner.unsettled,
                     inner.loop_names,
+                    # a background pipeline inside the string keeps its own shell, under
+                    # this child (`sh -c 'export X=1 & wait; git status'`)
+                    inner.scope or scope,
+                    len(wrappers),
+                    inner.unwrapped,
+                    (*around, (scope, tuple(env)), *inner.ancestry),
+                    tuple(env),
+                    tuple(inner_env),
                 ),
                 {**env, **inner_env},
                 [*wrappers, *inner_wrappers],
@@ -3361,9 +3639,11 @@ def _annotate(
                 for given in {key, *(("github_host",) if var == "GH_REPO" else ())}:
                     if given in metadata:
                         lift_config_mark(intent, given)
-        if env_program_reasons(intent.provider, env, intent, simple.argv):
+        if env_program_reasons(intent.provider, env, intent, simple.argv) or env_unlisted(
+                _basename(simple.argv[0]), env):
             # as git --exec-path=<dir> or -c core.sshCommand=<cmd> (parser.from_git_multi):
-            # the tool runs a program the variable names, so what runs is not in the argv
+            # the tool runs a program the variable names, so what runs is not in the argv;
+            # for git, gh, kubectl and helm any variable off their allowlist may do so
             from aegis_core.parser import escalate_program
 
             escalate_program([intent])
@@ -3456,6 +3736,18 @@ def _env_change(argv: list[str], env: dict[str, str]) -> tuple[dict[str, str], b
     return None
 
 
+# A lone `&` (not `&&`, `>&`, `&>`, `<&`, `|&`), a grouping character or a reserved word,
+# anywhere in the text once its quotes and backslashes are taken out (`"fi"` and `f"i"`
+# read as the word here, as they do once the parser has dropped the quoting).
+_RUNS_APART_RE = re.compile(
+    r"(?<![&><|])&(?![&>])|[{}()]|\b(?:coproc|if|then|else|elif|fi|for|select|while|until|do"
+    r"|done|case|esac|function|time)\b")
+_CONTROL_RE = re.compile(
+    r"[{}()]|\b(?:coproc|if|then|else|elif|fi|for|select|while|until|do|done|case|esac"
+    r"|function|time)\b")
+_QUOTING_RE = re.compile(r"\\\n|[\"'\\]")  # a line continuation joins a split word
+
+
 def intents_from_command(command: str, *,
                          keep_pipeline_stages: bool = False) -> list[InfrastructureIntent]:
     """Every InfrastructureIntent a shell command string would give rise
@@ -3481,10 +3773,50 @@ def intents_from_command(command: str, *,
     intents: list[InfrastructureIntent] = []
     previous: SimpleCommand | None = None
     exported: dict[str, str] = {}  # literal settings that reach every later command
+    # names off the watched list exported earlier: git, gh, kubectl and helm check them
+    # against their allowlist (env_unlisted); the value does not matter there. Kept per
+    # shell: the line's own (scope 0) and each `sh -c STRING` child, which starts with what
+    # the line had exported by then and takes nothing back to it. A name is held as a
+    # variable, a function or both (`unset NAME` removes the variable only); the third set
+    # holds the variables exported with a value
+    shells: dict[int, tuple[set[str], ...]] = {0: (set(), set(), set())}
+    frozen: set[int] = set()  # shells where a removal is no longer trusted
+    # a background list (`unset X && true & git status`: zsh runs all but its last part
+    # in the line's own shell), a coproc, or any if, loop, case or group (a quoted `"fi"`
+    # reads as the word that ends a body), anywhere on the line, quoted or not: no removal
+    # is trusted on it (read when the first removal is met)
+    runs_apart: bool | None = None
     lost: str | None = None  # a change that cannot be followed came first
     for simple, env, wrappers in _expand(command, 0):
         if any(_may_name_scope_variable(name) for name in simple.loop_names):
             lost = lost or "for " + simple.loop_names[0]  # a loop sets it: not followed
+        if simple.scope not in shells:
+            parent = 0
+            for scope, launch_env in simple.ancestry:
+                if scope not in shells:
+                    shells[scope] = tuple(set(part) for part in shells[parent])
+                    # what the launcher was given (`X=1 sh -c '…'`) the child starts
+                    # with, once: its own `unset X` takes it away for the programs after
+                    given = {k for k in launch_env if not _infra_env(k)}
+                    shells[scope][0].update(given)
+                    shells[scope][2].update(given)
+                parent = scope
+        variables, functions, assigned = shells[simple.scope]
+        own = {k: env[k] for k in simple.own_env if k in env} if simple.own_env else {}
+        head = _basename(simple.argv[0]) if simple.argv else ""
+        # most commands are no declaration: the option words are read once, for those
+        flags = _declaration_flags(simple.argv)[0] if head in _DECLARATION_BUILTINS else None
+        if flags is None:
+            pass
+        elif any(w.startswith("-") and "f" in w[1:] for w in flags):  # exports_functions
+            functions.update(exported_names(simple.argv))
+        else:
+            names = exported_names(simple.argv)
+            variables.update(names)
+            # given a value here, so not one of a shell's own readonly variables
+            assigned.update(
+                {w.partition("=")[0].rstrip("+") for w in simple.argv[1:] if "=" in w}
+                & set(names))
         change = _env_change(simple.argv, env)
         if change is not None:
             values, unsure = change
@@ -3492,6 +3824,48 @@ def intents_from_command(command: str, *,
                 lost = lost or shlex.join(simple.argv) or " ".join(f"{k}=" for k in values)
             else:
                 exported.update(values)
+        if simple.argv and own and _basename(simple.argv[0]) in _SPECIAL_BUILTINS:
+            # POSIX sh keeps an assignment in front of a special builtin (bash outside POSIX
+            # mode does not, and the line does not say which runs): a later git, gh, kubectl
+            # or helm checks a name off the watched list against its allowlist
+            variables.update(k for k in own if not _infra_env(k))
+            assigned.update(k for k in own if not _infra_env(k))
+        if head in ("readonly", "alias", "enable") or flags and any(
+                w.startswith("-") and "r" in w[1:] for w in flags):
+            # a readonly name cannot be unset, and an alias or `enable -n` may put
+            # something else in a builtin's place (a function definition is rejected
+            # earlier): no removal is trusted after one, in this shell or the line's own
+            frozen.add(simple.scope)
+        if (head in ("unset", "export") and simple.argv[0] == head
+                and len(wrappers) == simple.launch_wrappers and not simple.in_pipeline
+                and not simple.unsettled and not own and not simple.redirects
+                and not simple.unwrapped
+                and simple.scope not in frozen and 0 not in frozen):
+            if runs_apart is None:
+                runs_apart = _RUNS_APART_RE.search(_QUOTING_RE.sub("", command)) is not None
+            # a literal `unset NAME` or `export -n NAME` that always
+            # runs, in this shell: the name no longer reaches the programs after it. One
+            # that may be skipped, may fail or runs apart leaves the name in place: after
+            # && or ||, in a body, a pipeline or the background, behind a launcher, with a
+            # redirection (the builtin is skipped when it fails), an assignment in front
+            # (bash restores the exported value afterwards) or any other word passed over
+            # in front (`!`, `{`, coproc, however spelt), written as a path (a program,
+            # which cannot change the shell), or after a readonly, an alias or an enable.
+            # `export -n` is bash's: trusted in the line's own shell and under `bash -c`,
+            # not in a child another shell runs (dash rejects it and the name stays). A
+            # variable goes only when the line gave it a value (a shell's own readonly
+            # variables, `export SHELLOPTS; unset SHELLOPTS`, cannot be unset)
+            gone, are_functions = ([], False) if runs_apart else unexported_names(simple.argv)
+            if simple.argv[0] == "export" and simple.scope and (
+                    not simple.launch_wrappers
+                    or wrappers[simple.launch_wrappers - 1] != "bash -c"):
+                gone = []
+            if are_functions:
+                functions.difference_update(gone)
+            else:
+                gone = [n for n in gone if n in assigned and n not in _SHELL_READONLY]
+                variables.difference_update(gone)
+                assigned.difference_update(gone)
         if simple.argv and env and _basename(simple.argv[0]) in _SPECIAL_BUILTINS and any(
                 _infra_env(k) for k in env):
             # POSIX sh keeps an assignment in front of a special builtin (`AWS_PROFILE=x :`)
@@ -3514,6 +3888,12 @@ def intents_from_command(command: str, *,
             raise ShellRejected(ENV_CHANGE_REASON, shlex.join(simple.argv))
         if exported:
             env = {**exported, **env}
+        if name in _ENV_ALLOWLIST:
+            # a variable only the launcher gave, which the child has since removed
+            env = {k: v for k, v in env.items()
+                   if k in own or k not in simple.launch_env or _infra_env(k)
+                   or k in variables or k in functions}
+            env = {**dict.fromkeys(sorted(variables | functions), ""), **env}
         destroy = (
             from_terraform_argv(simple.argv) if name in ("terraform", "tofu") else None
         )
