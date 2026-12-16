@@ -87,11 +87,19 @@ Both check a plan against rules, and both are good at it. Aegis adds a check on 
 ## What the hooks do and don't cover
 
 The two checks are different. The **agent hook** sees the command, so it enforces command-level
-rules: `terraform destroy` and `terraform apply -destroy` are blocked by the example policy. It
-does **not** see what a saved plan will change, so a plain `terraform apply` (or `terraform apply
-tfplan`) is allowed, even for a plan that the **plan check** above would block. Plan-level rules
-such as `plan-no-db-deletes` hold only where the exact plan is checked and the apply path is
-protected:
+rules:
+
+| Command (`terraform` or `tofu`) | With the example policy |
+|---|---|
+| `terraform destroy`, `terraform apply -destroy` | blocked |
+| `terraform apply tfplan` | asks a person: the saved plan may hold anything, and Terraform applies it without a prompt |
+| `terraform apply` | allowed: its changes are only known from a plan |
+
+The hook never opens the plan file, so it asks even for a plan that the **plan check** above
+approved, and names the rules the plan may be about (`plan-not-inspected: <id>`). Words that
+`TF_CLI_ARGS` or `TF_CLI_ARGS_apply` add are read when the same command line sets them; a value
+set by an earlier command is not seen. Plan-level rules such as `plan-no-db-deletes` hold only
+where the exact plan is checked and the apply path is protected:
 
 - apply in CI, from the plan the check approved, behind a protected environment;
 - keep apply credentials (cloud keys, state backend access) out of the agents' environment;

@@ -52,7 +52,7 @@ from pathlib import Path
 from typing import Any
 
 from aegis_core.intent import InfrastructureIntent
-from aegis_core.parser import from_argv, from_terraform_argv
+from aegis_core.parser import from_argv, terraform_command_intents
 
 
 class ShellRejected(ValueError):
@@ -1548,7 +1548,8 @@ def unwrap(argv: list[str]) -> tuple[list[str], dict[str, str]]:
 # Binaries from_argv can turn into intents. terraform/tofu are deliberately
 # absent: their argv carries no plan, so they surface as an unknown binary
 # (a synthetic shell/exec intent) instead of a ValueError -- except
-# ``destroy`` / ``apply -destroy``, which from_terraform_argv recognises.
+# ``destroy``, ``apply -destroy`` and ``apply <plan file>``, for which
+# terraform_command_intents adds a terraform intent beside that one.
 _KNOWN_BINARIES = frozenset(
     {
         "kubectl", "aws", "az", "gcloud", "gsutil", "helm", "argocd", "flux", "git", "gh",
@@ -3894,11 +3895,11 @@ def intents_from_command(command: str, *,
                    if k in own or k not in simple.launch_env or _infra_env(k)
                    or k in variables or k in functions}
             env = {**dict.fromkeys(sorted(variables | functions), ""), **env}
-        destroy = (
-            from_terraform_argv(simple.argv) if name in ("terraform", "tofu") else None
+        terraform = (
+            terraform_command_intents(simple.argv, env) if name in ("terraform", "tofu") else None
         )
-        if destroy is not None:
-            produced = destroy
+        if terraform is not None:
+            produced = terraform
         elif name in _KNOWN_BINARIES and not _is_dev_task(name, simple.argv):
             produced = from_argv(simple.argv)
         else:
