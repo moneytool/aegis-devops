@@ -18,6 +18,9 @@ identifiers:
     value: "10.5281/zenodo.22950337"
     description: "Concept DOI: all versions, resolves to the latest."
   - type: doi
+    value: "10.5281/zenodo.25283244"
+    description: "v1.6.0 (terraform and tofu apply of a saved plan escalates; TF_CLI_ARGS on the line is read)"
+  - type: doi
     value: "10.5281/zenodo.25031824"
     description: "v1.5.1 (environment allowlist for git, gh, kubectl and helm; real helm installs carry the lookup read)"
   - type: doi
