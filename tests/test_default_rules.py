@@ -217,6 +217,38 @@ def test_saved_plan_intent():
     assert [i.provider for i in from_argv(["tofu", "apply", "p"])] == ["terraform", "shell"]
 
 
+@pytest.mark.parametrize("tool", ["terraform", "tofu"])
+@pytest.mark.parametrize("words,action,auto_approve", [
+    ("-backup -destroy plan.out", "apply", False),  # a file named -destroy
+    ("-state -auto-approve plan.out", "apply", False),
+    ("-backup -destroy -auto-approve plan.out", "apply", True),
+    ("-destroy=false plan.out", "apply", False),
+    ("-destroy plan.out", "delete", False),
+    ("-new-flag x -destroy", "delete", False),
+    # the tools differ on whether -var takes -no-color or -destroy
+    ("-var -no-color -destroy plan.out", "delete", False),
+])
+def test_a_saved_plan_asks_with_no_rule_at_all(tool, words, action, auto_approve):
+    from datetime import UTC, datetime
+
+    from aegis_core.interceptor import AegisInterceptor
+    from aegis_core.store import ConstraintStore
+
+    intent, shell = intents_from_command(f"{tool} apply {words}")
+    assert (intent.action, intent.params["auto_approve"]) == (action, auto_approve)
+    interceptor = AegisInterceptor(ConstraintStore())
+    now = datetime(2026, 12, 15, tzinfo=UTC)
+    assert interceptor.intercept(intent, now).verdict == "ESCALATE"
+    assert interceptor.intercept(shell, now).verdict == "ALLOW"
+
+
+@pytest.mark.parametrize("tool", ["terraform", "tofu"])
+def test_a_flag_taken_as_a_value_is_not_on(tool):
+    assert from_terraform_argv([tool, "apply", "-backup", "-destroy"]) is None
+    [destroy] = from_terraform_argv([tool, "destroy", "-state", "-auto-approve"])
+    assert (destroy.action, destroy.params["auto_approve"]) == ("delete", False)
+
+
 @pytest.fixture
 def no_terraform(starter):
     """The starter policy with one rule instead: no terraform or tofu at all."""

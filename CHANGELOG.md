@@ -29,7 +29,9 @@ behaviour.
   `apply -destroy`.
 - A rule on `binary/terraform` now blocks `terraform destroy` and `apply -destroy` too, as the
   guide says; without a rule on the destroy itself they were allowed.
-- `terraform apply -var -- -destroy` is read as a destroy: `--` there is the value of `-var`.
+- A word a flag takes as its value no longer counts as a flag or as the end of them:
+  `terraform apply -backup -destroy` names a backup file and is not a destroy, and
+  `apply -var -- -destroy` is one.
 
 ## [1.5.1] — 2026-12-09
 

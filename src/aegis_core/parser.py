@@ -125,7 +125,7 @@ import zipfile
 from collections.abc import Collection
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from aegis_core.intent import InfrastructureIntent, canonical_key
 
@@ -9925,30 +9925,46 @@ def _tf_flag(word: str) -> tuple[str, bool, str]:
     return name, bool(sep), value
 
 
-def _tf_apply_words(args: list[str]) -> tuple[str | None, bool, bool]:
-    """The words after ``apply``, read as Go's flag package reads them: the saved plan file
-    (the first word that is neither a flag nor a flag's value), whether a flag no table has
-    leaves that unknown, and whether ``-destroy`` is on."""
-    destroy = False
+class _TfApply(NamedTuple):
+    """What the words after ``apply`` or ``destroy`` say."""
+    plan_file: str | None  # the first word that is neither a flag nor a flag's value
+    unsure: bool  # a bare flag no table has: the next word may be its value or the plan
+    destroy: bool
+    auto_approve: bool
+
+
+def _tf_apply_words(args: list[str]) -> _TfApply:
+    """Reads ``args`` as Go's flag package does: a value flag takes the next word whatever it
+    looks like (``-backup -destroy`` names a file), the last of a repeated flag counts and
+    the first operand ends the flags. After a flag no table has, ``-destroy`` and
+    ``-auto-approve`` count wherever they stand, since what is a value is not known."""
+    on = {"destroy": False, "auto-approve": False}
+    plan_file: str | None = None
+    unsure = False
     i = 0
     while i < len(args):
         word = args[i]
         if len(word) < 2 or word[0] != "-":
-            return word, False, destroy
+            plan_file = word
+            break
         if word == "--":
-            return (args[i + 1] if i + 1 < len(args) else None), False, destroy
+            plan_file = args[i + 1] if i + 1 < len(args) else None
+            break
         name, has_value, value = _tf_flag(word)
         if name in ("h", "help") or name in ("v", "version") and not has_value:
-            return None, False, destroy  # prints the help or the version and stops
-        if name == "destroy":
-            destroy = not has_value or value not in _GO_FALSE_WORDS
+            break  # prints the help or the version and stops
+        if name in on:
+            on[name] = not has_value or value not in _GO_FALSE_WORDS
         if not has_value:
             if name in _TF_APPLY_VALUE_FLAGS:
                 i += 1
             elif name not in _TF_APPLY_BOOL_FLAGS and name not in _TF_VIEW_FLAGS:
-                return None, True, destroy  # the next word may be its value or the plan
+                unsure = True
+                for flag in on:
+                    on[flag] = on[flag] or _go_bool_flag(args[i + 1:], flag)
+                break
         i += 1
-    return None, False, destroy
+    return _TfApply(plan_file, unsure, on["destroy"], on["auto-approve"])
 
 
 def _tf_env_words(env: dict[str, str], name: str) -> list[str] | None:
@@ -10017,19 +10033,18 @@ def from_terraform_argv(
         w for w in args if not (w.startswith("-") and _tf_flag(w)[0] in _TF_VIEW_FLAGS)]
     readings = [_tf_apply_words(args), _tf_apply_words(view_removed)]
     params: dict[str, Any] = {
-        "argv": list(argv), "auto_approve": _go_bool_flag(args, "auto-approve")}
-    if sub == "destroy" or (sub == "apply" and (
-            _go_bool_flag(args, "destroy") or any(r[2] for r in readings))):
-        action = "delete"
-    else:
-        plan_file = next((r[0] for r in readings if r[0] is not None), None)
-        if plan_file is None and not unsure and not any(r[1] for r in readings):
-            return None
-        action = "apply"
+        "argv": list(argv), "auto_approve": any(r.auto_approve for r in readings)}
+    action = "delete" if sub == "destroy" or any(r.destroy for r in readings) else "apply"
+    if sub != "destroy":  # `destroy` takes no plan file
+        plan_file = next((r.plan_file for r in readings if r.plan_file is not None), None)
         if plan_file is not None:
             params["plan_file"] = plan_file
-        params["plan_not_inspected"] = True
-        params["unknown_target"] = True
+        if plan_file is not None or unsure or any(r.unsure for r in readings):
+            # beside -destroy too: which of the two the tool goes by is not settled here
+            params["plan_not_inspected"] = True
+            params["unknown_target"] = True
+        elif action == "apply":
+            return None
     return [
         InfrastructureIntent(
             resource=f"workspace/{chdir or 'current'}",
