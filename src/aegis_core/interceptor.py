@@ -70,6 +70,10 @@ Two more fail-closed clauses (REVIEW-4 T1.3 / T1.7):
   ``kubectl delete all --all``): a rule for the same action that might be
   about one of them but does not match, such as ``pod/payments-0``,
   contributes ESCALATE with ``"target-unresolved: <id>"``.
+* **plan-not-inspected** -- ``terraform apply <plan file>``
+  (``params["plan_not_inspected"]``) makes changes nobody read, so every
+  terraform rule that does not match the command, whatever its action,
+  contributes ESCALATE with ``"plan-not-inspected: <id>"``.
 * **unknown-target** -- an intent whose parser could not determine what
   it targets (``params["unknown_target"]``, e.g. ``git push -f`` with no
   refspec) contributes ESCALATE with the note ``"unknown-target"``, so it
@@ -198,6 +202,8 @@ class AegisInterceptor:
         manifest_unresolved = (
             get_manifest_unresolved(intent, now) if get_manifest_unresolved else []
         )
+        get_plan_unresolved = getattr(self.store, "get_plan_unresolved", None)
+        plan_unresolved = get_plan_unresolved(intent, now) if get_plan_unresolved else []
         get_runtime_unresolved = getattr(self.store, "get_runtime_unresolved", None)
         runtime_unresolved = get_runtime_unresolved(intent, now) if get_runtime_unresolved else []
         get_time_window_unresolved = getattr(self.store, "get_time_window_unresolved", None)
@@ -211,6 +217,7 @@ class AegisInterceptor:
             and not quarantined_matches
             and not scope_unresolved
             and not manifest_unresolved
+            and not plan_unresolved
             and not runtime_unresolved
             and not time_window_unresolved
         )
@@ -245,6 +252,7 @@ class AegisInterceptor:
         unresolved = [
             *((c, ", ".join(f"{k}-unresolved" for k in keys)) for c, keys in scope_unresolved),
             *((c, "manifest-not-inspected") for c in manifest_unresolved),
+            *((c, "plan-not-inspected") for c in plan_unresolved),
             *((c, "target-unresolved") for c in runtime_unresolved),
             *((c, "time-window-unresolved") for c in time_window_unresolved),
         ]

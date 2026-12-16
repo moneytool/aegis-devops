@@ -1528,6 +1528,25 @@ class ConstraintStore:
             and self._applies_apart_from_resource(c, intent, now)
         ]
 
+    def get_plan_unresolved(
+        self, intent: InfrastructureIntent, now: datetime
+    ) -> list[Constraint]:
+        """For ``terraform apply <plan file>`` (``params["plan_not_inspected"]``): every
+        constraint for the same provider, whatever its action, that does not match the
+        intent and whose scope matches or is only unresolved. The saved plan may hold the
+        very change such a rule is about (a destroy plan deletes the workspace), so the
+        interceptor names it, ``plan-not-inspected: <id>``."""
+        _require_tz_aware(now)
+        if intent.params.get("plan_not_inspected") is not True:
+            return []
+        return [
+            c
+            for c in self.constraints.values()
+            if c.provider == intent.provider
+            and not _constraint_matches(c, intent, now, self.default_tz, self.tzdata_available)
+            and self._in_window_and_scope(c, intent, now)
+        ]
+
     def get_runtime_unresolved(
         self, intent: InfrastructureIntent, now: datetime
     ) -> list[Constraint]:
@@ -1560,6 +1579,11 @@ class ConstraintStore:
         if c.provider != intent.provider or (
                 intent.action not in c.actions and ANY_ACTION not in c.actions):
             return False
+        return self._in_window_and_scope(c, intent, now)
+
+    def _in_window_and_scope(
+        self, c: Constraint, intent: InfrastructureIntent, now: datetime
+    ) -> bool:
         if c.time_window and self.tzdata_available and not _time_window_matches(
                 c.time_window, now, self.default_tz):
             return False

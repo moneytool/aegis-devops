@@ -8,6 +8,31 @@ behaviour.
 
 ## [Unreleased]
 
+### Changed
+
+- `terraform apply <plan file>` (and `tofu`, with or without `-chdir=`) now escalates; it was
+  allowed, even for a saved destroy plan, which Terraform applies without a prompt (#90). It is a
+  `terraform` intent, action `apply` on `workspace/<dir>`, with the file in `params.plan_file`. The
+  plan is not read, so the decision always escalates (`unknown-target`) unless a rule blocks it, and
+  names the terraform rules the plan may be about (`plan-not-inspected: <id>`). **If agents apply
+  saved plans today, they will now ask.** The flags are read as terraform 1.16 and OpenTofu 1.13
+  read them; a bare flag neither has (`apply -new-flag x`) escalates too. `aegis check argv`
+  judges the command instead of refusing it. `apply` without a plan file keeps its verdict.
+- Every terraform or tofu command the parser reads (`destroy`, `apply -destroy`, `apply <plan
+  file>`) also carries the `binary/terraform` (or `binary/tofu`) shell intent that other terraform
+  commands have, so `aegis check` prints one more line for it.
+
+### Fixed
+
+- `TF_CLI_ARGS` and `TF_CLI_ARGS_<command>` set on the checked line are read as words of the
+  command: `TF_CLI_ARGS_apply=-destroy terraform apply` was allowed and is now decided as
+  `apply -destroy`.
+- A rule on `binary/terraform` now blocks `terraform destroy` and `apply -destroy` too, as the
+  guide says; without a rule on the destroy itself they were allowed.
+- A word a flag takes as its value no longer counts as a flag or as the end of them:
+  `terraform apply -backup -destroy` names a backup file and is not a destroy, and
+  `apply -var -- -destroy` is one.
+
 ## [1.5.1] — 2026-12-09
 
 ### Changed

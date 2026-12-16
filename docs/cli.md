@@ -116,7 +116,10 @@ ESCALATE with the note `unknown-target`, so it cannot slip past a `ref/main` rul
 In the same way a namespace-scoped rule escalates with `namespace-unresolved: <id>` when a
 kubectl/helm/flux command names no namespace (or uses `-A`), and a kind- or object-based rule
 escalates with `manifest-not-inspected: <id>` on `kubectl … -f <file>|-`, once per file, whose
-manifest is never read ([Environment mapping](constraints.md#environment-mapping)). The note
+manifest is never read ([Environment mapping](constraints.md#environment-mapping)).
+`terraform apply <plan file>` (and `tofu`) always escalates with `unknown-target`, since the saved
+plan is never read, and adds `plan-not-inspected: <id>` for each terraform rule the plan may be
+about. The note
 `target-unresolved: <id>` is the same idea for targets kubectl finds when it runs: `kubectl exec
 deploy/web` or `kubectl logs deploy/web` reaches some pod, so a rule on `pod/payments-0` escalates
 while a rule on `pod/*` decides as usual, and `--all` or a selector does the same for a rule on one

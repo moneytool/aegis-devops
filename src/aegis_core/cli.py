@@ -1296,7 +1296,8 @@ def _evaluate(intents: list[InfrastructureIntent], args: argparse.Namespace) -> 
 def _is_fail_closed_note(note: str) -> bool:
     return note.startswith(
         ("fail-closed", "env-unresolved", "namespace-unresolved", "manifest-not-inspected",
-         "target-unresolved", "unknown-target", "ledger:", "time-window-unresolved", "runs-code:")
+         "plan-not-inspected", "target-unresolved", "unknown-target", "ledger:",
+         "time-window-unresolved", "runs-code:")
     )
 
 

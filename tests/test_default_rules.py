@@ -95,8 +95,202 @@ def test_from_argv_still_refuses_non_destroy_terraform():
 
 
 def test_shell_unwraps_launchers_around_terraform_destroy():
-    [intent] = intents_from_command("sudo env TF_LOG=1 terraform destroy")
+    intent, tool = intents_from_command("sudo env TF_LOG=1 terraform destroy")
     assert (intent.provider, intent.action) == ("terraform", "delete")
+    assert (tool.provider, tool.resource, tool.action) == ("shell", "binary/terraform", "exec")
+
+
+# --- apply with a saved plan (#90) ---------------------------------------------------
+
+
+SAVED_PLAN = [
+    "terraform apply plan.out",
+    "terraform apply -auto-approve plan.out",
+    "tofu apply plan.out",
+    "tf apply plan.out",
+    "terraform -chdir=infra apply plan.out",
+    "tofu -chdir=infra apply -auto-approve plan.out",
+    "terraform apply -no-color -input=false plan.out",
+    "terraform apply -var x=y -var-file f.tfvars -target a.b plan.out",
+    "terraform apply --state f plan.out",
+    "terraform apply -lock-timeout 5s -parallelism 3 plan.out",
+    "tofu apply -exclude a.b -json-into out.json plan.out",
+    "terraform apply -- plan.out",
+    "terraform apply -- -plan.out",
+    "terraform apply ./*.tfplan",
+    # terraform takes -no-color out first, so -var takes x=y; OpenTofu's -var may take -no-color
+    "terraform apply -var -no-color x=y plan.out",
+    "terraform apply -var -no-color x=y",
+    # a flag in no table: the next word is its value or the plan
+    "terraform apply -new-flag plan.out",
+    "terraform apply -new-flag",
+    # words the command line itself adds
+    "TF_CLI_ARGS_apply=plan.out terraform apply",
+    "TF_CLI_ARGS='-input=false plan.out' tofu apply",
+    "export TF_CLI_ARGS_apply=plan.out; terraform apply",
+    "TF_CLI_ARGS_apply='-var x' terraform apply y plan.out",
+    "TF_CLI_ARGS='apply plan.out' terraform -chdir=infra",
+    "TF_CLI_ARGS_apply='-var x=y;z' terraform apply",
+    "sudo env TF_LOG=1 terraform apply plan.out",
+    "bash -c 'terraform apply plan.out'",
+    "terraform apply plan.out | tee apply.log",
+    "terraform plan -out=plan.out && terraform apply plan.out",
+]
+
+STILL_ALLOWED = [
+    "terraform apply",
+    "terraform apply -auto-approve",
+    "terraform apply -var x=y",
+    "terraform apply -var x=y -var-file prod.tfvars -target a.b -state f",
+    "terraform apply -var=x=y -new-flag=1",
+    "terraform apply -no-color -compact-warnings -json -auto-approve",
+    "terraform apply -help plan.out",
+    "terraform apply -version",
+    "terraform plan",
+    "terraform plan -out=plan.out",
+    "terraform plan -destroy -out plan.out",
+    "terraform show plan.out",
+    "tofu -chdir=infra apply -var x=y",
+    "TF_CLI_ARGS_plan='-out plan.out' terraform apply",
+    "TF_CLI_ARGS_apply='-var x=y' terraform apply",
+    "TF_CLI_ARGS=-no-color terraform plan",
+]
+
+
+def _hook_decision(command, project):
+    from aegis_core import hook
+
+    return hook.decide(command, project / ".aegis").decision
+
+
+@pytest.fixture
+def starter(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    assert main(["init", str(tmp_path / ".aegis")]) == 0
+    capsys.readouterr()
+    return tmp_path
+
+
+def _check(command, capsys):
+    code = main(["check", "command", "--", command])
+    return code, capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command", SAVED_PLAN)
+def test_a_saved_plan_apply_asks(command, starter, capsys):
+    code, out = _check(command, capsys)
+    assert code == 2, out
+    assert "block-terraform-destroy" in out  # the rule the plan may be about is named
+    assert _hook_decision(command, starter) == "ask"
+
+
+@pytest.mark.parametrize("command", STILL_ALLOWED)
+def test_other_terraform_commands_keep_their_verdict(command, starter, capsys):
+    code, out = _check(command, capsys)
+    assert code == 0, out
+    assert _hook_decision(command, starter) == "allow"
+
+
+@pytest.mark.parametrize("command", [
+    "terraform apply -destroy",
+    "terraform apply -destroy plan.out",
+    "tofu -chdir=infra apply -destroy=true -auto-approve",
+    "terraform apply -var -- -destroy",
+    "TF_CLI_ARGS_apply=-destroy terraform apply",
+    "export TF_CLI_ARGS=-destroy; tofu apply -auto-approve",
+    "TF_CLI_ARGS=destroy terraform",
+])
+def test_apply_destroy_still_blocks(command, starter, capsys):
+    code, out = _check(command, capsys)
+    assert code == 3, out
+    assert _hook_decision(command, starter) == "deny"
+
+
+def test_saved_plan_intent():
+    [intent] = from_terraform_argv(["terraform", "-chdir=infra/", "apply", "plan.out"])
+    assert (intent.provider, intent.action, intent.resource) == (
+        "terraform", "apply", "workspace/infra")
+    assert intent.params["plan_file"] == "plan.out"
+    assert intent.params["unknown_target"] is True
+    [unsure] = from_terraform_argv(["terraform", "apply", "-new-flag", "plan.out"])
+    assert "plan_file" not in unsure.params and unsure.params["unknown_target"] is True
+    assert [i.provider for i in from_argv(["tofu", "apply", "p"])] == ["terraform", "shell"]
+
+
+@pytest.mark.parametrize("tool", ["terraform", "tofu"])
+@pytest.mark.parametrize("words,action,auto_approve", [
+    ("-backup -destroy plan.out", "apply", False),  # a file named -destroy
+    ("-state -auto-approve plan.out", "apply", False),
+    ("-backup -destroy -auto-approve plan.out", "apply", True),
+    ("-destroy=false plan.out", "apply", False),
+    ("-destroy plan.out", "delete", False),
+    ("-new-flag x -destroy", "delete", False),
+    # the tools differ on whether -var takes -no-color or -destroy
+    ("-var -no-color -destroy plan.out", "delete", False),
+])
+def test_a_saved_plan_asks_with_no_rule_at_all(tool, words, action, auto_approve):
+    from datetime import UTC, datetime
+
+    from aegis_core.interceptor import AegisInterceptor
+    from aegis_core.store import ConstraintStore
+
+    intent, shell = intents_from_command(f"{tool} apply {words}")
+    assert (intent.action, intent.params["auto_approve"]) == (action, auto_approve)
+    interceptor = AegisInterceptor(ConstraintStore())
+    now = datetime(2026, 12, 15, tzinfo=UTC)
+    assert interceptor.intercept(intent, now).verdict == "ESCALATE"
+    assert interceptor.intercept(shell, now).verdict == "ALLOW"
+
+
+@pytest.mark.parametrize("tool", ["terraform", "tofu"])
+def test_a_flag_taken_as_a_value_is_not_on(tool):
+    assert from_terraform_argv([tool, "apply", "-backup", "-destroy"]) is None
+    [destroy] = from_terraform_argv([tool, "destroy", "-state", "-auto-approve"])
+    assert (destroy.action, destroy.params["auto_approve"]) == ("delete", False)
+
+
+@pytest.fixture
+def no_terraform(starter):
+    """The starter policy with one rule instead: no terraform or tofu at all."""
+    import yaml
+
+    from aegis_core.provenance import compute_provenance_hash
+    from aegis_core.signing import sign_file, sign_tree
+
+    config = starter / ".aegis"
+    rules = []
+    principals = config / "sources" / "PRINCIPALS.yaml"
+    for tool in ("terraform", "tofu"):
+        rule = dict(provider="shell", resource_pattern=f"binary/{tool}", actions=["exec"],
+                    scope={}, time_window=None, effect="BLOCK", constraint_class="deletion",
+                    principal="admin", source_ref=f"git-no-{tool}",
+                    source_timestamp="2026-03-18T10:00:00+00:00", rule_text=f"No {tool}.")
+        rules.append({"id": f"no-{tool}", **rule,
+                      "provenance_hash": compute_provenance_hash(**rule)})
+        (config / "sources" / f"git-no-{tool}.json").write_text(json.dumps(rule))
+        principals.write_text(principals.read_text().replace(
+            "principals:\n", f"principals:\n  git-no-{tool}: admin\n", 1))
+    (config / "constraints.yaml").write_text(yaml.safe_dump({"constraints": rules}))
+    for old in (config / "sources").glob("*.sig"):
+        old.unlink()
+    sign_tree(config / "sources", EXAMPLE_KEY)
+    sign_file(config / "constraints.yaml", EXAMPLE_KEY)
+    return starter
+
+
+@pytest.mark.parametrize("command", [
+    "terraform apply plan.out", "tofu -chdir=infra apply plan.out", "terraform apply",
+    "terraform plan", "terraform destroy", "tofu apply -destroy",
+    "TF_CLI_ARGS_apply=plan.out terraform apply",
+])
+def test_a_rule_on_the_whole_tool_blocks_every_command(command, no_terraform, capsys):
+    code, out = _check(command, capsys)
+    assert code == 3, out
+    assert _hook_decision(command, no_terraform) == "deny"
+
+
+def test_check_argv_judges_a_saved_plan_apply(no_terraform, capsys):
+    assert main(["check", "argv", "--", "terraform", "apply", "plan.out"]) == 3
 
 
 def test_plan_json_intents_are_not_caught_by_the_workspace_rule(capsys):

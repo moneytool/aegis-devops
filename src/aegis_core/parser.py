@@ -120,11 +120,12 @@ import io
 import json
 import os
 import re
+import shlex
 import zipfile
 from collections.abc import Collection
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from aegis_core.intent import InfrastructureIntent, canonical_key
 
@@ -9899,41 +9900,174 @@ def _gh_action(group: str, subverb: str | None) -> str:
 _MIGRATION_TOOLS = {"alembic", "flyway", "rails", "prisma"}
 
 
-def from_terraform_argv(argv: list[str]) -> list[InfrastructureIntent] | None:
-    """The one terraform/tofu invocation whose argv alone says it is
-    destructive: ``destroy`` (and ``apply -destroy``) removes everything the
-    configuration manages. That is one intent, provider ``terraform``,
-    resource ``workspace/<name>`` (``$TF_WORKSPACE`` is not visible here, so
-    the name is ``current`` unless ``-chdir=`` gives a directory), action
-    ``delete``. Every other subcommand returns ``None``: what ``apply`` or
-    ``import`` would change is only known from a plan, which
-    :func:`from_terraform_plan` checks.
+# The flags of ``apply``, from the sources of terraform 1.16.4 and OpenTofu 1.13.11
+# (internal/command/arguments). One table for both: a flag only one of them has makes the
+# other refuse the command. A value flag takes the next word whatever it looks like.
+_TF_APPLY_VALUE_FLAGS = frozenset({
+    "backup", "invoke", "lock-timeout", "parallelism", "policies", "replace", "state",
+    "state-out", "target", "var", "var-file",
+    "exclude", "exclude-file", "json-into", "target-file",  # OpenTofu
+})
+_TF_APPLY_BOOL_FLAGS = frozenset({
+    "allow-deferral", "auto-approve", "destroy", "input", "json", "lock", "refresh",
+    "refresh-only", "show-sensitive", "suppress-forget-errors",
+})
+# Taken out of the words wherever they stand, before the others are read (terraform's
+# ParseView, OpenTofu's global flags), or read in place: which one depends on the version.
+_TF_VIEW_FLAGS = frozenset({
+    "no-color", "compact-warnings", "concise", "consolidate-warnings", "consolidate-errors",
+})
+
+
+def _tf_flag(word: str) -> tuple[str, bool, str]:
+    """``-name=value`` as Go's flag package splits it: (name, whether ``=`` is there, value)."""
+    name, sep, value = word[2 if word.startswith("--") else 1:].partition("=")
+    return name, bool(sep), value
+
+
+class _TfApply(NamedTuple):
+    """What the words after ``apply`` or ``destroy`` say."""
+    plan_file: str | None  # the first word that is neither a flag nor a flag's value
+    unsure: bool  # a bare flag no table has: the next word may be its value or the plan
+    destroy: bool
+    auto_approve: bool
+
+
+def _tf_apply_words(args: list[str]) -> _TfApply:
+    """Reads ``args`` as Go's flag package does: a value flag takes the next word whatever it
+    looks like (``-backup -destroy`` names a file), the last of a repeated flag counts and
+    the first operand ends the flags. After a flag no table has, ``-destroy`` and
+    ``-auto-approve`` count wherever they stand, since what is a value is not known."""
+    on = {"destroy": False, "auto-approve": False}
+    plan_file: str | None = None
+    unsure = False
+    i = 0
+    while i < len(args):
+        word = args[i]
+        if len(word) < 2 or word[0] != "-":
+            plan_file = word
+            break
+        if word == "--":
+            plan_file = args[i + 1] if i + 1 < len(args) else None
+            break
+        name, has_value, value = _tf_flag(word)
+        if name in ("h", "help") or name in ("v", "version") and not has_value:
+            break  # prints the help or the version and stops
+        if name in on:
+            on[name] = not has_value or value not in _GO_FALSE_WORDS
+        if not has_value:
+            if name in _TF_APPLY_VALUE_FLAGS:
+                i += 1
+            elif name not in _TF_APPLY_BOOL_FLAGS and name not in _TF_VIEW_FLAGS:
+                unsure = True
+                for flag in on:
+                    on[flag] = on[flag] or _go_bool_flag(args[i + 1:], flag)
+                break
+        i += 1
+    return _TfApply(plan_file, unsure, on["destroy"], on["auto-approve"])
+
+
+def _tf_env_words(env: dict[str, str], name: str) -> list[str] | None:
+    """The words ``TF_CLI_ARGS`` (or ``TF_CLI_ARGS_<command>``) adds, ``None`` when the
+    value has a character the tool's own splitter may read another way."""
+    # NAME+=value: what it is added to is not on the line
+    value = " ".join(env[k] for k in (name, f"{name}+") if k in env)
+    if re.search(r"[;&|<>()$`\\]", value):
+        return None
+    try:
+        return shlex.split(value)
+    except ValueError:
+        return None
+
+
+def _tf_command(words: list[str]) -> tuple[str | None, str | None, list[str]]:
+    """``(chdir, command, words after it)``. The command is the first word that is neither
+    empty nor a flag."""
+    chdir: str | None = None
+    for i, word in enumerate(words):
+        if word.startswith("-chdir="):
+            # one directory, one spelling: ./infra, infra/ and infra are the same
+            chdir = os.path.normpath(word.split("=", 1)[1])
+        elif word and not word.startswith("-"):
+            return chdir, word, words[i + 1:]
+    return chdir, None, []
+
+
+def from_terraform_argv(
+    argv: list[str], env: dict[str, str] | None = None
+) -> list[InfrastructureIntent] | None:
+    """The terraform/tofu invocations whose argv alone says they need a decision. Each is
+    one intent, provider ``terraform``, resource ``workspace/<name>`` (``$TF_WORKSPACE`` is
+    not visible here, so the name is ``current`` unless ``-chdir=`` gives a directory):
+
+    * ``destroy`` (and ``apply -destroy``) removes everything the configuration manages:
+      action ``delete``.
+    * ``apply <plan file>`` makes the changes of a saved plan, without asking and without
+      saying what they are: action ``apply``, ``params["plan_file"]``, and
+      ``params["plan_not_inspected"]`` with ``params["unknown_target"]``, so it always
+      escalates unless a rule blocks it. An ``apply`` with a bare flag no table has is read
+      the same way, without ``plan_file``: the next word may be the flag's value or the plan.
+
+    ``env`` is what the command line sets for the tool: ``TF_CLI_ARGS`` and
+    ``TF_CLI_ARGS_<command>`` add words right after the command. Every other subcommand
+    returns ``None``: what a bare ``apply`` or ``import`` would change is only known from a
+    plan, which :func:`from_terraform_plan` checks.
     """
     if not argv or _basename(argv[0]) not in ("terraform", "tofu"):
         raise ValueError(f"not a recognizable terraform/tofu invocation: {argv!r}")
     tool = "opentofu" if _basename(argv[0]) == "tofu" else "terraform"
-    chdir: str | None = None
-    rest = argv[1:]
-    while rest and rest[0].startswith("-"):
-        if rest[0].startswith("-chdir="):
-            # one directory, one spelling: ./infra, infra/ and infra are the same
-            chdir = os.path.normpath(rest[0].split("=", 1)[1])
-        rest = rest[1:]
-    if not rest:
+    chdir, sub, args = _tf_command(argv[1:])
+    unsure = False
+    if env:
+        suffix = (sub or "").replace("-", "_")
+        added = [_tf_env_words(env, name) for name in (f"TF_CLI_ARGS_{suffix}", "TF_CLI_ARGS")]
+        unsure = None in added
+        words = [w for part in added for w in part or []]
+        if sub is None:  # `TF_CLI_ARGS="apply tfplan" terraform` gives the command too
+            _, sub, args = _tf_command(words)
+        else:
+            args = [*words, *args]
+    if sub not in ("apply", "destroy") and not (sub is None and unsure):
         return None
-    sub, args = rest[0], rest[1:]
-    destroy = sub == "destroy" or (sub == "apply" and _go_bool_flag(args, "destroy"))
-    if not destroy:
-        return None
+    view_removed = [
+        w for w in args if not (w.startswith("-") and _tf_flag(w)[0] in _TF_VIEW_FLAGS)]
+    readings = [_tf_apply_words(args), _tf_apply_words(view_removed)]
+    params: dict[str, Any] = {
+        "argv": list(argv), "auto_approve": any(r.auto_approve for r in readings)}
+    action = "delete" if sub == "destroy" or any(r.destroy for r in readings) else "apply"
+    if sub != "destroy":  # `destroy` takes no plan file
+        plan_file = next((r.plan_file for r in readings if r.plan_file is not None), None)
+        if plan_file is not None:
+            params["plan_file"] = plan_file
+        if plan_file is not None or unsure or any(r.unsure for r in readings):
+            # beside -destroy too: which of the two the tool goes by is not settled here
+            params["plan_not_inspected"] = True
+            params["unknown_target"] = True
+        elif action == "apply":
+            return None
     return [
         InfrastructureIntent(
             resource=f"workspace/{chdir or 'current'}",
-            action="delete",
+            action=action,
             provider="terraform",
-            params={"argv": list(argv), "auto_approve": _go_bool_flag(args, "auto-approve")},
+            params=params,
             metadata={"tool": tool},
         )
     ]
+
+
+def terraform_command_intents(
+    argv: list[str], env: dict[str, str] | None = None
+) -> list[InfrastructureIntent] | None:
+    """:func:`from_terraform_argv`, and beside its intent the ``shell`` one every other
+    terraform command is (``binary/<tool>``, action ``exec``), so a rule that blocks the
+    whole tool blocks these commands too."""
+    intents = from_terraform_argv(argv, env)
+    if intents is None:
+        return None
+    return [*intents, InfrastructureIntent(
+        resource=f"binary/{_basename(argv[0])}", action="exec", provider="shell",
+        params={"argv": list(argv)})]
 
 
 def _go_bool_flag(args: list[str], name: str) -> bool:
@@ -10299,9 +10433,9 @@ def _from_argv(argv: list[str]) -> list[InfrastructureIntent]:
     if name == "kubectl":
         return from_kubectl_multi(argv)
     if name in ("terraform", "tofu"):
-        destroy = from_terraform_argv(argv)
-        if destroy is not None:
-            return destroy
+        read = terraform_command_intents(argv)
+        if read is not None:
+            return read
         raise ValueError(
             f"{name} invocations need a '{name} show -json' plan; "
             "use from_terraform_plan(plan_json) directly instead of from_argv"
