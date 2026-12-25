@@ -284,8 +284,12 @@ Kubernetes and for AWS, has a `client_unresolved` list, and `coverage.md` shows 
   words stand for any value (`COLLECTION` and `OBJECT` are API paths) and other flags may be added.
   A form is listed when a completion that meets the rest of the rule's scope asks: under a rule
   scoped to `replicas: 1`, `kubectl scale deployment --all --replicas=COUNT` asks with 1 and passes
-  with 3. For AWS, `--cli-input-yaml file://FILE` counts as `--cli-input-json file://FILE`; input
-  given inline is read.
+  with 3. A form that no completion can bring to meet the scope is left out, because the client
+  allows it: under that same rule `kubectl delete deployment --all` is not listed, since `delete`
+  has no `--replicas`. For AWS, `--cli-input-yaml file://FILE` counts as
+  `--cli-input-json file://FILE`; input given inline is read. An option whose value is in a file
+  (`aws s3 rm s3://BUCKET --recursive --exclude file://FILE`) is listed under a rule scoped on that
+  option.
 
 The list depends on the rule. `kubectl delete deployment -l app=web` asks under a rule on
 `deployment/web`, and is blocked outright by one on `deployment/*`, which therefore does not list
@@ -298,6 +302,24 @@ question does not change that answer. The list is about one rule at a time, so a
 block the command on the client. Questions the hook asks before it reaches any rule, such as a script it
 cannot read, are not in the list, and neither are commands it cannot parse, which it refuses
 (`kubectl scale -f`, `kubectl patch -f`).
+
+Known limits. The list is a record of what was tried, and it is not a proof that nothing else
+asks:
+
+- The kubectl forms come from a fixed table of the commands that leave a target open (a manifest,
+  a selector, `--all`, a category, `--raw`, `--overrides`, a file of data, `--append-hash`,
+  `TYPE/NAME`). The aws forms come from aws-cli's own option table, for the operations whose IAM
+  action the statement denies, and from the `aws s3` commands. A command outside these can still
+  ask.
+- Each form is tried with the rule's own scope values placed where the command takes them: in a
+  flag of that name (from `kubectl <command> --help` or the aws option table) or in the
+  `KEY=VALUE` word of the form. A scope key that a command can only meet some other way is taken as
+  not met, and the form is then left out. A dry run is allowed by the client and is never listed.
+- The conditions in words ("a command with no --region") are listed for every enforced action of
+  a rule scoped on that key. They hold for a command that meets the rule's other scope keys, and
+  whether an action has such a command is not checked.
+- The list is about questions only. A command that the client allows while the policy denies the
+  request is a difference in what the two layers enforce, and it does not appear here.
 
 ### Guardrails
 

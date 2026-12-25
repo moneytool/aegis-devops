@@ -11,6 +11,9 @@ second table claims. What a command leaves to the tool's configuration is said i
 
 A form is a command to complete: its upper-case words stand for any value, other flags may
 be added, and it is listed when a completion that meets the rest of the rule's scope asks.
+Each form is tried as such a completion: the rule's own values go where the form or a flag of
+the command takes them (``_kubectl_tries``, ``_aws_tries``), and the store's matching says
+whether the client then asks. A form no completion of which meets the scope is not listed.
 
 This never changes a compiled policy or a coverage status.
 """
@@ -18,7 +21,6 @@ This never changes a compiled policy or a coverage status.
 from __future__ import annotations
 
 import re
-import shlex
 import string
 from collections.abc import Iterable
 from fnmatch import fnmatchcase
@@ -34,6 +36,7 @@ from aegis_core.store import (
     _may_be_unresolved_target,
     _unresolved_scope_keys,
     resource_matches,
+    scope_matches,
 )
 
 MANIFEST = "manifest-not-inspected"
@@ -67,15 +70,21 @@ _SCOPE_FORMS: dict[str, dict[str, tuple[str, ...]]] = {
 
 
 class _Record:
-    """Entries by note, in the order found; forms and actions without repeats."""
+    """Entries by note, in the order found; forms and actions without repeats. ``tried``
+    keeps, for a form listed after a trial, the command it was tried as."""
 
     def __init__(self) -> None:
         self._notes: dict[str, tuple[set[str], dict[str, None]]] = {}
+        self.tried: dict[tuple[str, str], tuple[str, ...]] = {}
 
-    def add(self, note: str, actions: Iterable[str], forms: Iterable[str]) -> None:
+    def add(self, note: str, actions: Iterable[str], forms: Iterable[str],
+            tried: tuple[str, ...] | None = None) -> None:
         known_actions, known_forms = self._notes.setdefault(note, (set(), {}))
         known_actions.update(actions)
         known_forms.update(dict.fromkeys(forms))
+        if tried is not None:
+            for form in forms:
+                self.tried.setdefault((note, form), tried)
 
     def entries(self) -> list[dict[str, Any]]:
         return [{"note": note, "actions": sorted(actions), "forms": list(forms)}
@@ -85,6 +94,52 @@ class _Record:
 def _scope_forms(provider: str, key: str) -> tuple[str, ...]:
     name = _SCOPE_KEY_ALIASES.get(canonical_key(key), key)
     return _SCOPE_FORMS[provider].get(name, ())
+
+
+def _given(provider: str, scope: dict[str, Any]) -> set[str]:
+    """The keys of ``scope`` a command is completed with the rule's own value for (``-n``,
+    ``--region``...): the ones whose absence is said in words."""
+    return {key for key in scope if _scope_forms(provider, key)}
+
+
+def _asks(c: Constraint, intent: InfrastructureIntent, given: set[str]) -> set[str] | None:
+    """The notes with which the client asks about ``intent`` under ``c``, as the store finds
+    them (``get_scope_unresolved``, ``get_manifest_unresolved``, ``get_runtime_unresolved``):
+    none when the rest of the scope is not met, and None when ``c`` decides the intent
+    outright. The ``given`` keys count as met unless the intent leaves them unresolved. A
+    dry run is allowed whatever a rule says, so it is never an ask."""
+    if intent.params.get("dry_run") is True:
+        return set()
+    unknown = _unresolved_scope_keys(c.scope, intent)
+    gone = {canonical_key(key) for key in unknown}
+    rest = {key: value for key, value in c.scope.items()
+            if key not in unknown and key not in given}
+    if not scope_matches(
+            rest, {k: v for k, v in intent.metadata.items() if canonical_key(k) not in gone},
+            {k: v for k, v in intent.params.items() if canonical_key(k) not in gone}):
+        return set()
+    if resource_matches(c.resource_pattern, intent):
+        return {f"{key}-unresolved" for key in unknown} or None
+    notes = set()
+    if (intent.params.get("manifest_not_inspected") is True
+            and not c.resource_pattern.startswith("manifest/")):
+        notes.add(MANIFEST)
+    if _may_be_unresolved_target(c.resource_pattern, intent):
+        notes.add(TARGET)
+    return notes
+
+
+def _value(expected: Any) -> str | None:
+    """A value the rule's ``expected`` matches, as a command line gives it."""
+    if isinstance(expected, list):
+        expected = expected[0] if expected else None
+    if isinstance(expected, bool):
+        return "true" if expected else "false"
+    if isinstance(expected, (int, float)):
+        return str(expected)
+    if isinstance(expected, str):
+        return _sample(_glob_tokens(expected))
+    return None
 
 
 def coverage_lines(rule: dict[str, Any]) -> list[str]:
@@ -182,9 +237,17 @@ _FILL = {
     "SOURCE": "secret/s", "PORT": "80", "COUNT": "3", "RESOURCE": "cpu", "QUANTITY": "1",
     "EFFECT": "NoSchedule",
 }
+_WORD = re.compile(r"[A-Z]{2,}")
+_PAIR = re.compile(r"(?:--[a-z-]+=)?[A-Z]+=[A-Z]+")  # KEY=VALUE, --limits=RESOURCE=QUANTITY
+
+
+class _Set(str):
+    """A word of a command that already holds a rule's value: not one to fill."""
+
+
 # Everything a command can give about where it runs, so what a probe leaves unresolved is
 # unresolved however the command is completed.
-_GIVEN = "kubectl --context c --cluster c --user u -n ns "
+_GIVEN = ("kubectl", "--context", "c", "--cluster", "c", "--user", "u", "-n", "ns")
 # A rule on every kind (`*/web`) is probed on one kind of each sort.
 _SAMPLE_KINDS = ("deployment", "pod", "service", "configmap", "secret", "node",
                  "horizontalpodautoscaler")
@@ -196,11 +259,15 @@ def _is_builtin(kind: str) -> bool:
     return kind in _KUBECTL_BUILTIN_NAMES
 
 
-@lru_cache(maxsize=4096)
-def _read(command: str) -> tuple[InfrastructureIntent, ...]:
+@lru_cache(maxsize=8192)
+def _read(argv: tuple[str, ...]) -> tuple[InfrastructureIntent, ...]:
+    """The client's intents for a kubectl command; empty when the parser refuses it."""
     from aegis_core.parser import from_argv
 
-    intents = from_argv(shlex.split(_GIVEN + command))
+    try:
+        intents = from_argv([*_GIVEN, *argv])
+    except ValueError:
+        return ()
     for intent in intents:
         intent.metadata["env"] = "e"
     return tuple(intents)
@@ -215,12 +282,68 @@ def _raw_path(kind: str) -> str:
     return f"{root}{'/namespaces/ns' if namespaced else ''}/{resource}"
 
 
-def _fill(command: str, kind: str, category: str, name: str) -> str:
+def _fill(words: Iterable[str], kind: str, category: str, name: str) -> tuple[str, ...]:
     values = {**_FILL, "KIND": kind, "CATEGORY": category, "COLLECTION": _raw_path(kind),
               "OBJECT": f"{_raw_path(kind)}/{name}", "NAME": name}
-    for word, value in values.items():
-        command = command.replace(word, value)
-    return command
+    return tuple(word if isinstance(word, _Set) else
+                 _WORD.sub(lambda m: values.get(m[0], m[0]), word) for word in words)
+
+
+@lru_cache(maxsize=256)
+def _kubectl_flags(command: str) -> dict[str, str]:
+    """``{canonical key: flag}`` of the flags the kubectl command of a form has, its own and
+    the global ones, and ``{-letter: flag}`` of its letters, from the parser's table of
+    ``kubectl <command> --help`` (``-l`` is --selector on delete and --labels on expose)."""
+    from aegis_core.parser import _KUBECTL_TABLE, _kubectl_letters
+
+    words = []
+    for word in command.split(" "):
+        if not word.islower() or word.startswith("-"):
+            break
+        words.append(word)
+    while words and " ".join(words) not in _KUBECTL_TABLE:
+        words.pop()
+    own = _KUBECTL_TABLE.get(" ".join(words), {}) if words else {}
+    flags = {canonical_key(flag): flag for flag in (*_KUBECTL_TABLE["options"], *own)}
+    letters = _kubectl_letters(" ".join(words) or None)
+    return {**flags, **{f"-{letter}": flag for letter, (flag, _kind) in letters.items()}}
+
+
+def _kubectl_tries(command: str, scope: dict[str, Any],
+                   given: set[str]) -> list[tuple[str, ...]]:
+    """``command`` (a form of the table) with the rule's scope values in: in the flag or the
+    ``KEY=VALUE`` word of the form that sets the key, or in a flag the command has, added
+    to it. A key the command has no place for is left out, and matching then says the scope
+    is not met. The form as it is comes last: an added flag can change what a command does."""
+    words = command.split(" ")
+    added: list[str] = []
+    pair = next((n for n, word in enumerate(words) if _PAIR.fullmatch(word)), None)
+    flags = _kubectl_flags(command)
+    for key, expected in scope.items():
+        value = _value(expected)
+        if key in given or value is None:
+            continue
+        want = canonical_key(key)
+        at = next((n for n, word in enumerate(words) if word.startswith("-") and want in (
+            canonical_key(word.lstrip("-").partition("=")[0]),
+            canonical_key(flags.get(str(word), "")))), None)
+        if at is not None and "=" in words[at]:
+            words[at] = _Set(f"{words[at].partition('=')[0]}={value}")
+        elif at is not None and at + 1 < len(words) and _WORD.fullmatch(words[at + 1]):
+            words[at + 1] = _Set(value)
+        elif at is not None:
+            continue  # the form has the flag already, with no value to set (--all)
+        elif "." in key and pair is not None:
+            head = words[pair][:words[pair].index("=") + 1] if words[pair].startswith("-") else ""
+            leaf = key.rpartition(".")[2]
+            if not isinstance(words[pair], _Set):
+                words[pair] = _Set(f"{head}{leaf}={value}")
+            elif not head:
+                words.insert(pair + 1, _Set(f"{leaf}={value}"))
+        elif want in flags:
+            added.append(_Set(f"--{flags[want]}" if expected is True
+                              else f"--{flags[want]}={value}"))
+    return [(*words, *added), tuple(words)] if added else [tuple(words)]
 
 
 def _glob_tokens(glob: str) -> list[str]:
@@ -236,39 +359,30 @@ def _sample(tokens: Iterable[str]) -> str:
 
 
 def _probe_names(command: str, pattern: str) -> list[str]:
-    """The names a command is tried with. ``--append-hash`` creates NAME-<hash>, so a rule
-    on one object is only about it when that object's name can start with some ``NAME-``."""
-    names = [_PROBE]
+    """The names a command is tried with: one no rule names and one the rule matches.
+    ``--append-hash`` creates NAME-<hash>, so a rule on one object is only about it when
+    that object's name can start with some ``NAME-``."""
+    tokens = _glob_tokens(pattern.partition("/")[2])
+    names = [_PROBE, _sample(tokens) or _PROBE]
     if "--append-hash" in command:
-        tokens = _glob_tokens(pattern.partition("/")[2])
         names += [_sample(tokens[:n]) for n in range(1, len(tokens))
                   if fnmatchcase("-", tokens[n])]
-    return names
+    return list(dict.fromkeys(names))
 
 
-def _client_notes(c: Constraint, command: str) -> set[tuple[str, str]]:
-    """``(note, action)`` for each ask of the client under ``c`` on ``command``; empty when
+def _client_notes(c: Constraint, argv: tuple[str, ...]) -> set[tuple[str, str]]:
+    """``(note, action)`` for each ask of the client under ``c`` on a command; empty when
     ``c`` applies outright to anything the command does, since the client then decides."""
     notes: set[tuple[str, str]] = set()
-    for intent in _read(command):
+    given = _given("kubernetes", c.scope)
+    for intent in _read(argv):
         if intent.provider != "kubernetes" or not {intent.action, ANY_ACTION} & c.actions:
             continue
         if "namespace" in c.scope and _kind_is_cluster_scoped(intent.resource):
             continue  # it has no namespace, so the rule never matches it
-        found = set()
-        keys = {f"{key}-unresolved" for key in _unresolved_scope_keys(c.scope, intent)}
-        kind, _, name = intent.resource.partition("/")
-        if resource_matches(c.resource_pattern, intent):
-            if not keys:
-                return set()
-            found |= keys
-        else:
-            if intent.params.get("manifest_not_inspected") is True:
-                found.add(MANIFEST)
-            if _may_be_unresolved_target(c.resource_pattern, intent):
-                found.add(TARGET)
-        if name == _PROBE and c.resource_pattern.partition("/")[0] in ("*", kind):
-            found |= keys  # the same command on an object the rule names
+        found = _asks(c, intent, given)
+        if found is None:
+            return set()
         notes |= {(note, intent.action) for note in found}
     return notes
 
@@ -278,6 +392,12 @@ def kubernetes_unresolved(
 ) -> list[dict[str, Any]]:
     """The record for a compiled rule; ``enforced`` is each ``(kind, kind flags, action)`` its
     policy covers. A rule's other actions are not listed: the policy does not decide them."""
+    return _kubernetes_record(c, enforced).entries()
+
+
+def _kubernetes_record(
+    c: Constraint, enforced: Iterable[tuple[str, frozenset[str], str]],
+) -> _Record:
     from aegis_core.compile.kubernetes import REGISTRY
     from aegis_core.parser import _KUBECTL_CATEGORIES, _KUBECTL_CUSTOM_KIND_VERBS
 
@@ -286,6 +406,7 @@ def kubernetes_unresolved(
     kinds = {kind for kind, _flags, _action in enforced}
     covered = {action for _kind, _flags, action in enforced}
     shown = next(iter(kinds)) if len(kinds) == 1 and "*" not in kinds else "KIND"
+    given = _given("kubernetes", c.scope)
     for key in c.scope:
         if forms := _scope_forms("kubernetes", key):
             record.add(f"{key}-unresolved", {a for _k, _f, a in enforced}, forms)
@@ -297,15 +418,16 @@ def kubernetes_unresolved(
                 if (rule_action not in (action, ANY_ACTION) or not _applies(action, kind, flags)
                         or (only is not None and kind not in only)):
                     continue
+                tries = _kubectl_tries(command, c.scope, given)
                 for category in _KUBECTL_CATEGORIES if "CATEGORY" in command else ("",):
                     form = "kubectl " + command.replace("KIND", shown).replace(
                         "CATEGORY", category)
-                    for name in _probe_names(command, c.resource_pattern):
-                        for note, asked in _client_notes(
-                                c, _fill(command, kind, category, name)):
+                    for tried in (_fill(attempt, kind, category, name) for attempt in tries
+                                  for name in _probe_names(command, c.resource_pattern)):
+                        for note, asked in _client_notes(c, tried):
                             if rule_action == ANY_ACTION or asked in covered:
                                 record.add(note, {ANY_ACTION if rule_action == ANY_ACTION
-                                                  else asked}, [form])
+                                                  else asked}, [form], (*_GIVEN, *tried))
         if rule_kind != "*" and not _is_builtin(rule_kind):
             # `widgets` may be the plural or short name of any custom kind
             for verb in sorted(_KUBECTL_CUSTOM_KIND_VERBS):
@@ -314,31 +436,35 @@ def kubernetes_unresolved(
                     record.add(TARGET, {rule_action}, [
                         f"kubectl {verb} with another name of {rule_kind} (its plural or a "
                         "short name)"])
-    return record.entries()
+    return record
 
 
 # --- aws ----------------------------------------------------------------------------------------
 
-_AWS_GIVEN = " --region r --profile p"
+_AWS_GIVEN = ("--region", "r", "--profile", "p")
 _INPUT = " --cli-input-json file://FILE"
 _AWS_FILL = {"FILE": "f", "DIR": "d"}
 # The high-level s3 commands, which take no --cli-input-json: with a bucket, the IAM action.
 _S3_FORMS = (("aws s3 rm s3://BUCKET --recursive", "s3:DeleteObject"),
+             ("aws s3 rm s3://BUCKET/KEY", "s3:DeleteObject"),
              ("aws s3 mv s3://BUCKET DIR --recursive", "s3:DeleteObject"),
+             ("aws s3 mv s3://BUCKET/KEY FILE", "s3:DeleteObject"),
              ("aws s3 sync DIR s3://BUCKET --delete", "s3:DeleteObject"),
              ("aws s3 cp DIR s3://BUCKET --recursive", "s3:PutObject"),
+             ("aws s3 cp FILE s3://BUCKET/KEY", "s3:PutObject"),
              ("aws s3 mv DIR s3://BUCKET --recursive", "s3:PutObject"),
+             ("aws s3 mv FILE s3://BUCKET/KEY", "s3:PutObject"),
              ("aws s3 sync DIR s3://BUCKET", "s3:PutObject"))
 
 
-@lru_cache(maxsize=8192)
-def _read_aws(command: str) -> tuple[InfrastructureIntent, ...]:
+@lru_cache(maxsize=16384)
+def _read_aws(argv: tuple[str, ...]) -> tuple[InfrastructureIntent, ...]:
     """The client's intents for an aws command, all it leaves to the configuration given;
     empty when the parser refuses it."""
     from aegis_core.parser import from_argv, lift_config_mark
 
     try:
-        intents = from_argv(shlex.split(command + _AWS_GIVEN))
+        intents = from_argv([*argv, *_AWS_GIVEN])
     except ValueError:
         return ()
     for intent in intents:
@@ -378,19 +504,50 @@ def _iam_name(command: str) -> str:
     return name
 
 
-def _aws_commands(c: Constraint, rtype: str, iam: Iterable[str]) -> Iterable[tuple[str, str]]:
-    """``(form, the command it is tried as)`` for the operations whose IAM action is one of
+def _aws_tries(form: str, scope: dict[str, Any], options: Iterable[str],
+               values: dict[str, str]) -> list[tuple[str, ...]]:
+    """``form`` as commands to try: its upper-case words filled from ``values``, with and
+    without the rule's scope values in the options of the command (``options``) the form
+    does not give. Without comes last: an option given beside an input file is read, so the
+    file no longer decides it."""
+    words = form.split(" ")
+    filled = tuple(re.sub("|".join(values), lambda m: values[m[0]], word) for word in words)
+    named = {canonical_key(option): option for option in options}
+    added: list[str] = []
+    for key, expected in scope.items():
+        option, value = named.get(canonical_key(key)), _value(expected)
+        if option is None or f"--{option}" in words or value is None:
+            continue
+        if isinstance(expected, bool):
+            flag = option if expected else f"no-{option}"
+            added += [f"--{flag}"] if flag in options else []
+        else:
+            added += [f"--{option}", value]
+    return [(*filled, *added), filled] if added else [filled]
+
+
+def _aws_commands(
+    c: Constraint, rtype: str, iam: Iterable[str],
+) -> Iterable[tuple[str, tuple[str, ...]]]:
+    """``(form, a command it is tried as)`` for the operations whose IAM action is one of
     ``iam``. NAME is tried as a name the rule matches."""
+    from aegis_core.parser import _aws_s3_spec
+
     service = rtype.partition("/")[0]
     parts = c.resource_pattern.split("/", 2)
     name = _sample(_glob_tokens(parts[2] if len(parts) == 3 else "*"))
     bucket = name.split("/")[0]
+    values = {**_AWS_FILL, "BUCKET": bucket, "NAME": name,
+              "KEY": _value(c.scope.get("key")) or "k",
+              "ARN": f"arn:aws:secretsmanager:r:123456789012:secret:{name}-AbCdEf"}
     granted = {action.partition(":")[2].lower() for action in iam}
+    keys = {canonical_key(key) for key in c.scope}
     for command, naming, options in _aws_operations(service):
         if _iam_name(command) not in granted:
             continue
         # a scope key given by a file, or left to the input
-        keyed = [f" --{key} file://FILE" for key in c.scope if key in options - naming]
+        keyed = [f" --{option} file://FILE" for option in sorted(options - naming)
+                 if canonical_key(option) in keys]
         if service == "s3":
             forms = [command + _INPUT] + [f"{command} --bucket BUCKET{rest}"
                                           for rest in ("", _INPUT, *keyed)]
@@ -405,15 +562,17 @@ def _aws_commands(c: Constraint, rtype: str, iam: Iterable[str]) -> Iterable[tup
             if service == "secretsmanager" and "secret-id" in naming:
                 forms.append(f"{command} --secret-id ARN")
         for form in forms:
-            values = {**_AWS_FILL, "BUCKET": bucket, "NAME": name,
-                      "ARN": f"arn:aws:secretsmanager:r:123456789012:secret:{name}-AbCdEf"}
-            filled = [re.sub("|".join(values), lambda m: values[m[0]], word)
-                      for word in form.split(" ")]
-            yield form, shlex.join(filled)
-    if service == "s3":
-        for form, action in _S3_FORMS:
-            if action in iam:
-                yield form, shlex.join(w.replace("BUCKET", bucket) for w in form.split(" "))
+            for tried in _aws_tries(form, c.scope, options, values):
+                yield form, tried
+    for form, action in _S3_FORMS if service == "s3" else ():
+        if action not in iam:
+            continue
+        options = _aws_s3_spec(form.split(" ")[2]).get("o", {})
+        # an option of the command read from a file (--exclude file://FILE)
+        for keyed in ("", *(f" --{option} file://FILE" for option in sorted(options)
+                            if canonical_key(option) in keys)):
+            for tried in _aws_tries(form + keyed, c.scope, options, values):
+                yield form + keyed, tried
 
 
 def aws_unresolved(
@@ -421,29 +580,31 @@ def aws_unresolved(
 ) -> list[dict[str, Any]]:
     """The record for a compiled rule; ``enforced`` is each ``(resource type, action, IAM
     actions)`` its statements cover."""
+    return _aws_record(c, enforced).entries()
+
+
+def _aws_record(c: Constraint, enforced: Iterable[tuple[str, str, Iterable[str]]]) -> _Record:
     record = _Record()
     enforced = list(enforced)
     for key in c.scope if enforced else ():
         if forms := _scope_forms("aws", key):
             record.add(f"{key}-unresolved", {action for _type, action, _iam in enforced}, forms)
     for rtype, action, iam in enforced:
-        for form, command in _aws_commands(c, rtype, tuple(iam)):
-            for note, asked in _aws_notes(c, _read_aws(command)):
+        for form, tried in _aws_commands(c, rtype, tuple(iam)):
+            for note, asked in _aws_notes(c, _read_aws(tried)):
                 if asked == action:
-                    record.add(note, {action}, [form])
-    return record.entries()
+                    record.add(note, {action}, [form], tried)
+    return record
 
 
 def _aws_notes(c: Constraint, intents: Iterable[InfrastructureIntent]) -> set[tuple[str, str]]:
     notes: set[tuple[str, str]] = set()
+    given = _given("aws", c.scope)
     for intent in intents:
         if intent.provider != "aws" or not {intent.action, ANY_ACTION} & c.actions:
             continue
-        if resource_matches(c.resource_pattern, intent):
-            keys = _unresolved_scope_keys(c.scope, intent)
-            if not keys:
-                return set()  # the rule applies to the command outright
-            notes |= {(f"{key}-unresolved", intent.action) for key in keys}
-        elif _may_be_unresolved_target(c.resource_pattern, intent):
-            notes.add((TARGET, intent.action))
+        found = _asks(c, intent, given)
+        if found is None:
+            return set()  # the rule applies to the command outright
+        notes |= {(note, intent.action) for note in found}
     return notes

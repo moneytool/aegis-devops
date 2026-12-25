@@ -3,6 +3,7 @@ asks while the compiled policy still decides."""
 
 import hashlib
 import json
+import re
 import shlex
 
 import pytest
@@ -103,6 +104,55 @@ def test_a_listed_form_is_one_the_client_asks_about(tmp_path, pattern, action, s
     assert form in _forms(_cov(_compile(tmp_path, rule), "r")["client_unresolved"], note)
 
 
+@pytest.mark.parametrize("pattern,action,scope,command,gone", [
+    # delete has no --replicas, and a manifest nobody read gives no replica count
+    ("deployment/web", "delete", {"replicas": 1}, "delete deployment --all", "kubectl"),
+    ("deployment/web", "delete", {"replicas": 1}, "delete -f f.yaml", "kubectl"),
+    ("deployment/web", "apply", {"replicas": 1}, "apply -f f.yaml", "kubectl"),
+    ("deployment/web", "*", {"replicas": 1}, "delete deployment -l a=b", "kubectl delete"),
+    ("deployment/web", "*", {"replicas": 1}, "rollout restart deployment", "kubectl rollout"),
+    ("deployment/web", "label", {"annotations.a": "b"}, "label deployment --all a=b",
+     "kubectl"),
+    ("node/n1", "taint", {"force": True}, "taint node --all k=v:NoSchedule", "kubectl"),
+])
+def test_a_form_that_cannot_meet_the_rest_of_the_scope_is_not_listed(
+        tmp_path, pattern, action, scope, command, gone):
+    """The client allows these commands: nothing they can say meets the rule's other scope
+    keys, so the rule is not about them."""
+    rule = _rule("r", pattern, [action], scope=scope)
+    assert _ask(rule, f"kubectl {GIVEN} -n p {command}") == ({"ALLOW"}, set())
+    cov = _cov(_compile(tmp_path, rule), "r")
+    assert cov.get("enforced"), "compiled, so the record is about something"
+    assert not [f for e in cov["client_unresolved"] for f in e["forms"] if f.startswith(gone)
+                and not f.startswith("kubectl scale")]
+
+
+@pytest.mark.parametrize("pattern,action,scope,command,note,form", [
+    # the rest of the scope is met by a flag the command has, or by the value it sets
+    ("deployment/web", "delete", {"force": True}, "delete deployment --all --force",
+     "target-unresolved", "kubectl delete deployment --all"),
+    ("deployment/web", "delete", {"grace-period": 0}, "delete deployment -l a=b --grace-period=0",
+     "target-unresolved", "kubectl delete deployment -l SELECTOR"),
+    ("deployment/web", "delete", {"force": True}, "delete -f f.yaml --force",
+     "manifest-not-inspected", "kubectl delete -f FILE"),
+    ("deployment/web", "label", {"labels.env": "prod"}, "label deployment --all env=prod",
+     "target-unresolved", "kubectl label deployment --all KEY=VALUE"),
+    ("deployment/web", "set-image", {"images.app": "nginx:*"},
+     "set image deployment --all app=nginx:1", "target-unresolved",
+     "kubectl set image deployment --all CONTAINER=IMAGE"),
+    ("deployment/web", "delete", {"selector": "app=web"}, "delete deployment -l app=web",
+     "target-unresolved", "kubectl delete deployment -l SELECTOR"),
+    ("deployment/web", "*", {"replicas": 1}, "scale deployment --all --replicas=1",
+     "target-unresolved", "kubectl scale deployment --all --replicas=COUNT"),
+])
+def test_a_form_whose_completion_meets_the_rest_of_the_scope_is_listed(
+        tmp_path, pattern, action, scope, command, note, form):
+    rule = _rule("r", pattern, [action], scope=scope)
+    assert _ask(rule, f"kubectl {GIVEN} -n p {command}") == ({"ESCALATE"}, {note})
+    cov = _cov(_compile(tmp_path, rule), "r")
+    assert form in _forms(cov["client_unresolved"], note)
+
+
 @pytest.mark.parametrize("key,command,form", [
     ("namespace", f"kubectl {GIVEN} delete deploy web", "no -n or --namespace"),
     ("namespace", f"kubectl {GIVEN} delete deploy web -A", "with -A"),
@@ -155,8 +205,8 @@ def test_the_record_is_what_the_interceptor_does_on_every_form(tmp_path, pattern
                     unresolved._applies(own, kind, flags):
                 continue
             for category in ("all", "api-extensions") if "CATEGORY" in command else ("",):
-                filled = unresolved._fill(command, kind, category, "aegis-probe")
-                verdicts, notes = _ask(rule, f"kubectl {GIVEN} -n ns {filled}")
+                filled = unresolved._fill(command.split(" "), kind, category, "aegis-probe")
+                verdicts, notes = _ask(rule, ["kubectl", *GIVEN.split(), "-n", "ns", *filled])
                 if verdicts & {"BLOCK"} or "ESCALATE" not in verdicts:
                     continue
                 shown = kind if len(enforced) == 1 and "*" not in enforced else "KIND"
@@ -167,6 +217,105 @@ def test_the_record_is_what_the_interceptor_does_on_every_form(tmp_path, pattern
     by_name = {(n, f) for n, f in listed if "--append-hash" in f or "--overrides" in f}
     assert asked <= listed
     assert listed - in_words - by_name <= asked
+
+
+@pytest.fixture
+def records(monkeypatch):
+    """The records made while compiling, by rule id: each keeps the command every form was
+    tried as."""
+    made = {}
+    for name in ("_kubernetes_record", "_aws_record"):
+        def keep(c, enforced, real=getattr(unresolved, name)):
+            made[c.id] = real(c, enforced)
+            return made[c.id]
+        monkeypatch.setattr(unresolved, name, keep)
+    return made
+
+
+def _completes(form, argv):
+    """Whether ``argv`` is ``form`` completed: its words in order, an upper-case word as any
+    value, with nothing but more words between them."""
+    rest = iter(argv)
+    for word in form.split(" "):
+        shape = re.compile("".join(".+" if part.isupper() and len(part) > 1 else re.escape(part)
+                                   for part in re.split("([A-Z]{2,})", word)))
+        if not any(shape.fullmatch(have) for have in rest):
+            return False
+    return True
+
+
+def _in_words(form):
+    return form.startswith("a command") or "another name" in form
+
+
+def _every_listed_form_asks(rule, cov, record, given=()):
+    """Each form of the report was tried as a command that completes it, and on that command
+    the real interceptor asks, with the note it is listed under, and blocks nothing."""
+    listed = {(e["note"], form) for e in cov["client_unresolved"] for form in e["forms"]
+              if not _in_words(form)}
+    assert listed == set(record.tried if record else ())
+    for (note, form), argv in (record.tried if record else {}).items():
+        assert _completes(form, argv), (form, argv)
+        verdicts, notes = _ask(rule, [*argv, *given])
+        assert "ESCALATE" in verdicts and "BLOCK" not in verdicts and note in notes, (
+            note, form, argv, verdicts, notes)
+    return listed
+
+
+K8S_SCOPES = [{}, {"namespace": "ns"}, {"replicas": 1}, {"force": True}, {"force": False},
+              {"grace-period": 0, "namespace": "ns"}, {"labels.env": "prod"},
+              {"labels.env": "prod", "labels.tier": "db"}, {"annotations.owner": "a*"},
+              {"selector": "app=web"}, {"images.app": "nginx:*"}, {"variables.MODE": "x"},
+              {"limits.cpu": "2"}, {"data.x": "1"}, {"image": "nginx*"}, {"port": "8080"},
+              {"max": 5}, {"overrides": "{}"}, {"dry-run": "server"}, {"all": True},
+              {"cascade": ["orphan", "foreground"]}, {"nosuchkey": "v"}]
+
+
+@pytest.mark.parametrize("pattern,action", [
+    ("deployment/web", "*"), ("deployment/*", "*"), ("*/web", "*"), ("pod/web-0", "*"),
+    ("configmap/app-*", "*"), ("secret/a-b", "create"), ("service/web", "*"),
+    ("horizontalpodautoscaler/web", "*"), ("node/n1", "*"), ("widget/foo", "*"),
+    ("deployment/web", "delete"), ("deployment/web", "scale"), ("deployment/web", "label"),
+    ("*/*", "delete"),
+])
+@pytest.mark.parametrize("scope", K8S_SCOPES, ids=lambda s: ",".join(s) or "none")
+def test_every_listed_kubectl_form_is_one_the_interceptor_asks_about(tmp_path, records, pattern,
+                                                                    action, scope):
+    rule = _rule("r", pattern, [action], scope=scope)
+    cov = _cov(_compile(tmp_path, rule), "r")
+    _every_listed_form_asks(rule, cov, records.get("r"))
+
+
+@pytest.mark.parametrize("action,command,kind", [
+    ("delete", "delete KIND --all", "deployment"), ("delete", "delete -f FILE", "deployment"),
+    ("apply", "apply -k DIR", "deployment"), ("label", "label KIND -l SELECTOR KEY=VALUE", "pod"),
+    ("scale", "scale KIND --all --replicas=COUNT", "deployment"),
+    ("create", "expose TYPE -l SELECTOR --port=PORT", "service"),
+    ("drain", "drain -l SELECTOR", "node"), ("rollout-undo", "rollout undo KIND", "deployment"),
+])
+def test_a_flag_that_meets_the_scope_keeps_its_form_listed(tmp_path, action, command, kind):
+    """Over every flag kubectl has on the command: when the real interceptor asks about the
+    form with that flag, under a rule scoped on it, the form is listed."""
+    assert (action, command) in {(a, c) for a, c, _k in unresolved._FORMS}
+    filled = unresolved._fill(command.split(" "), kind, "all", "aegis-probe")
+    asked = 0
+    for flag in sorted(set(unresolved._kubectl_flags(command).values())):
+        if f"--{flag}" in filled or any(word.startswith(f"--{flag}=") for word in filled):
+            continue
+        for value, word in ((True, f"--{flag}"), ("v", f"--{flag}=v"), (7, f"--{flag}=7")):
+            rule = _rule("r", f"{kind}/web", [action], scope={flag: value})
+            try:
+                verdicts, notes = _ask(rule, ["kubectl", *GIVEN.split(), "-n", "ns", *filled, word])
+            except ValueError:
+                continue  # kubectl refuses the flag written so
+            cov = _cov(_compile(tmp_path, rule), "r")
+            if "ESCALATE" not in verdicts or "BLOCK" in verdicts or not cov.get("enforced"):
+                continue
+            asked += 1
+            listed = {form for e in cov["client_unresolved"] if e["note"] in notes
+                      for form in e["forms"]}
+            assert "kubectl " + command.replace("KIND", kind) in listed, (flag, value, notes)
+    assert asked > 5
 
 
 def test_the_form_table_covers_the_kubectl_writes_that_can_leave_a_target_open():
@@ -251,6 +400,31 @@ def _aws_record(tmp_path, rule):
      "aws rds delete-db-instance --db-instance-identifier d --cli-input-json file://x",
      "skip-final-snapshot-unresolved",
      "aws rds delete-db-instance --db-instance-identifier NAME --cli-input-json file://FILE"),
+    ("rds/db-instance/d", "delete", {"final_db_snapshot_identifier": "last"},
+     "aws rds delete-db-instance --db-instance-identifier d "
+     "--final-db-snapshot-identifier file://x", "final_db_snapshot_identifier-unresolved",
+     "aws rds delete-db-instance --db-instance-identifier NAME "
+     "--final-db-snapshot-identifier file://FILE"),
+    # an option of a high-level s3 command read from a file
+    ("s3/bucket/b", "delete", {"exclude": "*.tmp"},
+     "aws s3 rm s3://b --recursive --exclude file://filters", "exclude-unresolved",
+     "aws s3 rm s3://BUCKET --recursive --exclude file://FILE"),
+    ("s3/bucket/b", "delete", {"exclude": "*.tmp"},
+     "aws s3 rm s3://b/x --exclude file://filters", "exclude-unresolved",
+     "aws s3 rm s3://BUCKET/KEY --exclude file://FILE"),
+    ("s3/bucket/b", "put", {"content-type": "text/plain"},
+     "aws s3 cp local s3://b/x --content-type file://type", "content-type-unresolved",
+     "aws s3 cp FILE s3://BUCKET/KEY --content-type file://FILE"),
+    ("s3/bucket/b", "put", {"content-type": "text/plain"},
+     "aws s3 sync d s3://b --content-type file://type", "content-type-unresolved",
+     "aws s3 sync DIR s3://BUCKET --content-type file://FILE"),
+    # the rest of the scope is met by the operation itself, or by an option beside the file
+    ("rds/db-instance/prod", "*", {"raw_action": "delete-db-instance"},
+     "aws rds delete-db-instance --cli-input-json file://x", "target-unresolved",
+     "aws rds delete-db-instance --cli-input-json file://FILE"),
+    ("kms/key-deletion/k1", "schedule", {"pending-window-in-days": 7},
+     "aws kms schedule-key-deletion --key-id alias/a --pending-window-in-days 7",
+     "target-unresolved", "aws kms schedule-key-deletion --key-id alias/NAME"),
 ])
 def test_aws_form_the_client_asks_about(tmp_path, pattern, action, scope, command, note, form):
     rule = _aws_rule("r", pattern, [action], scope=scope)
@@ -276,6 +450,14 @@ def test_aws_form_the_client_asks_about(tmp_path, pattern, action, scope, comman
      "BLOCK", "aws"),
     ("sqs/queue/*", "delete", {}, "aws sqs delete-queue --cli-input-json file://x", "BLOCK",
      "aws"),
+    # no completion of the command meets the rest of the scope: the client allows it
+    ("rds/db-instance/prod", "*", {"raw_action": "delete-db-instance"},
+     "aws rds stop-db-instance --cli-input-json file://x", "ALLOW", "aws rds stop-db-instance"),
+    ("s3/bucket/b", "delete", {"content-type": "text/plain"},
+     "aws s3 rm s3://b --recursive", "ALLOW", "aws s3 rm"),
+    ("kms/key-deletion/k1", "schedule", {"pending-window-in-days": 7},
+     "aws kms schedule-key-deletion --key-id alias/a --pending-window-in-days 30", "ALLOW",
+     "aws kms schedule-key-deletion --key-id alias/NAME --pending"),
 ])
 def test_aws_form_the_client_decides_is_not_listed(tmp_path, pattern, action, scope, command,
                                                    verdict, absent):
@@ -303,6 +485,61 @@ def test_every_mapped_aws_action_the_client_reads_has_its_input_form(tmp_path):
                 f"{rtype} {action}" not in read_apart), (rtype, action)
     tagging = _aws_record(tmp_path, _aws_rule("r", "s3/bucket/b", ["put"]))
     assert not any("put-bucket-tagging" in f for e in tagging for f in e["forms"])
+
+
+AWS_SCOPES = [{}, {"region": "r"}, {"raw_action": "delete-db-instance"},
+              {"skip-final-snapshot": True}, {"skip-final-snapshot": False},
+              {"exclude": "*.tmp"}, {"content-type": "text/plain"}, {"key": "logs/a"},
+              {"key": "logs/*", "exclude": "*.tmp"}, {"pending-window-in-days": 7},
+              {"force": True}, {"recursive": True}, {"delete": True}, {"acl": "public-read"},
+              {"desired-capacity": 0}, {"version-id": "v1"}, {"nosuchkey": "v"}]
+
+
+@pytest.mark.parametrize("pattern,action", [
+    ("rds/db-instance/prod", "delete"), ("rds/db-instance/prod", "*"),
+    ("rds/db-instance/prod-*", "delete"), ("ec2/instance/i-1", "*"), ("s3/bucket/b", "*"),
+    ("s3/bucket/b", "delete"), ("s3/bucket/b", "put"), ("s3/object/b/k", "*"),
+    ("s3/object/b/logs/*", "delete"), ("kms/key-deletion/k1", "schedule"),
+    ("secretsmanager/secret/s", "*"), ("secretsmanager/secret-value/s", "put"),
+    ("autoscaling/auto-scaling-group/g", "*"), ("dynamodb/table/t", "*"),
+    ("lambda/function/f", "*"), ("iam/role/r", "*"),
+])
+@pytest.mark.parametrize("scope", AWS_SCOPES, ids=lambda s: ",".join(s) or "none")
+def test_every_listed_aws_form_is_one_the_interceptor_asks_about(tmp_path, records, pattern,
+                                                                action, scope):
+    rule = _aws_rule("r", pattern, [action], scope=scope)
+    cov = _rule_cov(_compile_aws(tmp_path, rule), "r")
+    _every_listed_form_asks(rule, cov, records.get("r"), ["--region", "r", "--profile", "p"])
+
+
+@pytest.mark.parametrize("command,action", [
+    ("rm s3://b/x", "delete"), ("rm s3://b --recursive", "delete"), ("mv s3://b/x f", "delete"),
+    ("mv s3://b d --recursive", "delete"), ("sync d s3://b --delete", "delete"),
+    ("cp f s3://b/x", "put"), ("cp d s3://b --recursive", "put"), ("mv f s3://b/x", "put"),
+    ("mv d s3://b --recursive", "put"), ("sync d s3://b", "put"),
+])
+def test_every_aws_s3_option_read_from_a_file_is_listed(tmp_path, command, action):
+    """Over aws-cli's own options of each high-level s3 command: when the real interceptor
+    asks because the option's value is in a file, the report has that form."""
+    from aegis_core.parser import _aws_s3_spec
+
+    name = command.split()[0]
+    asked = 0
+    for option, words in _aws_s3_spec(name)["o"].items():
+        if not words:
+            continue  # a switch takes no value
+        rule = _aws_rule("r", "s3/bucket/b", [action], scope={option: "v"})
+        try:
+            verdicts, notes = _ask(rule, f"aws s3 {command} --{option} file://f")
+        except ValueError:
+            continue
+        if "ESCALATE" not in verdicts or f"{option}-unresolved" not in notes:
+            continue
+        asked += 1
+        forms = _forms(_aws_record(tmp_path, rule), f"{option}-unresolved")
+        assert [f for f in forms if f.startswith(f"aws s3 {name} ")
+                and f.endswith(f" --{option} file://FILE")], (option, forms)
+    assert asked >= 3
 
 
 @pytest.mark.parametrize("key,value", [

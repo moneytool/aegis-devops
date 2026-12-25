@@ -17,7 +17,9 @@ behaviour.
   in a `--cli-input-json file://` file), while the compiled policy still decides on the object itself. Before, the
   report did not mention these requests. Each entry has the client's note
   (`manifest-not-inspected`, `target-unresolved`, `<key>-unresolved`), the rule's actions and the
-  forms; the list is empty when there are none or the rule compiled to nothing. The field is new
+  forms; the list is empty when there are none or the rule compiled to nothing. A form is listed
+  only when some completion of it meets the rest of the rule's scope and the client then asks; the
+  limits of the list are in docs/server-side.md. The field is new
   and no other field changes. The compiled policies, statuses and client verdicts are unchanged,
   but `--check` reports `coverage.json`, `coverage.md` and `manifest.json` as different until the
   output is compiled again.
