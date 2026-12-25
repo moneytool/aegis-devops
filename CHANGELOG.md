@@ -8,6 +8,20 @@ behaviour.
 
 ## [Unreleased]
 
+### Added
+
+- `aegis compile kubernetes` and `aegis compile aws`: every rule in `coverage.json` has a
+  `client_unresolved` list, and `coverage.md` shows it. It names the request forms on which the
+  client asks because it cannot tell what the command reaches (`kubectl apply -f FILE`, `kubectl
+  delete deployment -l SELECTOR`, no `-n` under a namespace-scoped rule, an aws target in
+  `--cli-input-json`), while the compiled policy still decides on the object itself. Before, the
+  report did not mention these requests. Each entry has the client's note
+  (`manifest-not-inspected`, `target-unresolved`, `<key>-unresolved`), the rule's actions and the
+  forms; the list is empty when there are none or the rule compiled to nothing. The field is new
+  and no other field changes. The compiled policies, statuses and client verdicts are unchanged,
+  but `--check` reports `coverage.json`, `coverage.md` and `manifest.json` as different until the
+  output is compiled again.
+
 ## [1.6.0] — 2026-12-16
 
 ### Changed
