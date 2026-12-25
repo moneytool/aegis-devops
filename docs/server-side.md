@@ -216,7 +216,7 @@ CD, Flux) in `trusted`.
 | `set-resources`, `set-env` | not compiled | not enforced: the client hook decides them; a rule on `patch` or `update` of the kind covers them at admission |
 | `drain` | its cordon; its pod evictions are not tied to the node at admission | partial — add a pod `delete` rule |
 | `exec`, `attach`, `port-forward` | CONNECT on the pod subresource | exact |
-| `delete` on `*/*` scoped to a namespace | also DELETE of that namespace (the client parser emits the same cascade) | exact |
+| `delete` on `*/*` scoped to a namespace | also DELETE of that namespace (the client parser emits the same cascade, and the client asks when the command does not name the namespace: `kubectl delete ns --all`) | exact |
 | `scope.namespace` | `request.namespace`, which must be non-empty | exact; a cluster-scoped kind has no namespace, so it is not enforced there (the client never matches it either) |
 | `scope.env` / `cluster` / `context` | compiled per cluster | exact |
 | other scope keys | dropped | over-enforced |
@@ -287,7 +287,8 @@ Kubernetes and for AWS, has a `client_unresolved` list, and `coverage.md` shows 
   with 3. A form that no completion can bring to meet the scope is left out, because the client
   allows it: under that same rule `kubectl delete deployment --all` is not listed, since `delete`
   has no `--replicas`. For AWS, `--cli-input-yaml file://FILE` counts as
-  `--cli-input-json file://FILE`; input given inline is read. An option whose value is in a file
+  `--cli-input-json file://FILE`, and `fileb://FILE` as `file://FILE`; input given inline is read.
+  An option whose value is in a file
   (`aws s3 rm s3://BUCKET --recursive --exclude file://FILE`) is listed under a rule scoped on that
   option.
 
@@ -307,7 +308,8 @@ Known limits. The list is a record of what was tried, and it is not a proof that
 asks:
 
 - The kubectl forms come from a fixed table of the commands that leave a target open (a manifest,
-  a selector, `--all`, a category, `--raw`, `--overrides`, a file of data, `--append-hash`,
+  a deletion of namespaces it does not name, a selector, `--all`, a category, `--raw`,
+  `--overrides`, a file of data, `--append-hash`,
   `TYPE/NAME`). The aws forms come from aws-cli's own option table, for the operations whose IAM
   action the statement denies, and from the `aws s3` commands. A command outside these can still
   ask.

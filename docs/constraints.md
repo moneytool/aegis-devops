@@ -37,7 +37,10 @@ A plan-level constraint (`../data/plan_constraints.example.yaml`) carries exactl
 predicate instead of a per-intent match, evaluated over every intent from one plan/invocation.
 One kubectl command can be more than one intent: `kubectl cp b web:/a` is two (`pod/web` and `b`),
 `kubectl debug web` and `kubectl run web` are two (`pod/web` and `web/*`), `--copy-to` adds a third
-on `debug`, `--expose` adds a third on `run`, `kubectl exec deploy/web` is two (`deployment/web` and `pod/*`), and `kubectl delete -f x.yaml -f y.yaml` is two (one per file). Each counts toward `max_intents` and
+on `debug`, `--expose` adds a third on `run`, `kubectl exec deploy/web` is two (`deployment/web` and `pod/*`), and `kubectl delete -f x.yaml -f y.yaml` is two (one per file).
+A deletion of namespaces adds `*/*`, once for each one named and once when they are not (`--all`, a selector, and `delete -f`
+or `-k` with `-n`). `aws eks delete-nodegroup --cluster-name c --cli-input-json file://x` is two
+(the name given and `eks/nodegroup/*`). Each counts toward `max_intents` and
 `max_matching`, so a count can rise. A `ratio` can also drop, since the extra intents join its
 denominator: `kubectl cp web:/a b` under a ratio of `web:*` over all intents with `max: 0.75` went
 from 1/1 to 1/2, which passes a ratio that used to fire:
@@ -124,12 +127,26 @@ namespace in the rule's scope still counts (`-n staging` passes a rule scoped to
 `cordon`, `uncordon` and `drain` with `-l` act on every node the selector matches (`node/*`), and
 `logs -l` reads every pod it matches (`pod/*`), as kubectl 1.36 does.
 
+Deleting a namespace deletes everything in it, so a `delete` rule on `*/*` scoped to `namespace:
+prod` covers `kubectl delete namespace prod` too: beside `namespace/prod` the command is `*/*` in
+`prod`. When the command does not say which namespaces it deletes (`kubectl delete ns --all`, `-l`,
+`--field-selector`, `delete --raw /api/v1/namespaces`, `apply --prune` when it may prune
+namespaces), the `*/*` is in an unknown namespace, and the rule escalates with
+`namespace-unresolved: <id>`. `-n` does not choose the namespaces deleted, and neither does the
+kubeconfig context. The same holds for `kubectl -n staging delete -f x.yaml` (and `-k`): kubectl
+ignores `-n` for a Namespace in the file, so the file may delete `prod`. A rule on one kind
+(`pod/*`) is not about the namespace itself and stays out of all of these.
+
 The same holds where other tools pick their targets when they run: `argocd app sync -l` or
 `--project` and `argocd app delete -l` (`app/*`, beside any app named), `flux suspend|resume
 <kind> --all` (`<kind>/*`), `flux reconcile --with-source` (the source kinds the object can
 reference, in any namespace), `helm install --generate-name` (`release/*`), `git filter-repo`
-(`history/*`) and an aws command whose target is in a `--cli-input-json file://` file
-(`<service>/<kind>/*`; inline input is read). A rule on one of them escalates with
+(`history/*`) and an aws command whose target is in a file (`<service>/<kind>/*`): in a
+`--cli-input-json` or `--cli-input-yaml` file (inline input is read), or the value of the flag that
+names it (`--bucket file://b`, `fileb://`; aws-cli 2 does not fetch `http://` values, so a URL is the
+value itself). The part that is known counts: `s3api delete-object --bucket b --key file://k` is any
+object of `b`, and `--bucket file://b --key k` is the key `k` in any
+bucket. A rule on one of them escalates with
 `target-unresolved: <id>`. So does a wildcard bucket (`gcloud storage rm gs://prod-*/x`,
 gsutil): a rule on any bucket the pattern may match (one that can start with `prod-`)
 escalates, while `storage/bucket/*` matches it outright. A wildcard object, `-r`, and aws `s3
@@ -599,7 +616,9 @@ context's namespace, which the argv does not show, and `-A` covers every namespa
 on `namespace` that would otherwise match escalates with the note `namespace-unresolved: <id>`,
 instead of silently not applying: `kubectl rollout restart deploy/web` escalates against a
 `namespace: prod` rule. A cluster-scoped kind (`node`, `namespace`, ...) has no namespace and is
-never affected. (Until 1.0 such a rule simply did not match; reported by a reader on dev.to.)
+never affected, except that deleting a namespace also counts as a deletion of what is in it
+([Kubernetes resource names](#kubernetes-resource-names)).
+(Until 1.0 such a rule simply did not match; reported by a reader on dev.to.)
 A flux command without `-n` is the same: flux uses `flux-system`, or `$FLUX_SYSTEM_NAMESPACE`,
 or with `--ns-follows-kube-context` or `$FLUX_NS_FOLLOWS_KUBE_CONTEXT` the kubeconfig context's
 namespace, and the argv shows none of these variables. The same holds for **`repo`** on gh: without

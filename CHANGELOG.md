@@ -20,9 +20,33 @@ behaviour.
   forms; the list is empty when there are none or the rule compiled to nothing. A form is listed
   only when some completion of it meets the rest of the rule's scope and the client then asks; the
   limits of the list are in docs/server-side.md. The field is new
-  and no other field changes. The compiled policies, statuses and client verdicts are unchanged,
+  and no other field changes. It changes no compiled policy, status or client verdict,
   but `--check` reports `coverage.json`, `coverage.md` and `manifest.json` as different until the
   output is compiled again.
+
+### Fixed
+
+- The client allowed a deletion of namespaces the command does not name under a rule that covers it.
+  With `delete` on `*/*` scoped to `namespace: prod`, `kubectl delete ns prod` was blocked, but
+  `kubectl delete ns --all`, `-l`, `--field-selector`, `delete --raw /api/v1/namespaces` and
+  `apply --prune` limited to namespaces were allowed, although any of them can delete `prod` and
+  the compiled policy denies that. They now escalate with `namespace-unresolved: <id>`. So does
+  `kubectl -n staging delete -f FILE` (and `-k`), which was allowed too: kubectl deletes a Namespace
+  in the file whatever `-n` says. **If agents delete from manifests in another namespace under such a
+  rule, they will now ask.** These commands carry one more intent (`*/*`), which counts in plan
+  constraints.
+- With `--resolve-current-context`, `kubectl apply --prune` was judged as deleting only in the
+  kubeconfig context's namespace. It prunes in the namespaces of the objects applied, which are in the
+  unread manifest, so a namespace-scoped rule now escalates.
+- The client allowed aws commands whose target is in a file it does not read. `aws s3api delete-bucket
+  --bucket file://b` and `aws autoscaling set-desired-capacity --auto-scaling-group-name file://n` were
+  judged on a resource called `file://...`, and `aws s3api delete-object --cli-input-json file://x` on
+  one that no rule on a bucket or key met. A rule that may be about the target now escalates with
+  `target-unresolved: <id>`, for `file://` and `fileb://`, on `s3api`, `s3control` and `autoscaling` as on
+  the other services, and also when the command line gives only a parent's name beside the input file
+  (`aws eks delete-nodegroup --cluster-name c --cli-input-json file://x`). A rule scoped on the flag
+  itself (`role-name`) escalates with `<key>-unresolved: <id>`.
+- `client_unresolved` lists these forms, for the rules the client asks about on them.
 
 ## [1.6.0] — 2026-12-16
 
