@@ -230,6 +230,10 @@ _FORMS: tuple[tuple[str, str, frozenset[str] | None], ...] = tuple(
         ("port-forward", "port-forward TYPE/NAME PORT", ""),
     ))
 
+# The verbs that take a custom kind by another of its names, with the rest of the command.
+_OTHER_NAME = {"annotate": " KEY=VALUE", "delete": "", "edit": "", "label": " KEY=VALUE",
+               "patch": " -p JSON", "scale": " --replicas=COUNT"}
+
 _PROBE = "aegis-probe"
 _FILL = {
     "FILE": f"{_PROBE}.yaml", "DIR": _PROBE, "SELECTOR": "a=b", "TYPE": "deployment",
@@ -429,13 +433,18 @@ def _kubernetes_record(
                                 record.add(note, {ANY_ACTION if rule_action == ANY_ACTION
                                                   else asked}, [form], (*_GIVEN, *tried))
         if rule_kind != "*" and not _is_builtin(rule_kind):
-            # `widgets` may be the plural or short name of any custom kind
-            for verb in sorted(_KUBECTL_CUSTOM_KIND_VERBS):
-                if rule_action in (verb, ANY_ACTION) and verb in (
-                        "annotate", "delete", "edit", "label", "patch", "scale"):
-                    record.add(TARGET, {rule_action}, [
-                        f"kubectl {verb} with another name of {rule_kind} (its plural or a "
-                        "short name)"])
+            # `widgets` may be the plural or short name of any custom kind: tried as the
+            # plural, on a name the rule matches
+            name = _probe_names("", c.resource_pattern)[-1]
+            for verb, rest in _OTHER_NAME.items():
+                if rule_action not in (verb, ANY_ACTION) or verb not in _KUBECTL_CUSTOM_KIND_VERBS:
+                    continue
+                for attempt in _kubectl_tries(f"{verb} KIND NAME{rest}", c.scope, given):
+                    tried = _fill(attempt, f"{rule_kind}s", "", name)
+                    if (TARGET, verb) in _client_notes(c, tried):
+                        record.add(TARGET, {rule_action}, [
+                            f"kubectl {verb} with another name of {rule_kind} (its plural or "
+                            "a short name)"], (*_GIVEN, *tried))
     return record
 
 

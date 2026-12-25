@@ -114,6 +114,8 @@ def test_a_listed_form_is_one_the_client_asks_about(tmp_path, pattern, action, s
     ("deployment/web", "label", {"annotations.a": "b"}, "label deployment --all a=b",
      "kubectl"),
     ("node/n1", "taint", {"force": True}, "taint node --all k=v:NoSchedule", "kubectl"),
+    ("widget/foo", "delete", {"replicas": 1}, "delete widgets foo", "kubectl"),
+    ("widget/foo", "*", {"replicas": 1}, "label widgets foo a=b", "kubectl label"),
 ])
 def test_a_form_that_cannot_meet_the_rest_of_the_scope_is_not_listed(
         tmp_path, pattern, action, scope, command, gone):
@@ -144,6 +146,12 @@ def test_a_form_that_cannot_meet_the_rest_of_the_scope_is_not_listed(
      "target-unresolved", "kubectl delete deployment -l SELECTOR"),
     ("deployment/web", "*", {"replicas": 1}, "scale deployment --all --replicas=1",
      "target-unresolved", "kubectl scale deployment --all --replicas=COUNT"),
+    ("widget/foo", "*", {"replicas": 1}, "scale widgets foo --replicas=1",
+     "target-unresolved", "kubectl scale with another name of widget (its plural or a short "
+     "name)"),
+    ("widget/foo", "patch", {"type": "merge"}, "patch widgets foo -p {} --type=merge",
+     "target-unresolved", "kubectl patch with another name of widget (its plural or a short "
+     "name)"),
 ])
 def test_a_form_whose_completion_meets_the_rest_of_the_scope_is_listed(
         tmp_path, pattern, action, scope, command, note, form):
@@ -245,7 +253,7 @@ def _completes(form, argv):
 
 
 def _in_words(form):
-    return form.startswith("a command") or "another name" in form
+    return form.startswith("a command")
 
 
 def _every_listed_form_asks(rule, cov, record, given=()):
@@ -255,7 +263,7 @@ def _every_listed_form_asks(rule, cov, record, given=()):
               if not _in_words(form)}
     assert listed == set(record.tried if record else ())
     for (note, form), argv in (record.tried if record else {}).items():
-        assert _completes(form, argv), (form, argv)
+        assert _completes(form, argv) or "another name" in form, (form, argv)
         verdicts, notes = _ask(rule, [*argv, *given])
         assert "ESCALATE" in verdicts and "BLOCK" not in verdicts and note in notes, (
             note, form, argv, verdicts, notes)
