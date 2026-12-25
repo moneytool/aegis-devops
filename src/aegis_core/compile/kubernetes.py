@@ -29,6 +29,7 @@ import yaml
 
 from aegis_core.compile import CompileError, canonical_json, pretty_json, sha256_text
 from aegis_core.compile.aws import CompileResult
+from aegis_core.compile.unresolved import coverage_lines, kubernetes_unresolved
 from aegis_core.identity import IdentityModel
 from aegis_core.store import ANY_ACTION, Constraint, VerifiedSnapshot, scope_value_matches
 
@@ -486,6 +487,17 @@ class _Rule:
             if not self._client_also_creates(verb))
         return {"status": "wider-than-client" if widened else "same", "widened_verbs": widened}
 
+    def client_unresolved(self) -> list[dict[str, Any]]:
+        """The request forms on which the client asks because it cannot tell what they
+        reach, while this policy decides (compile/unresolved.py). Empty when there are none
+        or nothing compiled."""
+        if self.expression is None:
+            return []
+        flags = {kind: f for kind, _g, _r, _ns, f in self.kinds}
+        return kubernetes_unresolved(self.c, [
+            (e["kind"], flags.get(e["kind"], frozenset()), e["action"]) for e in self.enforced
+            if not e.get("cascade")])
+
     def _client_also_creates(self, verb: str) -> bool:
         """Whether the client hook already reads ``verb`` as creating an object this rule
         covers (``kubectl expose`` is also a Service create intent, ``autoscale`` an HPA
@@ -508,6 +520,7 @@ class _Rule:
             if value:
                 d[key] = value
         d["client_parity"] = self.client_parity()
+        d["client_unresolved"] = self.client_unresolved()
         return d
 
 
@@ -588,6 +601,7 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
         return rule
 
     kinds, kind_note, name = _kinds_for(c.resource_pattern)
+    rule.kinds = kinds
     if kind_note:
         (rule.not_enforced if "client-side" in kind_note else rule.over).append(kind_note)
     verbs = sorted(c.actions)
@@ -862,6 +876,7 @@ def _coverage_md(cov: dict[str, Any]) -> str:
                          "they send a request it covers (some only with a flag, such as "
                          "`replace --force`); admission does not see the kubectl verb, and the "
                          "client hook lets them through unless another rule covers them")
+        lines += coverage_lines(r)
         lines.append("")
     skipped = [r for r in cov["rules"] if r["status"] == "not-applicable"]
     if skipped:

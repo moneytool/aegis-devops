@@ -28,6 +28,7 @@ from typing import Any
 import yaml
 
 from aegis_core.compile import CompileError, canonical_json, pretty_json, sha256_text
+from aegis_core.compile.unresolved import aws_unresolved, coverage_lines
 from aegis_core.identity import IdentityModel
 from aegis_core.store import ANY_ACTION, Constraint, VerifiedSnapshot, scope_value_matches
 
@@ -258,6 +259,9 @@ class _Rule:
                            ("same_effect_not_covered", self.same_effect)):
             if value:
                 d[key] = value
+        # requests on which the client asks while the SCP decides (compile/unresolved.py)
+        d["client_unresolved"] = aws_unresolved(
+            self.c, [(e["type"], e["action"], e["iam"]) for e in self.enforced])
         return d
 
 
@@ -676,6 +680,7 @@ def _coverage_md(cov: dict[str, Any]) -> str:
                                                "same effect, not covered")):
             for item in r.get(key, []):
                 lines.append(f"- {label}: {item}")
+        lines += coverage_lines(r)
         lines.append("")
     skipped = [r for r in cov["rules"] if r["status"] == "not-applicable"]
     if skipped:

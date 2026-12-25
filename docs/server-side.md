@@ -111,7 +111,8 @@ workflow-bound), and delegation to services that already run with exempt roles.
 build/aegis-aws/
   manifest.json        snapshot digest, identity-model hash, per-file sha256, Sid → rule map
   coverage.json        every constraint: exact / over-enforced / partial / not-enforced / not-applicable
-  coverage.md          the same, for review
+  coverage.md          the same, for review (requests the client asks about: see
+                       "Requests the client cannot resolve")
   report-only/scp-1.json   while agents.yaml says enforcement: report-only
   scp-1.json               once it says enforce
 ```
@@ -256,6 +257,69 @@ parse are refused on the client, so they are not listed: `set selector`, `set se
 `set subject`, `diff -f`, `proxy`, and plugins. Nor are `expose` and `autoscale` on a `create` rule for
 services or HorizontalPodAutoscalers: the client reads them as creating that object (the Service
 named by `--name` or after the source), so the rule holds there too.
+
+### Requests the client cannot resolve
+
+For some commands the client cannot tell which objects they reach: the object is in a manifest file
+it does not read, a selector picks it when kubectl runs, or the command leaves the namespace to the
+kubeconfig. The client then asks instead of allowing or denying, while the compiled policy decides on the
+real object of each request. The two layers can differ there, so each rule in `coverage.json`, for
+Kubernetes and for AWS, has a `client_unresolved` list, and `coverage.md` shows it:
+
+```json
+"client_unresolved": [
+  {"note": "manifest-not-inspected", "actions": ["delete"],
+   "forms": ["kubectl delete -f FILE", "kubectl delete -k DIR"]},
+  {"note": "target-unresolved", "actions": ["delete"],
+   "forms": ["kubectl delete deployment --all", "kubectl delete deployment -l SELECTOR", "..."]}
+]
+```
+
+- `note` is the note the client's decision carries (`<note>: <rule id>`): `manifest-not-inspected`,
+  `target-unresolved`, or `<key>-unresolved` for a scope key the command leaves open (`namespace`,
+  `env`, `cluster`, `region`, ...).
+- `actions` are the rule's actions it holds for. Only actions the policy enforces are listed.
+- `forms` are the requests: a kubectl or aws command to complete, or a condition in words when the
+  command leaves something to the tool's configuration ("a command with no --region"). Upper-case
+  words stand for any value (`COLLECTION` and `OBJECT` are API paths) and other flags may be added.
+  A form is listed when a completion that meets the rest of the rule's scope asks: under a rule
+  scoped to `replicas: 1`, `kubectl scale deployment --all --replicas=COUNT` asks with 1 and passes
+  with 3. A form that no completion can bring to meet the scope is left out, because the client
+  allows it: under that same rule `kubectl delete deployment --all` is not listed, since `delete`
+  has no `--replicas`. For AWS, `--cli-input-yaml file://FILE` counts as
+  `--cli-input-json file://FILE`; input given inline is read. An option whose value is in a file
+  (`aws s3 rm s3://BUCKET --recursive --exclude file://FILE`) is listed under a rule scoped on that
+  option.
+
+The list depends on the rule. `kubectl delete deployment -l app=web` asks under a rule on
+`deployment/web`, and is blocked outright by one on `deployment/*`, which therefore does not list
+it. An empty list means the rule has no such form, or compiled to nothing (`not-enforced`,
+`not-applicable`). The coverage status and `client_parity` do not depend on it.
+
+An entry says that the client asks, not what the policy answers: the policy denies the request if the
+object is one the rule covers and lets it through if not. A person who approves the client's
+question does not change that answer. The list is about one rule at a time, so another rule may still
+block the command on the client. Questions the hook asks before it reaches any rule, such as a script it
+cannot read, are not in the list, and neither are commands it cannot parse, which it refuses
+(`kubectl scale -f`, `kubectl patch -f`).
+
+Known limits. The list is a record of what was tried, and it is not a proof that nothing else
+asks:
+
+- The kubectl forms come from a fixed table of the commands that leave a target open (a manifest,
+  a selector, `--all`, a category, `--raw`, `--overrides`, a file of data, `--append-hash`,
+  `TYPE/NAME`). The aws forms come from aws-cli's own option table, for the operations whose IAM
+  action the statement denies, and from the `aws s3` commands. A command outside these can still
+  ask.
+- Each form is tried with the rule's own scope values placed where the command takes them: in a
+  flag of that name (from `kubectl <command> --help` or the aws option table) or in the
+  `KEY=VALUE` word of the form. A scope key that a command can only meet some other way is taken as
+  not met, and the form is then left out. A dry run is allowed by the client and is never listed.
+- The conditions in words ("a command with no --region") are listed for every enforced action of
+  a rule scoped on that key. They hold for a command that meets the rule's other scope keys, and
+  whether an action has such a command is not checked.
+- The list is about questions only. A command that the client allows while the policy denies the
+  request is a difference in what the two layers enforce, and it does not appear here.
 
 ### Guardrails
 
