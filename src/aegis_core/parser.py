@@ -63,8 +63,11 @@ parser also emits a synthetic intent ``resource="*/*"``,
 ``action="delete"``, ``metadata["namespace"]=<ns>``,
 ``params["cascade_from"]="namespace/<ns>"`` — this is what lets a
 ``scope: {namespace: prod}`` deletion rule fire on the namespace deletion
-itself. Only named namespaces cascade; ``namespace/*`` (``--all``, a
-selector) does not, because there is no single namespace to scope on.
+itself. When the command does not name the namespaces (``--all``, a selector,
+a ``--raw`` collection, ``apply --prune`` of namespaces, or ``delete -f`` with
+``-n``, since kubectl ignores ``-n`` for a Namespace in the file) the same
+intent has its ``namespace`` marked unresolved, so such a rule escalates
+(``namespace-unresolved: <id>``): the command may delete the one it names.
 
 **Boolean flags and dry runs (REVIEW-4 T1.5).** Every parser routes its
 known boolean flags through :func:`_coerce_bool`, so ``--prune=true`` is
@@ -1952,6 +1955,11 @@ def _from_kubectl_multi(argv: list[str]) -> list[InfrastructureIntent]:
             intents.extend(_make_intents([f"manifest/{basename}"], verb, with_file, metadata))
         if verb == "apply" and params.get("prune") is True:
             intents.extend(_kubectl_prune_intents(argv, params, metadata))
+        if verb == "delete" and "namespace" in metadata:
+            # -n is not where a Namespace in the file is: kubectl 1.36 deletes it whatever
+            # -n says ("deleting cluster-scoped resources, not scoped to the provided
+            # namespace"). With no -n the manifest's own namespace is unresolved already.
+            intents.append(_open_namespace_cascade("manifest", params, metadata))
         return intents
 
     if verb == "rollout":
@@ -2301,18 +2309,28 @@ def _kubectl_prune_intents(argv: list[str], params: dict[str, Any],
                                     provider="kubernetes", params=dict(pruned),
                                     metadata=dict(where))
                for kind in dict.fromkeys(kinds)]
-    return _mark_open_targets(intents)
+    from aegis_core.store import _kind_is_cluster_scoped  # local: avoids a cycle
+
+    for intent in intents:
+        if not _kind_is_cluster_scoped(intent.resource):
+            _mark_unresolved(intent.params, "namespace")  # not the kubeconfig context's
+    return _mark_open_targets(intents) + _namespace_cascade_intents(
+        [intent.resource for intent in intents], pruned, where)
 
 
 def _namespace_cascade_intents(
     resources: list[str], params: dict[str, Any], metadata: dict[str, Any]
 ) -> list[InfrastructureIntent]:
-    """For every named ``namespace/<ns>`` being deleted, the synthetic
-    ``*/*`` delete intent scoped to that namespace (see module docstring)."""
+    """For every ``namespace/<ns>`` being deleted, the synthetic ``*/*`` delete intent
+    scoped to that namespace, or with its namespace unresolved when the command does not
+    name it (see module docstring)."""
     cascades = []
     for resource in resources:
         kind, _, name = resource.partition("/")
-        if kind != "namespace" or name in ("", "*"):
+        if kind != "namespace" or not name:
+            continue
+        if name == "*":
+            cascades.append(_open_namespace_cascade(resource, params, metadata))
             continue
         cascades.append(
             InfrastructureIntent(
@@ -2324,6 +2342,19 @@ def _namespace_cascade_intents(
             )
         )
     return cascades
+
+
+def _open_namespace_cascade(
+    source: str, params: dict[str, Any], metadata: dict[str, Any]
+) -> InfrastructureIntent:
+    """The cascade of a namespace deletion that does not say which namespaces: ``*/*`` in a
+    namespace only known when kubectl runs. ``-n`` and ``-A`` do not choose it, and neither
+    does the kubeconfig context (:func:`resolve_current_context` leaves a marked key)."""
+    where = {k: v for k, v in metadata.items() if k not in ("namespace", "all_namespaces")}
+    cascade = {**copy.deepcopy(params), "cascade_from": source}
+    _mark_unresolved(cascade, "namespace")
+    return InfrastructureIntent(resource="*/*", action="delete", provider="kubernetes",
+                                params=cascade, metadata=where)
 
 
 # The kubectl verbs with a --raw path (kubectl 1.36: get.go, create.go, replace.go, and

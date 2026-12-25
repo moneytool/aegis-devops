@@ -1620,13 +1620,15 @@ def test_kubectl_delete_namespace_cascade_one_per_named_namespace():
     assert [i.metadata["namespace"] for i in intents[2:]] == ["a", "b"]
 
 
-def test_kubectl_delete_namespace_wildcard_or_selector_does_not_cascade():
-    assert [i.resource for i in from_kubectl_multi(["kubectl", "delete", "ns", "--all"])] == [
-        "namespace/*"
-    ]
-    assert [
-        i.resource for i in from_kubectl_multi(["kubectl", "delete", "ns", "-l", "team=x"])
-    ] == ["namespace/*"]
+def test_kubectl_delete_namespace_wildcard_or_selector_cascades_in_an_unknown_namespace():
+    for flags in (["--all"], ["-l", "team=x"], ["--all", "-n", "dev"]):
+        intents = from_kubectl_multi(["kubectl", "delete", "ns", *flags])
+        assert [i.resource for i in intents] == ["namespace/*", "*/*"]
+        assert intents[0].params["resolved_at_runtime"] == {
+            "from": "namespace/*", "kinds": ["namespace"]}
+        assert intents[1].params["cascade_from"] == "namespace/*"
+        assert intents[1].params["unresolved_scope"] == ["namespace"]
+        assert "namespace" not in intents[1].metadata
 
 
 def test_kubectl_get_namespace_does_not_cascade():
@@ -3283,7 +3285,7 @@ def _open_marker(kind: str) -> dict:
     ("kubectl delete deploy --selector=a=b", "deployment"),
     ("kubectl delete deploy --field-selector=metadata.name=x", "deployment"),
     ("kubectl delete pods --all -A", "pod"),
-    ("kubectl delete namespaces --all", "namespace"),
+    ("kubectl label namespaces --all a=b", "namespace"),
     ("kubectl label pods --all a=b", "pod"),
     ("kubectl label pods -l x=y a-", "pod"),
     ("kubectl annotate pods --all a=b", "pod"),
