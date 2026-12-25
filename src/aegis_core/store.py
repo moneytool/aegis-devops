@@ -765,6 +765,63 @@ def _pattern_may_start_with(pattern: str, prefix: str) -> bool:
     return size in states
 
 
+def _pattern_may_match_between(pattern: str, prefix: str, suffix: str) -> bool:
+    """Whether ``pattern`` can match some ``prefix`` + one non-empty path segment +
+    ``suffix``, in ``fnmatch``'s terms: an S3 object whose key is known and whose bucket is
+    not. A bucket given as an ARN has slashes of its own, so after ``arn:`` they count as
+    part of the segment."""
+    tokens = _pattern_tokens(pattern)
+
+    def skip(states: set[int]) -> set[int]:
+        """With the positions a ``*`` can be passed to, matching nothing more."""
+        out = set(states)
+        for state in sorted(states):
+            while state < len(tokens) and tokens[state] == "*" and state + 1 not in out:
+                state += 1
+                out.add(state)
+        return out
+
+    def read(states: set[int], text: str) -> set[int]:
+        for char in text:
+            states = skip({s if tokens[s] == "*" else s + 1 for s in skip(states)
+                           if s < len(tokens) and fnmatch.fnmatch(char, tokens[s])})
+        return states
+
+    def segment(states: set[int], slashes: bool) -> set[int]:
+        """After one or more characters of any kind (``/`` only with ``slashes``)."""
+        found: set[int] = set()
+        todo = list(skip(states))
+        while todo:
+            state = todo.pop()
+            if state == len(tokens) or (tokens[state] == "/" and not slashes):
+                continue
+            for new in skip({state if tokens[state] == "*" else state + 1}) - found:
+                found.add(new)
+                todo.append(new)
+        return found
+
+    start = read({0}, prefix)
+    return any(len(tokens) in read(segment(read(start, head), slashes), suffix)
+               for head, slashes in (("", False), ("arn:", True)))
+
+
+def _pattern_tokens(pattern: str) -> list[str]:
+    """``pattern`` as ``fnmatch`` reads it: ``*``, ``?``, a ``[...]`` class or one
+    character. A ``]`` first in a class is a member, and an unclosed ``[`` is literal."""
+    tokens, p = [], 0
+    last_close = pattern.rfind("]")
+    while p < len(pattern):
+        end = p + 1
+        if pattern[p] == "[":
+            start = p + 1 + pattern.startswith("!", p + 1)
+            start += pattern.startswith("]", start)
+            if start <= last_close:
+                end = pattern.index("]", start) + 1
+        tokens.append(pattern[p:end])
+        p = end
+    return tokens
+
+
 def _may_be_runtime_target(pattern: str, target: dict[str, Any]) -> bool:
     """Whether a rule on ``pattern`` might be about what ``target`` (an intent's
     ``params["resolved_at_runtime"]``) turns out to be. A rule that matches
@@ -775,7 +832,9 @@ def _may_be_runtime_target(pattern: str, target: dict[str, Any]) -> bool:
 
     The target may also fix the name: ``name`` when the command names one object,
     ``name_prefix`` when kubectl may pick any object whose name starts with it. A
-    rule on that kind is then only about the target if it can match that name."""
+    rule on that kind is then only about the target if it can match that name.
+    ``name_suffix`` is the end of a name whose first part is unknown: the key of an S3
+    object whose bucket is in a file aws reads."""
     kinds = target["kinds"]
     name = target.get("name")
     prefix = target.get("name_prefix", "")
@@ -784,6 +843,9 @@ def _may_be_runtime_target(pattern: str, target: dict[str, Any]) -> bool:
         return True
     if any(fnmatch.fnmatch(f"{kind}/*", pattern) for kind in kinds):
         return False
+    if "name_suffix" in target:
+        return any(_pattern_may_match_between(pattern, f"{kind}/", target["name_suffix"])
+                   for kind in kinds)
     if name is None and any(_pattern_may_start_with(pattern, f"{kind}/{prefix}") for kind in kinds):
         return True
     if not target.get("custom_kinds"):

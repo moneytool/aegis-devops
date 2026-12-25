@@ -3439,6 +3439,7 @@ def _from_aws_s3_alias(
     metadata: dict[str, Any],
     params: dict[str, Any],
     id_value: str | None,
+    from_file: frozenset[str] = frozenset(),
 ) -> list[InfrastructureIntent]:
     """``aws s3api`` and ``aws s3control`` are the low-level spellings of
     the S3 service: both collapse to service ``s3`` so a rule written for
@@ -3447,7 +3448,12 @@ def _from_aws_s3_alias(
     s3api: ``--bucket`` names the bucket (``s3/bucket/<b>``); an
     ``*-object*`` operation, or any operation with ``--key``, targets
     ``s3/object/<bucket>/<key>``. s3control: ``<kind>`` from the operation
-    noun, name from ``--name`` (``s3/access-point/<name>``)."""
+    noun, name from ``--name`` (``s3/access-point/<name>``).
+
+    A bucket, key or name that is in a file (its own ``file://`` value, or ``from_file``:
+    an option the input file may supply) is ``*`` and marked, with the part that is known:
+    ``--bucket b`` with the key in a file is any ``s3/object/b/...``, and ``--key k`` with
+    the bucket in a file is ``k`` in any bucket."""
     if "-" in operation:
         verb, noun = operation.split("-", 1)
     else:
@@ -3459,24 +3465,41 @@ def _from_aws_s3_alias(
     key = params.pop("key", None)
     if id_value is not None:
         params["bucket"] = id_value  # --bucket, a param too (a rule on bucket)
+        if _aws_file_ref(id_value):
+            _mark_unresolved(params, "bucket")
+
+    def one(resource: str, **mark: Any) -> InfrastructureIntent:
+        intent_params = copy.deepcopy(params)
+        if mark:
+            _mark_aws_open(intent_params, **mark)
+        return InfrastructureIntent(resource=resource, action=action, provider="aws",
+                                    params=intent_params, metadata=dict(metadata))
+
+    bucket = None if _aws_file_ref(id_value) else id_value
     if service == "s3api":
-        bucket = id_value or "*"
+        whole = one(f"s3/bucket/{bucket}") if bucket else one("s3/bucket/*", kind="s3/bucket")
         if key is not None:
             params["key"] = key
-            resource = f"s3/object/{bucket}/{key}"
-        elif noun and noun.startswith("object"):
-            resource = f"s3/object/{bucket}/*"
+        elif not (noun and noun.startswith("object")) and "key" not in from_file:
+            return [whole]
+        if key is None or _aws_file_ref(key):
+            kind = f"s3/object/{bucket}" if bucket else "s3/object"
+            intents = [one(f"s3/object/{bucket or '*'}/*", kind=kind)]
+        elif bucket:
+            intents = [one(f"s3/object/{bucket}/{key}")]
         else:
-            resource = f"s3/bucket/{bucket}"
-    else:
-        kind = _singularize(noun) if noun else service
-        name = params.get("name") or id_value
-        resource = _aws_resource("s3", kind, name)
-    return [
-        InfrastructureIntent(
-            resource=resource, action=action, provider="aws", params=params, metadata=metadata
-        )
-    ]
+            intents = [one(f"s3/object/*/{key}", kind="s3/object", name_suffix=f"/{key}")]
+        if key is None and not (noun and noun.startswith("object")):
+            intents.append(whole)  # upload-part, with its key in the file: as it was read
+        return intents
+    kind = _singularize(noun) if noun else service
+    name = params.get("name") or id_value
+    if name is None or _aws_file_ref(name):
+        return [one(f"s3/{kind}/*", kind=f"s3/{kind}")]
+    intents = [one(f"s3/{kind}/{name}")]
+    if "name" in from_file:
+        intents.append(one(f"s3/{kind}/*", kind=f"s3/{kind}"))  # beside the bucket given
+    return intents
 
 
 def _aws_abbreviated_target(
@@ -3501,9 +3524,10 @@ def from_aws_multi(argv: list[str]) -> list[InfrastructureIntent]:
     """Parses an ``aws`` CLI invocation into one InfrastructureIntent per
     target resource (``--instance-ids`` may name more than one).
 
-    With ``--cli-input-json`` or ``--cli-input-yaml`` and no flag naming the target, the
-    target is in that input, which is not read: the intent is marked
-    ``resolved_at_runtime``, so a rule on one name escalates."""
+    With ``--cli-input-json`` or ``--cli-input-yaml`` in a file and no flag naming the
+    target, the target is in that file, which is not read: the intent is marked
+    ``resolved_at_runtime``, so a rule on one name escalates. The same holds for a flag
+    naming the target whose own value is ``file://`` or ``fileb://``."""
     if not argv or _basename(argv[0]) != "aws":
         raise ValueError(f"not a recognizable aws invocation: {argv!r}")
 
@@ -3543,9 +3567,22 @@ def from_aws_multi(argv: list[str]) -> list[InfrastructureIntent]:
     if "generate-cli-skeleton" in params:
         # aws prints a skeleton (of the input, or of the output) and calls nothing
         params["dry_run"] = True
+    from_file = _aws_options_from_file(tokens, spec) if from_input and unread else frozenset()
     intents = _from_aws_operation(service, operation, metadata, params, id_value,
-                                  multi_ids, abbreviations, id_flag)
+                                  multi_ids, abbreviations, id_flag, from_file)
     return _mark_aws_input_targets(intents) if from_input else intents
+
+
+def _aws_options_from_file(tokens: list[str], spec: dict[str, Any]) -> frozenset[str]:
+    """The options an input file nobody read may supply: every one of the operation's
+    parameters the command line does not give (one it gives overrides the file)."""
+    given = set()
+    for token in tokens:
+        key = _split_flag(token)[0]
+        if token.startswith("--") and _aws_global_name(key) is None:
+            name = _aws_option_name(spec, key)
+            given |= {name, spec.get("al", {}).get(name, name)}
+    return frozenset(spec.get("m", {}).values()) - given
 
 
 def _aws_input_tokens(
@@ -3673,8 +3710,10 @@ def _from_aws_operation(
     service: str, operation: str, metadata: dict[str, Any], params: dict[str, Any],
     id_value: str | None, multi_ids: list[str] | None,
     abbreviations: list[tuple[str, list[str]]], id_flag: str | None,
+    from_file: frozenset[str] = frozenset(),
 ) -> list[InfrastructureIntent]:
-    """The intents of one aws operation, its options read."""
+    """The intents of one aws operation, its options read. ``from_file`` are the options an
+    input file nobody read may supply (:func:`_aws_options_from_file`)."""
     if service in ("s3api", "s3control"):
         if id_value is None:
             found = _aws_abbreviated_target(abbreviations, None)
@@ -3691,7 +3730,7 @@ def _from_aws_operation(
             for key in dict.fromkeys(keys):
                 with_key = {**params, "key": key} if key is not None else params
                 intents.extend(_from_aws_s3_alias(service, operation, metadata, dict(with_key),
-                                                  bucket))
+                                                  bucket, from_file))
         return intents
 
     if service == "autoscaling" and operation == "set-desired-capacity":
@@ -3701,10 +3740,11 @@ def _from_aws_operation(
             params["desired_capacity"] = params.pop("desired-capacity")
         if id_value is not None and id_flag:
             params[id_flag] = id_value  # the flag that named the group, under its name
-        resource = _aws_resource("autoscaling", "auto-scaling-group", id_value)
+        metadata = dict(metadata)
+        name = _aws_name(service, "auto-scaling-group", id_value, params, metadata, id_flag)
         return [
             InfrastructureIntent(
-                resource=resource,
+                resource=_aws_resource(service, "auto-scaling-group", name),
                 action="scale",
                 provider="aws",
                 params=params,
@@ -3755,6 +3795,8 @@ def _from_aws_operation(
         # (--cluster, --cluster-name) is kept as a parameter
         if id_value is not None:
             params.setdefault("parent", id_value)
+            if _aws_file_ref(id_value):
+                _mark_unresolved(params, "parent")
         id_value = params[target_flag]
     names = multi_ids if multi_ids else [id_value]
     names = list(dict.fromkeys([*names, *also]))
@@ -3765,30 +3807,61 @@ def _from_aws_operation(
               id_flag)
     intents = []
     for name in names:
-        target_params, target_metadata = dict(params), dict(metadata)
+        target_params, target_metadata = copy.deepcopy(params), dict(metadata)
         if id_key and name is not None:
             target_params[id_key] = name
-        name = _aws_name(service, kind, name, target_params, target_metadata)
+        name = _aws_name(service, kind, name, target_params, target_metadata, id_key)
         intents.append(InfrastructureIntent(
             resource=_aws_resource(service, kind, name), action=action, provider="aws",
             params=target_params, metadata=target_metadata))
+    if not multi_ids and id_value is not None and _aws_name_from_file(
+            kind, target_flag, id_flag, from_file):
+        # what the command line gives is not the target's own name (--cluster-name on
+        # eks delete-nodegroup), which the file may hold: any target, beside that one
+        target_params = copy.deepcopy(params)
+        _mark_aws_open(target_params, f"{service}/{kind}")
+        intents.append(InfrastructureIntent(
+            resource=_aws_resource(service, kind, None), action=action, provider="aws",
+            params=target_params, metadata=dict(metadata)))
     return intents
 
 
+def _aws_name_from_file(kind: str, target_flag: str | None, id_flag: str | None,
+                        from_file: frozenset[str]) -> bool:
+    """Whether an input file nobody read may name the target although ``--<id_flag>`` is on
+    the command line: the target's own flag is not given (:data:`_AWS_TARGET_FLAGS`, or
+    the flag called after the kind, ``--instance-ids`` on ``autoscaling attach-instances``).
+    Where no flag is the kind's own (``iam add-user-to-group``), any that is not given
+    could have named it."""
+    if target_flag in from_file:
+        return True
+    if not from_file or id_flag is None or id_flag.startswith(kind):
+        return False
+    absent = from_file & (_AWS_SINGLE_ID_FLAGS | {"instance-ids"})
+    return bool(absent) and id_flag != target_flag
+
+
+def _mark_aws_open(params: dict[str, Any], kind: str, **known: str) -> None:
+    """Marks a target only known when aws runs: any ``<kind>/...``, or the ones ``known``
+    leaves possible (``name_prefix``, ``name_suffix``)."""
+    params["resolved_at_runtime"] = {"from": f"{kind}/*", "kinds": [kind], **known}
+
+
 def _aws_name(service: str, kind: str, name: str | None, params: dict[str, Any],
-              metadata: dict[str, Any]) -> str | None:
+              metadata: dict[str, Any], flag: str | None = None) -> str | None:
     """One target aws takes in several spellings. An ARN stays the resource (the compiled
     policies need it), with the resource's plain name as ``metadata["resource_aliases"]``
     so a rule on the name matches too (IAM keeps the last part of a path, CloudFormation
     the stack name), and the ARN's account and region as the resource's. A value read
     from a file (``file://``, ``fileb://``) is only known when aws runs, and so are the
     key a KMS alias names and the full name of a Secrets Manager secret (which ends in a
-    random suffix): those targets are marked."""
+    random suffix): those targets are marked, and so is the ``flag`` a file gives."""
     if name is None:
         return None
-    if name.startswith(("file://", "fileb://")):
-        params["resolved_at_runtime"] = {"from": f"{service}/{kind}/*",
-                                         "kinds": [f"{service}/{kind}"]}
+    if _aws_file_ref(name):
+        _mark_aws_open(params, f"{service}/{kind}")
+        if flag:
+            _mark_unresolved(params, flag)
         return None
     plain = name
     if name.startswith("arn:"):
@@ -3822,7 +3895,7 @@ def _aws_name(service: str, kind: str, name: str | None, params: dict[str, Any],
 def _mark_aws_input_targets(intents: list[InfrastructureIntent]) -> list[InfrastructureIntent]:
     """Marks the intents whose name is ``*`` because the target is in --cli-input-json."""
     for intent in intents:
-        if intent.resource.endswith("/*"):
+        if intent.resource.endswith("/*") and "resolved_at_runtime" not in intent.params:
             intent.params["resolved_at_runtime"] = {"from": intent.resource,
                                                     "kinds": [intent.resource[:-2]]}
     return intents
