@@ -70,6 +70,9 @@ def _forms(record, note):
      "kubectl run NAME --image=IMAGE --overrides=JSON"),
     ("service/web", "create", {}, "kubectl -n p expose deploy -l a=b --port=80",
      "target-unresolved", "kubectl expose TYPE -l SELECTOR --port=80"),
+    ("horizontalpodautoscaler/web", "create", {},
+     "kubectl -n p autoscale deployment --all --max=3", "target-unresolved",
+     "kubectl autoscale TYPE --all --max=3"),
     ("configmap/web-5f", "create", {}, "kubectl -n p create configmap web --append-hash",
      "target-unresolved", "kubectl create configmap NAME --append-hash"),
     ("widget/foo", "delete", {}, "kubectl -n p delete widgets foo", "target-unresolved",
@@ -81,6 +84,9 @@ def _forms(record, note):
      "kubectl apply --prune -l SELECTOR -f FILE"),
     ("configmap/*", "create", {"data.x": "1"}, "kubectl -n p create configmap w --from-file=f",
      "data.x-unresolved", "kubectl create configmap NAME --from-file=FILE"),
+    ("secret/w", "create", {"data.x": "1"},
+     "kubectl -n p create secret generic w --from-env-file=f",
+     "data.x-unresolved", "kubectl create secret generic NAME --from-env-file=FILE"),
 ])
 def test_a_listed_form_is_one_the_client_asks_about(tmp_path, pattern, action, scope, command,
                                                     note, form):
@@ -96,6 +102,8 @@ def test_a_listed_form_is_one_the_client_asks_about(tmp_path, pattern, action, s
     ("cluster", "kubectl -n prod --context c --user u delete deploy web", "no --cluster"),
     ("context", "kubectl -n prod --cluster c --user u delete deploy web", "no --context"),
     ("user", "kubectl -n prod --cluster c --context c delete deploy web", "no --user"),
+    ("user", "kubectl -n prod --cluster c --context c --user prod --token t delete deploy web",
+     "--token"),
 ])
 def test_a_scope_key_the_command_leaves_to_the_configuration(tmp_path, key, command, form):
     rule = _rule("r", "deployment/*", ["delete"], scope={key: "prod"})
@@ -115,6 +123,7 @@ def test_an_unmapped_environment_is_declared(tmp_path):
     ("deployment/web", "delete"), ("deployment/*", "delete"), ("*/web", "delete"),
     ("*/*", "delete"), ("dep*/web", "label"), ("deployment/web", "*"), ("pod/web", "*"),
     ("*/web", "*"), ("node/n1", "*"), ("service/web", "create"), ("secret/a-b", "create"),
+    ("horizontalpodautoscaler/web", "create"), ("horizontalpodautoscaler/web", "*"),
     ("service/*", "run"), ("deployment/web", "scale"), ("widget/foo", "patch"),
     ("widget/*", "scale"), ("clusterrole/x", "apply"),
 ])
@@ -155,7 +164,8 @@ def test_the_record_is_what_the_interceptor_does_on_every_form(tmp_path, pattern
 
 def test_the_form_table_covers_the_kubectl_writes_that_can_leave_a_target_open():
     """A write added to KUBECTL_REQUESTS has to be placed here too."""
-    named_only = {"autoscale", "expose", "patch"}  # one named object, or another kind's create
+    named_only = {"autoscale", "expose", "patch"}  # one named object, or another kind's
+    # create, which is under "create"
     no_own_clause = {"auth", "certificate", "cp", "debug"}  # the client reads another target
     assert {a for a, _c, _k in unresolved._FORMS} == (
         set(KUBECTL_REQUESTS) - named_only - no_own_clause)
@@ -205,6 +215,10 @@ def test_the_record_is_in_the_report_for_review(tmp_path):
     ("rds/db-instance/prod", "delete",
      "aws rds delete-db-instance --db-instance-identifier file://name", "file://"),
     ("rds/db-instance/prod", "delete", "aws rds delete-db-instance", "no target name"),
+    ("s3/object/b/k", "delete", "aws s3api delete-object --bucket b --cli-input-json file://x",
+     "--bucket on the command line"),
+    ("s3/object/b/k", "delete", "aws s3api delete-objects --bucket b --delete file://d",
+     "or --delete"),
     ("kms/key-deletion/k1", "schedule", "aws kms schedule-key-deletion --key-id alias/a",
      "by alias"),
     ("secretsmanager/secret/s", "delete",
@@ -213,12 +227,32 @@ def test_the_record_is_in_the_report_for_review(tmp_path):
 ])
 def test_aws_target_the_client_cannot_name(tmp_path, pattern, action, command, words):
     rule = _aws_rule("r", pattern, [action])
-    if "secretsmanager" not in pattern:  # that rule also matches the name it may be
-        assert _ask(rule, command) == ({"ESCALATE"}, {"target-unresolved"})
+    assert _ask(rule, command) == ({"ESCALATE"}, {"target-unresolved"})
     r = _compile_aws(tmp_path, rule)
     forms = _forms(_rule_cov(r, "r")["client_unresolved"], "target-unresolved")
     assert any(words in f for f in forms)
     assert "client unresolved (`target-unresolved`)" in r.files["coverage.md"]
+
+
+def test_aws_file_name_the_client_takes_as_written_is_not_listed(tmp_path):
+    rule = _aws_rule("r", "autoscaling/auto-scaling-group/g", ["scale"])
+    assert _ask(rule, "aws autoscaling set-desired-capacity --auto-scaling-group-name file://n "
+                      "--desired-capacity 0") == ({"ALLOW"}, set())
+    record = _rule_cov(_compile_aws(tmp_path, rule), "r")["client_unresolved"]
+    forms = _forms(record, "target-unresolved")
+    assert forms and not any("file://" in f for f in forms)
+
+
+def test_aws_secret_rule_on_an_arn_does_not_list_the_arn_spelling(tmp_path):
+    arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:s-AbCdEf"
+    rule = _aws_rule("r", f"secretsmanager/secret/{arn}", ["delete"])
+    command = "aws secretsmanager delete-secret --secret-id "
+    assert _ask(rule, command + arn)[0] == {"BLOCK"}
+    assert _ask(rule, command + arn.replace(":s-", ":t-")) == ({"ALLOW"}, set())
+    record = _rule_cov(_compile_aws(tmp_path, rule), "r")["client_unresolved"]
+    assert not any("by full ARN" in f for f in _forms(record, "target-unresolved"))
+    plain = _aws_rule("p", "secretsmanager/secret/s", ["delete"])
+    assert "target-unresolved" in _ask(plain, command + arn)[1]
 
 
 @pytest.mark.parametrize("key,value", [
@@ -235,9 +269,10 @@ def test_aws_scope_key_the_command_leaves_to_the_configuration(tmp_path, key, va
 
 def test_aws_rule_on_every_name_or_not_compiled_has_nothing_to_declare(tmp_path):
     r = _compile_aws(tmp_path, _aws_rule("all", "rds/db-instance/*", ["delete"]),
+                     _aws_rule("bucket", "s3/object/b/*", ["delete"]),
                      _aws_rule("none", "nosuch/type/x", ["delete"], scope={"region": "r"}),
                      _aws_rule("other", "pod/x", ["delete"], provider="kubernetes"))
-    for rid in ("all", "none", "other"):
+    for rid in ("all", "bucket", "none", "other"):
         assert _rule_cov(r, rid)["client_unresolved"] == []
 
 

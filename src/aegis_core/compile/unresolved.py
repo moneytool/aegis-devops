@@ -46,7 +46,9 @@ _SCOPE_FORMS: dict[str, dict[str, tuple[str, ...]]] = {
                       "a command with -A or --all-namespaces, or a --raw path with no namespace"),
         "cluster": (f"a command with no --cluster (without {_RESOLVE}), or with --server",),
         "context": (f"a command with no --context (without {_RESOLVE})",),
-        "user": ("a command with no --user",),
+        "user": ("a command with no --user",
+                 "a command that gives credentials (--token, --username, --password, "
+                 "--client-certificate or --client-key), with --user or not"),
     },
     "aws": {
         "env": ("a command whose profile and account environments.yaml does not map, or that "
@@ -121,11 +123,14 @@ _FORMS: tuple[tuple[str, str, frozenset[str] | None], ...] = tuple(
         ("create", "create -k DIR", ""),
         ("create", "create --raw COLLECTION -f FILE", ""),
         ("create", "create configmap NAME --from-file=FILE", "configmap"),
+        ("create", "create configmap NAME --from-env-file=FILE", "configmap"),
         ("create", "create configmap NAME --append-hash", "configmap"),
         ("create", "create secret generic NAME --from-file=FILE", "secret"),
+        ("create", "create secret generic NAME --from-env-file=FILE", "secret"),
         ("create", "create secret generic NAME --append-hash", "secret"),
         ("create", "expose TYPE -l SELECTOR --port=80", "service"),
         ("create", "expose TYPE NAME --port=80 --overrides=JSON", "service"),
+        ("create", "autoscale TYPE --all --max=3", "horizontalpodautoscaler"),
         ("run", "run NAME --image=IMAGE --overrides=JSON", "pod"),
         ("run", "run NAME --image=IMAGE --expose --port=80 --overrides=JSON", "service"),
         ("replace", "replace -f FILE", ""),
@@ -175,7 +180,8 @@ _FILL = {
 # unresolved however the command is completed.
 _GIVEN = "kubectl --context c --cluster c --user u -n ns "
 # A rule on every kind (`*/web`) is probed on one kind of each sort.
-_SAMPLE_KINDS = ("deployment", "pod", "service", "configmap", "secret", "node")
+_SAMPLE_KINDS = ("deployment", "pod", "service", "configmap", "secret", "node",
+                 "horizontalpodautoscaler")
 
 
 def _is_builtin(kind: str) -> bool:
@@ -307,14 +313,25 @@ def aws_unresolved(c: Constraint, enforced: Iterable[tuple[str, str]]) -> list[d
             f"a command that takes {key} from a file (file://, fileb://, --cli-input-json or "
             "--cli-input-yaml) or, for an S3 key, reaches it with --recursive",))
     for rtype, action in enforced:
+        if rtype == "s3/object":  # named <bucket>/<key>; the client asks when it knows the bucket
+            bucket = "/".join(c.resource_pattern.split("/")[2:3]) or "*"
+            if _may_be_runtime_target(c.resource_pattern, {"kinds": [f"{rtype}/{bucket}"]}):
+                record.add(TARGET, {action}, [
+                    f"{action} on {rtype} with --bucket on the command line and the key left "
+                    "out or in --cli-input-json, --cli-input-yaml or --delete"])
+            continue
         if not _may_be_runtime_target(c.resource_pattern, {"kinds": [rtype]}):
             continue  # the rule covers every name of the type: it applies outright
-        forms = [f"{action} on {rtype} with the target in --cli-input-json or --cli-input-yaml, "
-                 "or given as file:// or fileb://",
+        forms = [f"{action} on {rtype} with the target in --cli-input-json or --cli-input-yaml",
                  f"{action} on {rtype} where the client finds no target name in the command"]
+        if (rtype, action) != ("autoscaling/auto-scaling-group", "scale"):
+            # set-desired-capacity is read apart: a file:// name there is taken as written
+            forms.append(f"{action} on {rtype} with the target given as file:// or fileb://")
         if rtype.startswith("kms/"):
             forms.append(f"{action} on {rtype} naming the key by alias")
-        if rtype == "secretsmanager/secret":
+        if rtype == "secretsmanager/secret" and not c.resource_pattern.startswith(
+                f"{rtype}/arn:"):
+            # the ARN ends in a random suffix, so it may be the secret a rule names plainly
             forms.append(f"{action} on {rtype} naming the secret by full ARN")
         record.add(TARGET, {action}, forms)
     return record.entries()
