@@ -3074,7 +3074,8 @@ def _aws_unpack(value: Any, shape_name: str, shapes: dict[str, Any], flag: str,
             aws_shorthand.BackCompatVisitor(shapes).visit(parsed, shape_name)
             _aws_check_files(parsed)
             return parsed
-        return [_aws_typed(str(w), member["t"], flag) for w in words]
+        return [_aws_typed(w if isinstance(w, _AwsLiteral) else str(w), member["t"], flag)
+                for w in words]
     except _AwsFromFile:
         raise
     except (ValueError, aws_shorthand.ShorthandParseError) as exc:
@@ -3563,7 +3564,7 @@ def from_aws_multi(argv: list[str]) -> list[InfrastructureIntent]:
                                           aws_shapes=shapes, aws_old_list=old_list)
             for key, value in structured.items():
                 params.setdefault(key, value)  # the command line wins over the input
-    _mark_aws_file_values(params, spec if from_input and unread else None)
+    _mark_aws_file_values(params, spec if from_input and unread else None, id_flag)
     if "generate-cli-skeleton" in params:
         # aws prints a skeleton (of the input, or of the output) and calls nothing
         params["dry_run"] = True
@@ -3707,16 +3708,18 @@ def _aws_file_ref(value: Any) -> bool:
             and value.startswith(("file://", "fileb://")))
 
 
-def _mark_aws_file_values(params: dict[str, Any], spec: dict[str, Any] | None) -> None:
+def _mark_aws_file_values(params: dict[str, Any], spec: dict[str, Any] | None,
+                          id_flag: str | None = None) -> None:
     """aws reads an option's value from a file when it is ``file://`` or ``fileb://``
     (paramfile), which is not read: those options are unresolved. With ``spec``, the whole
     input is in a file: every option of the operation the command line does not give is
-    unresolved (one the command line gives is known, since it overrides the input)."""
+    unresolved (one the command line gives is known, since it overrides the input;
+    ``id_flag`` is given too, and joins ``params`` with the intents)."""
     marks = [mark for key, value in params.items()
              if _aws_file_ref(value) and not key.startswith("cli_input")
              for mark in (key, f"{key}.*")]  # and every key nested in it
     if spec is not None:
-        given = {canonical_key(k) for k in params}
+        given = {canonical_key(k) for k in (*params, *([id_flag] if id_flag else ()))}
         options = spec.get("o", {})
         marks.extend(option for option in spec.get("m", {}).values()
                      if canonical_key(option) not in given and option in options)
@@ -3788,6 +3791,13 @@ def _from_aws_operation(
         action = "update"
         params["privilege"] = True
 
+    if id_flag and id_value is not None:
+        # a param of every target, also where it is not the name (--cluster-name on eks
+        # delete-nodegroup): it is known, whatever an input file says
+        params[id_flag] = id_value
+        if _aws_file_ref(id_value):
+            _mark_unresolved(params, id_flag)
+
     target_flag = _AWS_TARGET_FLAGS.get((service, kind))
     # The flag a full spelling named the target with: an abbreviation of that same flag is
     # that option to argparse too (the last one counts there), so both names are targets.
@@ -3813,8 +3823,6 @@ def _from_aws_operation(
         # (--cluster, --cluster-name) is kept as a parameter
         if id_value is not None:
             params.setdefault("parent", id_value)
-            if _aws_file_ref(id_value):
-                _mark_unresolved(params, "parent")
         id_value = params[target_flag]
     names = multi_ids if multi_ids else [id_value]
     names = list(dict.fromkeys([*names, *also]))

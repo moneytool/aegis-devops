@@ -179,6 +179,41 @@ def test_aws_targets_in_a_file(resource, action, command, verdict):
     assert _verdict([_rule("aws", resource, [action])], f"aws {command}{WHERE}") == verdict
 
 
+NODEGROUP = "eks delete-nodegroup --cluster-name"
+
+
+@pytest.mark.parametrize("resource,action,scope,command,verdict", [
+    # a parent the command line gives is known, whatever the input file says
+    ("eks/nodegroup/n", "delete", {"cluster-name": "prod"},
+     f"{NODEGROUP} staging --cli-input-json file://x", "ALLOW"),
+    ("eks/nodegroup/n", "delete", {"cluster-name": "prod"},
+     f"{NODEGROUP} prod --cli-input-json file://x", "ESCALATE"),
+    ("eks/nodegroup/n", "delete", {"cluster-name": "prod"},
+     f"{NODEGROUP} prod --nodegroup-name n --cli-input-json file://x", "BLOCK"),
+    ("eks/nodegroup/n", "delete", {"cluster-name": "prod"},
+     f"{NODEGROUP} staging --nodegroup-name n --cli-input-json file://x", "ALLOW"),
+    ("eks/nodegroup/n", "delete", {"cluster-name": "prod"},
+     f"{NODEGROUP} file://c --nodegroup-name n", "ESCALATE"),
+    ("eks/nodegroup/n", "delete", {"cluster-name": "prod"},
+     "eks delete-nodegroup --nodegroup-name n --cli-input-json file://x", "ESCALATE"),
+    ("autoscaling/instance/i-1", "detach", {"auto-scaling-group-name": "prod"},
+     "autoscaling detach-instances --auto-scaling-group-name staging "
+     "--cli-input-json file://x", "ALLOW"),
+    ("autoscaling/instance/i-1", "detach", {"auto-scaling-group-name": "prod"},
+     "autoscaling detach-instances --auto-scaling-group-name prod "
+     "--cli-input-json file://x", "ESCALATE"),
+    ("autoscaling/instance/i-1", "detach", {"auto-scaling-group-name": "prod"},
+     "autoscaling detach-instances --auto-scaling-group-name prod --instance-ids i-1 "
+     "--cli-input-json file://x", "BLOCK"),
+    ("s3/object/*", "delete", {"bucket": "prod"},
+     "s3api delete-object --bucket staging --cli-input-json file://x", "ALLOW"),
+    ("s3/object/*", "delete", {"bucket": "prod"},
+     "s3api delete-object --bucket prod --cli-input-json file://x", "BLOCK"),
+])
+def test_a_rule_scoped_on_a_flag_beside_an_input_file(resource, action, scope, command, verdict):
+    assert _verdict([_rule("aws", resource, [action], scope)], f"aws {command}{WHERE}") == verdict
+
+
 @pytest.mark.parametrize("scheme", ["file", "fileb"])
 @pytest.mark.parametrize("option", ["--cli-input-json", "--cli-input-yaml"])
 def test_a_value_inside_inline_input_is_the_value_itself(option, scheme):
@@ -199,6 +234,12 @@ def test_a_value_inside_inline_input_is_the_value_itself(option, scheme):
                     [*argv, "--key", "k", *where]) == "BLOCK"
     ids = ["aws", "ec2", "terminate-instances", option, json.dumps({"InstanceIds": [name]})]
     assert from_argv(ids)[0].resource == f"ec2/instance/{name}"
+    # a member that is a list of strings is as literal
+    untag = ["aws", "logs", "untag-resource", option, json.dumps(
+        {"tagKeys": [name], "resourceArn": "arn:aws:logs:r:1:log-group:g"}), *where]
+    for key, verdict in (("protected", "ALLOW"), (name, "BLOCK")):
+        rule = _rule("aws", "logs/resource/*", ["untag"], {"tag-keys": key})
+        assert _verdict([rule], untag) == verdict
 
 
 @pytest.mark.parametrize("resource,scope,command", [

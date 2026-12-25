@@ -47,7 +47,10 @@ behaviour.
   (`aws eks delete-nodegroup --cluster-name c --cli-input-json file://x`). A rule scoped on the flag
   itself (`role-name`) escalates with `<key>-unresolved: <id>`.
 - A `file://` value inside an inline `--cli-input-json` or `--cli-input-yaml` is read as the value
-  itself, as aws reads it, and no longer asks.
+  itself, as aws reads it, and no longer asks. A flag that names a target or its parent on the
+  command line (`--cluster-name`) beside an input file is known, so a rule scoped on another value
+  no longer asks. That flag is now a param of the intent also when another flag names the target:
+  a rule on `eks/nodegroup/*` scoped to `cluster-name: prod` did not apply before.
 - `client_unresolved` lists these forms, for the rules the client asks about on them.
 
 ## [1.6.0] — 2026-12-16
