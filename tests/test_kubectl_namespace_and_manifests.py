@@ -1159,8 +1159,9 @@ def test_every_manifest_is_an_intent(verb, flags, files):
 
 
 def test_a_single_manifest_keeps_its_result():
+    # the second is the cascade of a Namespace the file may hold
     intents = from_kubectl_multi("kubectl delete -f ./m/x.yaml -n prod --force".split())
-    assert len(intents) == 1
+    assert [i.resource for i in intents] == ["manifest/x.yaml", "*/*"]
     assert intents[0].resource == "manifest/x.yaml"
     assert intents[0].action == "delete"
     assert intents[0].params == {"force": True, "file": "./m/x.yaml",

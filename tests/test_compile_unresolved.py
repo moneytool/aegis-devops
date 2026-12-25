@@ -24,10 +24,14 @@ GIVEN = "--context c --cluster c --user u"
 
 def _ask(rule, command):
     """(verdicts, the kinds of note) of the real client on one command under one rule."""
+    return _ask_intents(rule, from_argv(command.split() if isinstance(command, str)
+                                        else command))
+
+
+def _ask_intents(rule, intents):
     store = ConstraintStore(authority_map={"admin": {"deletion"}})
     store.add_constraint(rule)
     gate = AegisInterceptor(store)
-    intents = from_argv(command.split() if isinstance(command, str) else command)
     for intent in intents:
         intent.metadata.setdefault("env", "prod")
     decisions = [gate.intercept(i) for i in intents]
@@ -156,7 +160,8 @@ def test_a_form_that_cannot_meet_the_rest_of_the_scope_is_not_listed(
 def test_a_form_whose_completion_meets_the_rest_of_the_scope_is_listed(
         tmp_path, pattern, action, scope, command, note, form):
     rule = _rule("r", pattern, [action], scope=scope)
-    assert _ask(rule, f"kubectl {GIVEN} -n p {command}") == ({"ESCALATE"}, {note})
+    verdicts, notes = _ask(rule, f"kubectl {GIVEN} -n p {command}")
+    assert (verdicts - {"ALLOW"}, notes) == ({"ESCALATE"}, {note})
     cov = _cov(_compile(tmp_path, rule), "r")
     assert form in _forms(cov["client_unresolved"], note)
 
@@ -175,6 +180,33 @@ def test_a_scope_key_the_command_leaves_to_the_configuration(tmp_path, key, comm
     assert _ask(rule, command) == ({"ESCALATE"}, {f"{key}-unresolved"})
     cov = _cov(_compile(tmp_path, rule, cluster="prod"), "r")
     assert any(form in f for f in _forms(cov["client_unresolved"], f"{key}-unresolved"))
+
+
+@pytest.mark.parametrize("command,form", [
+    ("delete ns --all", "kubectl delete namespace --all"),
+    ("-n staging delete ns --all", "kubectl delete namespace --all"),
+    ("delete ns -l a=b", "kubectl delete namespace -l SELECTOR"),
+    ("delete namespaces --field-selector metadata.name=x",
+     "kubectl delete namespace --field-selector SELECTOR"),
+    ("delete --raw /api/v1/namespaces", "kubectl delete --raw /api/v1/namespaces"),
+    ("-n staging delete -f f.yaml", "kubectl delete -f FILE"),
+    ("-n staging delete -k d", "kubectl delete -k DIR"),
+    ("apply --prune --all --prune-allowlist=core/v1/Namespace -f f.yaml",
+     "kubectl apply --prune -l SELECTOR -f FILE"),
+])
+@pytest.mark.parametrize("action", ["delete", "*"])
+def test_a_deletion_of_unnamed_namespaces_is_listed(tmp_path, command, form, action):
+    """The policy denies deleting the namespace the rule is scoped to; the client cannot tell
+    whether these reach it."""
+    rule = _rule("r", "*/*", [action], scope={"namespace": "prod"})
+    verdicts, notes = _ask(rule, f"kubectl {GIVEN} {command}")
+    assert (verdicts - {"ALLOW"}, notes) == ({"ESCALATE"}, {"namespace-unresolved"})
+    cov = _cov(_compile(tmp_path, rule), "r")
+    assert any(e.get("cascade") for e in cov["enforced"])
+    assert form in _forms(cov["client_unresolved"], "namespace-unresolved")
+    pods = _rule("p", "pod/*", [action], scope={"namespace": "prod"})  # no cascade
+    assert form not in _forms(_cov(_compile(tmp_path, pods), "p")["client_unresolved"],
+                              "namespace-unresolved") or "prune" in form
 
 
 def test_an_unmapped_environment_is_declared(tmp_path):
@@ -220,6 +252,15 @@ def test_the_record_is_what_the_interceptor_does_on_every_form(tmp_path, pattern
                 shown = kind if len(enforced) == 1 and "*" not in enforced else "KIND"
                 form = "kubectl " + command.replace("KIND", shown).replace("CATEGORY", category)
                 asked |= {(note, form) for note in notes}
+    if scope and action in ("delete", "*"):
+        # the deletions that may reach a namespace they do not name, with no -n
+        for command in unresolved._NAMESPACE_FORMS:
+            filled = unresolved._fill(command.split(" "), "namespace", "", "aegis-probe")
+            intents = [i for i in from_argv(["kubectl", *GIVEN.split(), *filled])
+                       if i.action == "delete"]
+            verdicts, notes = _ask_intents(rule, intents)
+            if "ESCALATE" in verdicts and "BLOCK" not in verdicts:
+                asked |= {(note, f"kubectl {command}") for note in notes}
     # what the table alone cannot show: conditions in words, and names it is not probed with
     in_words = {(n, f) for n, f in listed if f.startswith("a command") or "another name" in f}
     by_name = {(n, f) for n, f in listed if "--append-hash" in f or "--overrides" in f}
@@ -413,6 +454,21 @@ def _aws_record(tmp_path, rule):
      "--final-db-snapshot-identifier file://x", "final_db_snapshot_identifier-unresolved",
      "aws rds delete-db-instance --db-instance-identifier NAME "
      "--final-db-snapshot-identifier file://FILE"),
+    # the target's own flag read from a file, or left to the input
+    ("s3/bucket/prod", "delete", {}, "aws s3api delete-bucket --bucket file://b",
+     "target-unresolved", "aws s3api delete-bucket --bucket file://FILE"),
+    ("s3/object/b/k", "delete", {}, "aws s3api delete-object --cli-input-json file://x",
+     "target-unresolved", "aws s3api delete-object --cli-input-json file://FILE"),
+    ("s3/object/b/*", "delete", {}, "aws s3api delete-object --cli-input-yaml file://x",
+     "target-unresolved", "aws s3api delete-object --cli-input-json file://FILE"),
+    ("s3/object/b/k", "delete", {}, "aws s3api delete-object --bucket file://b --key k",
+     "target-unresolved", "aws s3api delete-object --bucket file://FILE"),
+    ("s3/object/b/k", "delete", {}, "aws s3api delete-object --bucket b --key file://k",
+     "target-unresolved", "aws s3api delete-object --bucket BUCKET --key file://FILE"),
+    ("autoscaling/auto-scaling-group/g", "scale", {},
+     "aws autoscaling set-desired-capacity --auto-scaling-group-name file://n "
+     "--desired-capacity 0", "target-unresolved",
+     "aws autoscaling set-desired-capacity --auto-scaling-group-name file://FILE"),
     # an option of a high-level s3 command read from a file
     ("s3/bucket/b", "delete", {"exclude": "*.tmp"},
      "aws s3 rm s3://b --recursive --exclude file://filters", "exclude-unresolved",
@@ -444,13 +500,6 @@ def test_aws_form_the_client_asks_about(tmp_path, pattern, action, scope, comman
     ("rds/db-instance/prod", "delete", {},
      """aws rds delete-db-instance --cli-input-json '{"DBInstanceIdentifier":"prod"}'""",
      "BLOCK", "aws rds delete-db-instance --cli-input-json {"),
-    ("s3/bucket/prod", "delete", {}, "aws s3api delete-bucket --bucket file://b", "ALLOW",
-     "--bucket file://"),
-    ("s3/object/b/k", "delete", {}, "aws s3api delete-object --cli-input-json file://x",
-     "ALLOW", "aws s3api delete-object --cli-input-json"),
-    ("autoscaling/auto-scaling-group/g", "scale", {},
-     "aws autoscaling set-desired-capacity --auto-scaling-group-name file://n "
-     "--desired-capacity 0", "ALLOW", "--auto-scaling-group-name file://"),
     (f"secretsmanager/secret/{ARN}", "delete", {},
      f"aws secretsmanager delete-secret --secret-id {ARN}", "BLOCK", "--secret-id ARN"),
     ("rds/db-instance/*", "delete", {"raw_action": "delete-db-instance"},
@@ -563,7 +612,7 @@ def test_aws_scope_key_the_command_leaves_to_the_configuration(tmp_path, key, va
 
 def test_aws_rule_on_every_name_or_not_compiled_has_nothing_to_declare(tmp_path):
     r = _compile_aws(tmp_path, _aws_rule("all", "rds/db-instance/*", ["delete"]),
-                     _aws_rule("bucket", "s3/object/b/*", ["delete"]),
+                     _aws_rule("bucket", "s3/object/*", ["delete"]),
                      _aws_rule("none", "nosuch/type/x", ["delete"], scope={"region": "r"}),
                      _aws_rule("other", "pod/x", ["delete"], provider="kubernetes"))
     for rid in ("all", "bucket", "none", "other"):
