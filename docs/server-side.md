@@ -279,9 +279,13 @@ Kubernetes and for AWS, has a `client_unresolved` list, and `coverage.md` shows 
   `target-unresolved`, or `<key>-unresolved` for a scope key the command leaves open (`namespace`,
   `env`, `cluster`, `region`, ...).
 - `actions` are the rule's actions it holds for. Only actions the policy enforces are listed.
-- `forms` are the requests: a kubectl command whose upper-case words stand for values
-  (`COLLECTION` and `OBJECT` are API paths), or a condition in words, as for AWS, whose commands
-  differ per service.
+- `forms` are the requests: a kubectl or aws command to complete, or a condition in words when the
+  command leaves something to the tool's configuration ("a command with no --region"). Upper-case
+  words stand for any value (`COLLECTION` and `OBJECT` are API paths) and other flags may be added.
+  A form is listed when a completion that meets the rest of the rule's scope asks: under a rule
+  scoped to `replicas: 1`, `kubectl scale deployment --all --replicas=COUNT` asks with 1 and passes
+  with 3. For AWS, `--cli-input-yaml file://FILE` counts as `--cli-input-json file://FILE`; input
+  given inline is read.
 
 The list depends on the rule. `kubectl delete deployment -l app=web` asks under a rule on
 `deployment/web`, and is blocked outright by one on `deployment/*`, which therefore does not list

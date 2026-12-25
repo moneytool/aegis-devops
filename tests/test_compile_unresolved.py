@@ -3,6 +3,7 @@ asks while the compiled policy still decides."""
 
 import hashlib
 import json
+import shlex
 
 import pytest
 from test_compile_aws import _compile as _compile_aws
@@ -11,6 +12,7 @@ from test_compile_aws import _rule_cov
 from test_compile_kubernetes import _compile, _cov, _rule
 
 from aegis_core.compile import unresolved
+from aegis_core.compile.aws import load_action_map
 from aegis_core.compile.kubernetes import KUBECTL_REQUESTS, REGISTRY
 from aegis_core.interceptor import AegisInterceptor
 from aegis_core.parser import from_argv
@@ -24,7 +26,7 @@ def _ask(rule, command):
     store = ConstraintStore(authority_map={"admin": {"deletion"}})
     store.add_constraint(rule)
     gate = AegisInterceptor(store)
-    intents = from_argv(command.split())
+    intents = from_argv(command.split() if isinstance(command, str) else command)
     for intent in intents:
         intent.metadata.setdefault("env", "prod")
     decisions = [gate.intercept(i) for i in intents]
@@ -69,10 +71,15 @@ def _forms(record, note):
     ("pod/web", "run", {}, "kubectl -n p run x --image=i --overrides={}", "target-unresolved",
      "kubectl run NAME --image=IMAGE --overrides=JSON"),
     ("service/web", "create", {}, "kubectl -n p expose deploy -l a=b --port=80",
-     "target-unresolved", "kubectl expose TYPE -l SELECTOR --port=80"),
+     "target-unresolved", "kubectl expose TYPE -l SELECTOR --port=PORT"),
     ("horizontalpodautoscaler/web", "create", {},
      "kubectl -n p autoscale deployment --all --max=3", "target-unresolved",
-     "kubectl autoscale TYPE --all --max=3"),
+     "kubectl autoscale TYPE --all --max=COUNT"),
+    ("configmap/w?b-b*", "create", {}, "kubectl -n p create configmap web --append-hash",
+     "target-unresolved", "kubectl create configmap NAME --append-hash"),
+    ("deployment/web", "scale", {"replicas": 1},
+     "kubectl -n p scale deployment --all --replicas=1", "target-unresolved",
+     "kubectl scale deployment --all --replicas=COUNT"),
     ("configmap/web-5f", "create", {}, "kubectl -n p create configmap web --append-hash",
      "target-unresolved", "kubectl create configmap NAME --append-hash"),
     ("widget/foo", "delete", {}, "kubectl -n p delete widgets foo", "target-unresolved",
@@ -208,51 +215,94 @@ def test_the_record_is_in_the_report_for_review(tmp_path):
 
 # --- aws ------------------------------------------------------------------------------------
 
+ARN = "arn:aws:secretsmanager:us-east-1:123456789012:secret:s-AbCdEf"
 
-@pytest.mark.parametrize("pattern,action,command,words", [
-    ("ec2/instance/i-1", "delete", "aws ec2 terminate-instances --cli-input-json file://x.json",
-     "--cli-input-json"),
-    ("rds/db-instance/prod", "delete",
-     "aws rds delete-db-instance --db-instance-identifier file://name", "file://"),
-    ("rds/db-instance/prod", "delete", "aws rds delete-db-instance", "no target name"),
-    ("s3/object/b/k", "delete", "aws s3api delete-object --bucket b --cli-input-json file://x",
-     "--bucket on the command line"),
-    ("s3/object/b/k", "delete", "aws s3api delete-objects --bucket b --delete file://d",
-     "or --delete"),
-    ("kms/key-deletion/k1", "schedule", "aws kms schedule-key-deletion --key-id alias/a",
-     "by alias"),
-    ("secretsmanager/secret/s", "delete",
-     "aws secretsmanager delete-secret --secret-id "
-     "arn:aws:secretsmanager:us-east-1:123456789012:secret:s-AbCdEf", "by full ARN"),
+
+def _aws_record(tmp_path, rule):
+    return _rule_cov(_compile_aws(tmp_path, rule), rule.id)["client_unresolved"]
+
+
+@pytest.mark.parametrize("pattern,action,scope,command,note,form", [
+    ("ec2/instance/i-1", "delete", {}, "aws ec2 terminate-instances --cli-input-json file://x",
+     "target-unresolved", "aws ec2 terminate-instances --cli-input-json file://FILE"),
+    ("rds/db-instance/prod", "delete", {},
+     "aws rds delete-db-instance --db-instance-identifier file://name", "target-unresolved",
+     "aws rds delete-db-instance --db-instance-identifier file://FILE"),
+    ("s3/bucket/b", "delete", {}, "aws s3api delete-bucket --cli-input-json file://x",
+     "target-unresolved", "aws s3api delete-bucket --cli-input-json file://FILE"),
+    ("s3/bucket/b", "put", {}, "aws s3api put-bucket-encryption --cli-input-json file://x",
+     "target-unresolved", "aws s3api put-bucket-encryption --cli-input-json file://FILE"),
+    ("s3/object/b/k", "delete", {},
+     "aws s3api delete-object --bucket b --cli-input-json file://x", "target-unresolved",
+     "aws s3api delete-object --bucket BUCKET --cli-input-json file://FILE"),
+    ("s3/object/b/k", "delete", {}, "aws s3api delete-objects --bucket b --delete file://d",
+     "target-unresolved", "aws s3api delete-objects --bucket BUCKET"),
+    ("s3/bucket/b", "delete", {"key": "logs/a"}, "aws s3 rm s3://b --recursive",
+     "key-unresolved", "aws s3 rm s3://BUCKET --recursive"),
+    ("kms/key-deletion/k1", "schedule", {}, "aws kms schedule-key-deletion --key-id alias/a",
+     "target-unresolved", "aws kms schedule-key-deletion --key-id alias/NAME"),
+    ("secretsmanager/secret/s", "delete", {},
+     f"aws secretsmanager delete-secret --secret-id {ARN}", "target-unresolved",
+     "aws secretsmanager delete-secret --secret-id ARN"),
+    ("secretsmanager/secret-value/s", "put", {},
+     f"aws secretsmanager put-secret-value --secret-id {ARN} --secret-string v",
+     "target-unresolved", "aws secretsmanager put-secret-value --secret-id ARN"),
+    ("rds/db-instance/d", "delete", {"skip-final-snapshot": True},
+     "aws rds delete-db-instance --db-instance-identifier d --cli-input-json file://x",
+     "skip-final-snapshot-unresolved",
+     "aws rds delete-db-instance --db-instance-identifier NAME --cli-input-json file://FILE"),
 ])
-def test_aws_target_the_client_cannot_name(tmp_path, pattern, action, command, words):
-    rule = _aws_rule("r", pattern, [action])
-    assert _ask(rule, command) == ({"ESCALATE"}, {"target-unresolved"})
-    r = _compile_aws(tmp_path, rule)
-    forms = _forms(_rule_cov(r, "r")["client_unresolved"], "target-unresolved")
-    assert any(words in f for f in forms)
-    assert "client unresolved (`target-unresolved`)" in r.files["coverage.md"]
+def test_aws_form_the_client_asks_about(tmp_path, pattern, action, scope, command, note, form):
+    rule = _aws_rule("r", pattern, [action], scope=scope)
+    assert _ask(rule, command) == ({"ESCALATE"}, {note})
+    assert form in _forms(_aws_record(tmp_path, rule), note)
 
 
-def test_aws_file_name_the_client_takes_as_written_is_not_listed(tmp_path):
-    rule = _aws_rule("r", "autoscaling/auto-scaling-group/g", ["scale"])
-    assert _ask(rule, "aws autoscaling set-desired-capacity --auto-scaling-group-name file://n "
-                      "--desired-capacity 0") == ({"ALLOW"}, set())
-    record = _rule_cov(_compile_aws(tmp_path, rule), "r")["client_unresolved"]
-    forms = _forms(record, "target-unresolved")
-    assert forms and not any("file://" in f for f in forms)
+@pytest.mark.parametrize("pattern,action,scope,command,verdict,absent", [
+    ("rds/db-instance/prod", "delete", {},
+     """aws rds delete-db-instance --cli-input-json '{"DBInstanceIdentifier":"prod"}'""",
+     "BLOCK", "aws rds delete-db-instance --cli-input-json {"),
+    ("s3/bucket/prod", "delete", {}, "aws s3api delete-bucket --bucket file://b", "ALLOW",
+     "--bucket file://"),
+    ("s3/object/b/k", "delete", {}, "aws s3api delete-object --cli-input-json file://x",
+     "ALLOW", "aws s3api delete-object --cli-input-json"),
+    ("autoscaling/auto-scaling-group/g", "scale", {},
+     "aws autoscaling set-desired-capacity --auto-scaling-group-name file://n "
+     "--desired-capacity 0", "ALLOW", "--auto-scaling-group-name file://"),
+    (f"secretsmanager/secret/{ARN}", "delete", {},
+     f"aws secretsmanager delete-secret --secret-id {ARN}", "BLOCK", "--secret-id ARN"),
+    ("rds/db-instance/*", "delete", {"raw_action": "delete-db-instance"},
+     "aws rds delete-db-instance --db-instance-identifier d --cli-input-json file://x",
+     "BLOCK", "aws"),
+    ("sqs/queue/*", "delete", {}, "aws sqs delete-queue --cli-input-json file://x", "BLOCK",
+     "aws"),
+])
+def test_aws_form_the_client_decides_is_not_listed(tmp_path, pattern, action, scope, command,
+                                                   verdict, absent):
+    rule = _aws_rule("r", pattern, [action], scope=scope)
+    assert _ask(rule, shlex.split(command)) == ({verdict}, set())
+    record = _aws_record(tmp_path, rule)
+    assert not [f for e in record for f in e["forms"] if f.startswith(absent) or (
+        absent.startswith("--") and absent in f)]
 
 
-def test_aws_secret_rule_on_an_arn_does_not_list_the_arn_spelling(tmp_path):
-    arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:s-AbCdEf"
-    rule = _aws_rule("r", f"secretsmanager/secret/{arn}", ["delete"])
-    command = "aws secretsmanager delete-secret --secret-id "
-    assert _ask(rule, command + arn)[0] == {"BLOCK"}
-    assert _ask(rule, command + arn.replace(":s-", ":t-")) == ({"ALLOW"}, set())
-    record = _rule_cov(_compile_aws(tmp_path, rule), "r")["client_unresolved"]
-    assert not any("by full ARN" in f for f in _forms(record, "target-unresolved"))
-    plain = _aws_rule("p", "secretsmanager/secret/s", ["delete"])
-    assert "target-unresolved" in _ask(plain, command + arn)[1]
+def test_every_mapped_aws_action_the_client_reads_has_its_input_form(tmp_path):
+    """Over the whole action map: a rule on one name asks when the target is in an input
+    file, and only for an operation the statement denies."""
+    read_apart = {"eks/cluster update", "eks/nodegroup update"}  # other types on the client
+    for rtype, tm in load_action_map().items():
+        if tm.names == "wildcard-only":
+            continue
+        name = {"arn": "arn:aws:" + {"elbv2": "elasticloadbalancing"}.get(
+            rtype.split("/")[0], rtype.split("/")[0]) + ":r:123456789012:x"}.get(tm.names, "x")
+        name += "/k" if rtype == "s3/object" else ""
+        for action in tm.grants:
+            forms = _forms(_aws_record(tmp_path, _aws_rule("r", f"{rtype}/{name}", [action])),
+                           "target-unresolved")
+            assert bool([f for f in forms if f.endswith("--cli-input-json file://FILE")]) == (
+                f"{rtype} {action}" not in read_apart), (rtype, action)
+    tagging = _aws_record(tmp_path, _aws_rule("r", "s3/bucket/b", ["put"]))
+    assert not any("put-bucket-tagging" in f for e in tagging for f in e["forms"])
 
 
 @pytest.mark.parametrize("key,value", [
@@ -262,9 +312,8 @@ def test_aws_scope_key_the_command_leaves_to_the_configuration(tmp_path, key, va
     if key != "env":
         assert _ask(rule, "aws rds delete-db-instance --db-instance-identifier d") == (
             {"ESCALATE"}, {f"{key}-unresolved"})
-    record = _rule_cov(_compile_aws(tmp_path, rule), "r")["client_unresolved"]
+    record = _aws_record(tmp_path, rule)
     assert [(e["note"], e["actions"]) for e in record] == [(f"{key}-unresolved", ["delete"])]
-    assert all(e["forms"] for e in record)
 
 
 def test_aws_rule_on_every_name_or_not_compiled_has_nothing_to_declare(tmp_path):
@@ -274,6 +323,13 @@ def test_aws_rule_on_every_name_or_not_compiled_has_nothing_to_declare(tmp_path)
                      _aws_rule("other", "pod/x", ["delete"], provider="kubernetes"))
     for rid in ("all", "bucket", "none", "other"):
         assert _rule_cov(r, rid)["client_unresolved"] == []
+
+
+def test_aws_record_is_in_the_report_for_review(tmp_path):
+    r = _compile_aws(tmp_path, _aws_rule("r", "rds/db-instance/prod", ["delete"]))
+    assert ("- client unresolved (`target-unresolved`), action delete: the client asks, and this "
+            "policy still decides, on aws rds delete-db-instance --cli-input-json file://FILE"
+            ) in r.files["coverage.md"]
 
 
 # --- the compiled policies do not change ----------------------------------------------------

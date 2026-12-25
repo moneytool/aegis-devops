@@ -4,18 +4,24 @@ while the compiled policy still decides on the object each request names.
 
 The client's side of this is the interceptor's fail-closed notes
 (``manifest-not-inspected``, ``target-unresolved``, ``<key>-unresolved``), and the record
-uses the same names, so a decision's note can be looked up in the report. For Kubernetes
-the forms below are read by the real parser and matched by the store's own functions, so
-the record says what the client does rather than what a second table claims. For AWS, whose
-commands differ per service, they are conditions on the command.
+uses the same names, so a decision's note can be looked up in the report. The commands
+below (for AWS, those of aws-cli's own option table) are read by the real parser and matched
+by the store's own functions, so the record says what the client does rather than what a
+second table claims. What a command leaves to the tool's configuration is said in words.
+
+A form is a command to complete: its upper-case words stand for any value, other flags may
+be added, and it is listed when a completion that meets the rest of the rule's scope asks.
 
 This never changes a compiled policy or a coverage status.
 """
 
 from __future__ import annotations
 
+import re
 import shlex
+import string
 from collections.abc import Iterable
+from fnmatch import fnmatchcase
 from functools import lru_cache
 from typing import Any
 
@@ -25,7 +31,6 @@ from aegis_core.store import (
     ANY_ACTION,
     Constraint,
     _kind_is_cluster_scoped,
-    _may_be_runtime_target,
     _may_be_unresolved_target,
     _unresolved_scope_keys,
     resource_matches,
@@ -128,11 +133,11 @@ _FORMS: tuple[tuple[str, str, frozenset[str] | None], ...] = tuple(
         ("create", "create secret generic NAME --from-file=FILE", "secret"),
         ("create", "create secret generic NAME --from-env-file=FILE", "secret"),
         ("create", "create secret generic NAME --append-hash", "secret"),
-        ("create", "expose TYPE -l SELECTOR --port=80", "service"),
-        ("create", "expose TYPE NAME --port=80 --overrides=JSON", "service"),
-        ("create", "autoscale TYPE --all --max=3", "horizontalpodautoscaler"),
+        ("create", "expose TYPE -l SELECTOR --port=PORT", "service"),
+        ("create", "expose TYPE NAME --port=PORT --overrides=JSON", "service"),
+        ("create", "autoscale TYPE --all --max=COUNT", "horizontalpodautoscaler"),
         ("run", "run NAME --image=IMAGE --overrides=JSON", "pod"),
-        ("run", "run NAME --image=IMAGE --expose --port=80 --overrides=JSON", "service"),
+        ("run", "run NAME --image=IMAGE --expose --port=PORT --overrides=JSON", "service"),
         ("replace", "replace -f FILE", ""),
         ("replace", "replace -k DIR", ""),
         ("replace", "replace --raw OBJECT -f FILE", ""),
@@ -148,13 +153,13 @@ _FORMS: tuple[tuple[str, str, frozenset[str] | None], ...] = tuple(
           for action in ("label", "annotate")
           for target in ("KIND --all", "KIND -l SELECTOR", "KIND --field-selector SELECTOR",
                          "CATEGORY --all")),
-        *(("scale", f"scale {target} --replicas=0", "")
+        *(("scale", f"scale {target} --replicas=COUNT", "")
           for target in ("KIND --all", "KIND -l SELECTOR", "all --all")),
         ("edit", "edit KIND", ""),
         ("edit", "edit CATEGORY", ""),
         *((f"set-{what}", f"set {what} {target} {rest}", "")
           for what, rest in (("image", "CONTAINER=IMAGE"), ("env", "KEY=VALUE"),
-                             ("resources", "--limits=cpu=1"))
+                             ("resources", "--limits=RESOURCE=QUANTITY"))
           for target in ("KIND --all", "KIND -l SELECTOR", "all --all")),
         ("set-env", "set env KIND/NAME --from=SOURCE", ""),
         *((f"rollout-{what}", f"rollout {what} {target}", "")
@@ -163,18 +168,19 @@ _FORMS: tuple[tuple[str, str, frozenset[str] | None], ...] = tuple(
         ("cordon", "cordon -l SELECTOR", ""),
         ("uncordon", "uncordon -l SELECTOR", ""),
         ("drain", "drain -l SELECTOR", ""),
-        ("taint", "taint KIND --all KEY=VALUE:NoSchedule", ""),
-        ("taint", "taint KIND -l SELECTOR KEY=VALUE:NoSchedule", ""),
+        ("taint", "taint KIND --all KEY=VALUE:EFFECT", ""),
+        ("taint", "taint KIND -l SELECTOR KEY=VALUE:EFFECT", ""),
         ("exec", "exec TYPE/NAME -- COMMAND", ""),
         ("attach", "attach TYPE/NAME", ""),
-        ("port-forward", "port-forward TYPE/NAME 80", ""),
+        ("port-forward", "port-forward TYPE/NAME PORT", ""),
     ))
 
 _PROBE = "aegis-probe"
 _FILL = {
     "FILE": f"{_PROBE}.yaml", "DIR": _PROBE, "SELECTOR": "a=b", "TYPE": "deployment",
     "IMAGE": "i", "CONTAINER": "c", "JSON": "{}", "KEY": "k", "VALUE": "v", "COMMAND": "ls",
-    "SOURCE": "secret/s",
+    "SOURCE": "secret/s", "PORT": "80", "COUNT": "3", "RESOURCE": "cpu", "QUANTITY": "1",
+    "EFFECT": "NoSchedule",
 }
 # Everything a command can give about where it runs, so what a probe leaves unresolved is
 # unresolved however the command is completed.
@@ -217,14 +223,26 @@ def _fill(command: str, kind: str, category: str, name: str) -> str:
     return command
 
 
+def _glob_tokens(glob: str) -> list[str]:
+    return re.findall(r"\[!?\]?[^\]]*\]|.", glob)
+
+
+def _sample(tokens: Iterable[str]) -> str:
+    """A name the glob ``tokens`` match."""
+    letters = string.ascii_lowercase + string.digits + string.printable
+    return "".join("x" if token in ("*", "?") else token if len(token) == 1 else
+                   next((ch for ch in letters if fnmatchcase(ch, token)), "x")
+                   for token in tokens)
+
+
 def _probe_names(command: str, pattern: str) -> list[str]:
     """The names a command is tried with. ``--append-hash`` creates NAME-<hash>, so a rule
-    on one object is only about it when that object's name starts with some ``NAME-``."""
+    on one object is only about it when that object's name can start with some ``NAME-``."""
     names = [_PROBE]
     if "--append-hash" in command:
-        parts = pattern.partition("/")[2].split("-")
-        names += [name for n in range(1, len(parts))
-                  if (name := "-".join(parts[:n])) and not set("*?[") & set(name)]
+        tokens = _glob_tokens(pattern.partition("/")[2])
+        names += [_sample(tokens[:n]) for n in range(1, len(tokens))
+                  if fnmatchcase("-", tokens[n])]
     return names
 
 
@@ -301,37 +319,131 @@ def kubernetes_unresolved(
 
 # --- aws ----------------------------------------------------------------------------------------
 
+_AWS_GIVEN = " --region r --profile p"
+_INPUT = " --cli-input-json file://FILE"
+_AWS_FILL = {"FILE": "f", "DIR": "d"}
+# The high-level s3 commands, which take no --cli-input-json: with a bucket, the IAM action.
+_S3_FORMS = (("aws s3 rm s3://BUCKET --recursive", "s3:DeleteObject"),
+             ("aws s3 mv s3://BUCKET DIR --recursive", "s3:DeleteObject"),
+             ("aws s3 sync DIR s3://BUCKET --delete", "s3:DeleteObject"),
+             ("aws s3 cp DIR s3://BUCKET --recursive", "s3:PutObject"),
+             ("aws s3 mv DIR s3://BUCKET --recursive", "s3:PutObject"),
+             ("aws s3 sync DIR s3://BUCKET", "s3:PutObject"))
 
-def aws_unresolved(c: Constraint, enforced: Iterable[tuple[str, str]]) -> list[dict[str, Any]]:
-    """The record for a compiled rule; ``enforced`` is each ``(resource type, action)`` its
-    statements cover."""
+
+@lru_cache(maxsize=8192)
+def _read_aws(command: str) -> tuple[InfrastructureIntent, ...]:
+    """The client's intents for an aws command, all it leaves to the configuration given;
+    empty when the parser refuses it."""
+    from aegis_core.parser import from_argv, lift_config_mark
+
+    try:
+        intents = from_argv(shlex.split(command + _AWS_GIVEN))
+    except ValueError:
+        return ()
+    for intent in intents:
+        intent.metadata.setdefault("account", "a")
+        lift_config_mark(intent, "account")
+        intent.metadata["env"] = "e"
+    return tuple(intents)
+
+
+@lru_cache(maxsize=64)
+def _aws_operations(service: str) -> tuple[tuple[str, frozenset[str], frozenset[str]], ...]:
+    """``(command, the flags that can name its target, all its options)`` of each operation
+    of ``service``, from aws-cli's option table."""
+    from aegis_core.parser import (
+        _AWS_SINGLE_ID_FLAGS,
+        _AWS_TARGET_FLAGS,
+        _aws_command_table,
+    )
+
+    naming = {*_AWS_SINGLE_ID_FLAGS, *_AWS_TARGET_FLAGS.values(), "instance-ids"}
+    cli = "s3api" if service == "s3" else service
+    return tuple((f"aws {cli} {name}", frozenset(naming & set(node.get("o", {}))),
+                  frozenset(node.get("o", {})))
+                 for name, node in (_aws_command_table(cli) or {}).get("s", {}).items()
+                 if "s" not in node)
+
+
+def _iam_name(command: str) -> str:
+    """The IAM action name of an operation, in lower case (``report_aws`` has the S3
+    operations whose permission is named otherwise)."""
+    from aegis_core.report_aws import _S3_EVENT_TO_IAM
+
+    name = command.rsplit(" ", 1)[1].replace("-", "")
+    if command.startswith("aws s3api "):
+        renamed = {event.lower(): iam.lower() for event, iam in _S3_EVENT_TO_IAM.items()}
+        name = {**renamed, "putpublicaccessblock": "putbucketpublicaccessblock"}.get(name, name)
+    return name
+
+
+def _aws_commands(c: Constraint, rtype: str, iam: Iterable[str]) -> Iterable[tuple[str, str]]:
+    """``(form, the command it is tried as)`` for the operations whose IAM action is one of
+    ``iam``. NAME is tried as a name the rule matches."""
+    service = rtype.partition("/")[0]
+    parts = c.resource_pattern.split("/", 2)
+    name = _sample(_glob_tokens(parts[2] if len(parts) == 3 else "*"))
+    bucket = name.split("/")[0]
+    granted = {action.partition(":")[2].lower() for action in iam}
+    for command, naming, options in _aws_operations(service):
+        if _iam_name(command) not in granted:
+            continue
+        # a scope key given by a file, or left to the input
+        keyed = [f" --{key} file://FILE" for key in c.scope if key in options - naming]
+        if service == "s3":
+            forms = [command + _INPUT] + [f"{command} --bucket BUCKET{rest}"
+                                          for rest in ("", _INPUT, *keyed)]
+        else:
+            forms = [command + _INPUT] + [
+                f"{command} --{flag} {rest}" for flag in sorted(naming)
+                for rest in ("file://FILE", f"NAME{_INPUT}", *(f"NAME{k}" for k in keyed))]
+            if not naming:
+                forms.append(command)  # the client may read no name from it at all
+            if "key-id" in naming:
+                forms.append(f"{command} --key-id alias/NAME")
+            if service == "secretsmanager" and "secret-id" in naming:
+                forms.append(f"{command} --secret-id ARN")
+        for form in forms:
+            values = {**_AWS_FILL, "BUCKET": bucket, "NAME": name,
+                      "ARN": f"arn:aws:secretsmanager:r:123456789012:secret:{name}-AbCdEf"}
+            filled = [re.sub("|".join(values), lambda m: values[m[0]], word)
+                      for word in form.split(" ")]
+            yield form, shlex.join(filled)
+    if service == "s3":
+        for form, action in _S3_FORMS:
+            if action in iam:
+                yield form, shlex.join(w.replace("BUCKET", bucket) for w in form.split(" "))
+
+
+def aws_unresolved(
+    c: Constraint, enforced: Iterable[tuple[str, str, Iterable[str]]],
+) -> list[dict[str, Any]]:
+    """The record for a compiled rule; ``enforced`` is each ``(resource type, action, IAM
+    actions)`` its statements cover."""
     record = _Record()
     enforced = list(enforced)
-    actions = {action for _type, action in enforced}
     for key in c.scope if enforced else ():
-        record.add(f"{key}-unresolved", actions, _scope_forms("aws", key) or (
-            f"a command that takes {key} from a file (file://, fileb://, --cli-input-json or "
-            "--cli-input-yaml) or, for an S3 key, reaches it with --recursive",))
-    for rtype, action in enforced:
-        if rtype == "s3/object":  # named <bucket>/<key>; the client asks when it knows the bucket
-            bucket = "/".join(c.resource_pattern.split("/")[2:3]) or "*"
-            if _may_be_runtime_target(c.resource_pattern, {"kinds": [f"{rtype}/{bucket}"]}):
-                record.add(TARGET, {action}, [
-                    f"{action} on {rtype} with --bucket on the command line and the key left "
-                    "out or in --cli-input-json, --cli-input-yaml or --delete"])
-            continue
-        if not _may_be_runtime_target(c.resource_pattern, {"kinds": [rtype]}):
-            continue  # the rule covers every name of the type: it applies outright
-        forms = [f"{action} on {rtype} with the target in --cli-input-json or --cli-input-yaml",
-                 f"{action} on {rtype} where the client finds no target name in the command"]
-        if (rtype, action) != ("autoscaling/auto-scaling-group", "scale"):
-            # set-desired-capacity is read apart: a file:// name there is taken as written
-            forms.append(f"{action} on {rtype} with the target given as file:// or fileb://")
-        if rtype.startswith("kms/"):
-            forms.append(f"{action} on {rtype} naming the key by alias")
-        if rtype == "secretsmanager/secret" and not c.resource_pattern.startswith(
-                f"{rtype}/arn:"):
-            # the ARN ends in a random suffix, so it may be the secret a rule names plainly
-            forms.append(f"{action} on {rtype} naming the secret by full ARN")
-        record.add(TARGET, {action}, forms)
+        if forms := _scope_forms("aws", key):
+            record.add(f"{key}-unresolved", {action for _type, action, _iam in enforced}, forms)
+    for rtype, action, iam in enforced:
+        for form, command in _aws_commands(c, rtype, tuple(iam)):
+            for note, asked in _aws_notes(c, _read_aws(command)):
+                if asked == action:
+                    record.add(note, {action}, [form])
     return record.entries()
+
+
+def _aws_notes(c: Constraint, intents: Iterable[InfrastructureIntent]) -> set[tuple[str, str]]:
+    notes: set[tuple[str, str]] = set()
+    for intent in intents:
+        if intent.provider != "aws" or not {intent.action, ANY_ACTION} & c.actions:
+            continue
+        if resource_matches(c.resource_pattern, intent):
+            keys = _unresolved_scope_keys(c.scope, intent)
+            if not keys:
+                return set()  # the rule applies to the command outright
+            notes |= {(f"{key}-unresolved", intent.action) for key in keys}
+        elif _may_be_unresolved_target(c.resource_pattern, intent):
+            notes.add((TARGET, intent.action))
+    return notes

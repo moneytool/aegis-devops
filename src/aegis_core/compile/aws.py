@@ -261,7 +261,7 @@ class _Rule:
                 d[key] = value
         # requests on which the client asks while the SCP decides (compile/unresolved.py)
         d["client_unresolved"] = aws_unresolved(
-            self.c, [(e["type"], e["action"]) for e in self.enforced])
+            self.c, [(e["type"], e["action"], e["iam"]) for e in self.enforced])
         return d
 
 
