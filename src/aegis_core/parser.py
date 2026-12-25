@@ -3570,6 +3570,8 @@ def from_aws_multi(argv: list[str]) -> list[InfrastructureIntent]:
     from_file = _aws_options_from_file(tokens, spec) if from_input and unread else frozenset()
     intents = _from_aws_operation(service, operation, metadata, params, id_value,
                                   multi_ids, abbreviations, id_flag, from_file)
+    for intent in intents:
+        intent.params = {key: _aws_plain(value) for key, value in intent.params.items()}
     return _mark_aws_input_targets(intents) if from_input else intents
 
 
@@ -3626,12 +3628,14 @@ def _aws_input_tokens(
                 raise ValueError(f"aws: --cli-input- {member} must be true or false")
             off = option[3:] if option.startswith("no-") else f"no-{option}"
             words.append(f"--{option}" if value else f"--{off}")
+        elif _aws_file_ref(value) and isinstance(value, str):
+            words.extend([f"--{option}", _AwsLiteral(value)])
         elif isinstance(value, (str, int, float)) and not isinstance(value, bool):
             words.append(f"--{option}={value}")
         elif isinstance(value, list) and value and all(
                 isinstance(v, (str, int, float)) and not isinstance(v, bool)
                 and not _aws_option_like(str(v)) for v in value):
-            words.extend([f"--{option}", *map(str, value)])
+            words.extend([f"--{option}", *(_AwsLiteral(v) for v in value)])
         else:
             structured[option] = value
     return words, structured, False
@@ -3680,13 +3684,27 @@ def _aws_yaml_loader() -> type:
     return Loader
 
 
+class _AwsLiteral(str):
+    """A value given inside an inline ``--cli-input-json`` or ``--cli-input-yaml``. aws reads
+    no file for it (cliinput.py adds the members after paramfile has run), so ``file://k``
+    there is the value itself: an S3 key may be called that."""
+
+
+def _aws_plain(value: Any) -> Any:
+    """``value`` with each :class:`_AwsLiteral` as an ordinary string."""
+    if isinstance(value, list):
+        return [_aws_plain(v) for v in value]
+    return str(value) if isinstance(value, _AwsLiteral) else value
+
+
 def _aws_file_ref(value: Any) -> bool:
     """Whether aws reads this option value from a file. paramfile runs before argprocess
     (before JSON or shorthand is decoded) and takes a one-word list as that word, so
     ``--tags file://t.json`` is a file on a list option too."""
     if isinstance(value, list) and len(value) == 1:
         value = value[0]
-    return isinstance(value, str) and value.startswith(("file://", "fileb://"))
+    return (isinstance(value, str) and not isinstance(value, _AwsLiteral)
+            and value.startswith(("file://", "fileb://")))
 
 
 def _mark_aws_file_values(params: dict[str, Any], spec: dict[str, Any] | None) -> None:

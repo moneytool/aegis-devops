@@ -179,6 +179,28 @@ def test_aws_targets_in_a_file(resource, action, command, verdict):
     assert _verdict([_rule("aws", resource, [action])], f"aws {command}{WHERE}") == verdict
 
 
+@pytest.mark.parametrize("scheme", ["file", "fileb"])
+@pytest.mark.parametrize("option", ["--cli-input-json", "--cli-input-yaml"])
+def test_a_value_inside_inline_input_is_the_value_itself(option, scheme):
+    """aws reads no file for a member of an input given inline (cliinput.py, aws 2.37)."""
+    name = f"{scheme}://k"
+    argv = ["aws", "s3api", "delete-object", option, json.dumps({"Bucket": "b", "Key": name})]
+    where = WHERE.split()
+    [intent] = from_argv(argv)
+    assert intent.resource == f"s3/object/b/{name}" and type(intent.params["key"]) is str
+    assert _verdict([_rule("aws", "s3/object/b/k", ["delete"])], argv + where) == "ALLOW"
+    assert _verdict([_rule("aws", intent.resource, ["delete"])], argv + where) == "BLOCK"
+    scoped = _rule("aws", "s3/object/*", ["delete"], {"key": "k"})
+    assert _verdict([scoped], argv + where) == "ALLOW"
+    # a flag on the command line overrides the member, and its value is read from the file
+    over = [*argv, "--key", name]
+    assert _verdict([_rule("aws", "s3/object/b/k", ["delete"])], over + where) == "ESCALATE"
+    assert _verdict([_rule("aws", "s3/object/b/k", ["delete"])],
+                    [*argv, "--key", "k", *where]) == "BLOCK"
+    ids = ["aws", "ec2", "terminate-instances", option, json.dumps({"InstanceIds": [name]})]
+    assert from_argv(ids)[0].resource == f"ec2/instance/{name}"
+
+
 @pytest.mark.parametrize("resource,scope,command", [
     ("s3/bucket/*", {"bucket": "b"}, "s3api delete-bucket --bucket file://b"),
     ("s3/object/*", {"key": "k"}, "s3api delete-object --bucket b --key file://k"),

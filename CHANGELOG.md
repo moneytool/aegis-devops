@@ -46,6 +46,8 @@ behaviour.
   the other services, and also when the command line gives only a parent's name beside the input file
   (`aws eks delete-nodegroup --cluster-name c --cli-input-json file://x`). A rule scoped on the flag
   itself (`role-name`) escalates with `<key>-unresolved: <id>`.
+- A `file://` value inside an inline `--cli-input-json` or `--cli-input-yaml` is read as the value
+  itself, as aws reads it, and no longer asks.
 - `client_unresolved` lists these forms, for the rules the client asks about on them.
 
 ## [1.6.0] — 2026-12-16

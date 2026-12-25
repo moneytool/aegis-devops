@@ -142,7 +142,8 @@ The same holds where other tools pick their targets when they run: `argocd app s
 <kind> --all` (`<kind>/*`), `flux reconcile --with-source` (the source kinds the object can
 reference, in any namespace), `helm install --generate-name` (`release/*`), `git filter-repo`
 (`history/*`) and an aws command whose target is in a file (`<service>/<kind>/*`): in a
-`--cli-input-json` or `--cli-input-yaml` file (inline input is read), or the value of the flag that
+`--cli-input-json` or `--cli-input-yaml` file (inline input is read, and a `file://` value inside it
+is the value itself, as in aws), or the value of the flag that
 names it (`--bucket file://b`, `fileb://`; aws-cli 2 does not fetch `http://` values, so a URL is the
 value itself). The part that is known counts: `s3api delete-object --bucket b --key file://k` is any
 object of `b`, and `--bucket file://b --key k` is the key `k` in any
