@@ -230,6 +230,16 @@ _FORMS: tuple[tuple[str, str, frozenset[str] | None], ...] = tuple(
         ("port-forward", "port-forward TYPE/NAME PORT", ""),
     ))
 
+# The deletions that may reach a namespace the command does not name, and so everything in
+# it: asked about under a rule scoped to a namespace that covers what a namespace holds
+# (``*/*``), whatever kind the rule is on. ``-n`` does not choose that namespace, so these
+# are tried without one.
+_NAMESPACE_FORMS = (
+    "delete namespace --all", "delete namespace -l SELECTOR",
+    "delete namespace --field-selector SELECTOR", "delete --raw /api/v1/namespaces",
+    "delete -f FILE", "delete -k DIR", "apply --prune -l SELECTOR -f FILE",
+)
+
 # The verbs that take a custom kind by another of its names, with the rest of the command.
 _OTHER_NAME = {"annotate": " KEY=VALUE", "delete": "", "edit": "", "label": " KEY=VALUE",
                "patch": " -p JSON", "scale": " --replicas=COUNT"}
@@ -251,7 +261,8 @@ class _Set(str):
 
 # Everything a command can give about where it runs, so what a probe leaves unresolved is
 # unresolved however the command is completed.
-_GIVEN = ("kubectl", "--context", "c", "--cluster", "c", "--user", "u", "-n", "ns")
+_ANYWHERE = ("kubectl", "--context", "c", "--cluster", "c", "--user", "u")
+_GIVEN = (*_ANYWHERE, "-n", "ns")
 # A rule on every kind (`*/web`) is probed on one kind of each sort.
 _SAMPLE_KINDS = ("deployment", "pod", "service", "configmap", "secret", "node",
                  "horizontalpodautoscaler")
@@ -264,12 +275,13 @@ def _is_builtin(kind: str) -> bool:
 
 
 @lru_cache(maxsize=8192)
-def _read(argv: tuple[str, ...]) -> tuple[InfrastructureIntent, ...]:
+def _read(argv: tuple[str, ...],
+          where: tuple[str, ...] = _GIVEN) -> tuple[InfrastructureIntent, ...]:
     """The client's intents for a kubectl command; empty when the parser refuses it."""
     from aegis_core.parser import from_argv
 
     try:
-        intents = from_argv([*_GIVEN, *argv])
+        intents = from_argv([*where, *argv])
     except ValueError:
         return ()
     for intent in intents:
@@ -374,12 +386,13 @@ def _probe_names(command: str, pattern: str) -> list[str]:
     return list(dict.fromkeys(names))
 
 
-def _client_notes(c: Constraint, argv: tuple[str, ...]) -> set[tuple[str, str]]:
+def _client_notes(c: Constraint, argv: tuple[str, ...],
+                  where: tuple[str, ...] = _GIVEN) -> set[tuple[str, str]]:
     """``(note, action)`` for each ask of the client under ``c`` on a command; empty when
     ``c`` applies outright to anything the command does, since the client then decides."""
     notes: set[tuple[str, str]] = set()
     given = _given("kubernetes", c.scope)
-    for intent in _read(argv):
+    for intent in _read(argv, where):
         if intent.provider != "kubernetes" or not {intent.action, ANY_ACTION} & c.actions:
             continue
         if "namespace" in c.scope and _kind_is_cluster_scoped(intent.resource):
@@ -445,6 +458,15 @@ def _kubernetes_record(
                         record.add(TARGET, {rule_action}, [
                             f"kubectl {verb} with another name of {rule_kind} (its plural or "
                             "a short name)"], (*_GIVEN, *tried))
+    if "namespace" in c.scope and covered & {"delete", ANY_ACTION}:
+        shown_action = "delete" if "delete" in covered else ANY_ACTION
+        for command in _NAMESPACE_FORMS:
+            for attempt in _kubectl_tries(command, c.scope, given):
+                tried = _fill(attempt, "namespace", "", _PROBE)
+                for note, asked in _client_notes(c, tried, _ANYWHERE):
+                    if asked == "delete":
+                        record.add(note, {shown_action}, [f"kubectl {command}"],
+                                   (*_ANYWHERE, *tried))
     return record
 
 
@@ -547,7 +569,7 @@ def _aws_commands(
     name = _sample(_glob_tokens(parts[2] if len(parts) == 3 else "*"))
     bucket = name.split("/")[0]
     values = {**_AWS_FILL, "BUCKET": bucket, "NAME": name,
-              "KEY": _value(c.scope.get("key")) or "k",
+              "KEY": _value(c.scope.get("key")) or name.partition("/")[2] or "k",
               "ARN": f"arn:aws:secretsmanager:r:123456789012:secret:{name}-AbCdEf"}
     granted = {action.partition(":")[2].lower() for action in iam}
     keys = {canonical_key(key) for key in c.scope}
@@ -560,6 +582,10 @@ def _aws_commands(
         if service == "s3":
             forms = [command + _INPUT] + [f"{command} --bucket BUCKET{rest}"
                                           for rest in ("", _INPUT, *keyed)]
+            if "bucket" in options:
+                forms.append(f"{command} --bucket file://FILE")
+            if "key" in options:
+                forms.append(f"{command} --bucket BUCKET --key file://FILE")
         else:
             forms = [command + _INPUT] + [
                 f"{command} --{flag} {rest}" for flag in sorted(naming)
