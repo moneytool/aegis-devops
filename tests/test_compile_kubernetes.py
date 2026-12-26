@@ -749,3 +749,17 @@ def test_set_env_and_set_resources_rules_are_client_only(tmp_path, verb):
     assert cov["status"] == "not-enforced"
     patch = _cov(_compile(tmp_path, _rule("p", "deployment/*", ["patch"])), "p")
     assert verb in patch["client_parity"]["widened_verbs"]
+
+
+def test_refusal_of_an_escalate_rule_says_a_person_can_approve(tmp_path):
+    result = _compile(tmp_path, _rule("ask", "deployment/*", ["scale"], effect="ESCALATE"),
+                      _rule("no", "statefulset/*", ["scale"]))
+    said = {d["metadata"]["name"]: d["spec"]["validations"][0]["messageExpression"]
+            for d in yaml.safe_load_all(result.files["policies.yaml"])
+            if d["kind"] == "ValidatingAdmissionPolicy"
+            and d["metadata"]["name"] != "aegis-guardrails"}
+    assert said["aegis-ask"].startswith(
+        '"aegis: rule ask blocks this request without a person\'s approval. Ask your operator, '
+        'who can approve it and run it as a trusted identity: " + request.operation')
+    assert said["aegis-no"].startswith('"aegis: rule no blocks this request: "')
+    assert "approv" not in said["aegis-no"]

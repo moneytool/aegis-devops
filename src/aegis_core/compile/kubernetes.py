@@ -923,6 +923,11 @@ def compile_kubernetes(
                 raise CompileError(f"two rules compile to policy {rule.policy}")
             policies[rule.policy] = c.id
             message = f"aegis: rule {c.id} blocks this request"
+            if c.effect == "ESCALATE":
+                # admission cannot ask, and an approval at the client hook does not reach it:
+                # without this an agent reads the refusal as final
+                message += (" without a person's approval. Ask your operator, who can approve it "
+                            "and run it as a trusted identity")
             add(rule.policy, {
                 "matchConstraints": {"resourceRules": rule.resource_rules},
                 "validations": [{"expression": rule.expression,

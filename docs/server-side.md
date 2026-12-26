@@ -250,8 +250,15 @@ CD, Flux) in `trusted`.
 | review kinds (`tokenreview`, `subjectaccessreview`, ...), admission policies (validating and mutating) and their bindings | nothing: the API server never shows them to an admission policy | not enforced: RBAC is the control. A rule on every kind that covers them is `partial` and names them |
 | name and namespace globs | RE2 regular expressions | exact |
 | a kind that is not built in (a CRD) | its likely plural, in any API group (a word ending in `s` also as it is). A CRD chooses its own plural: if it is another one, the policy does not match it, so check the resource names in `coverage.md` | over-enforced |
-| `ESCALATE` | Deny (admission cannot ask) | over-enforced; `--escalate omit` leaves it client-only |
+| `ESCALATE` | Deny (admission cannot ask); the message says that a person can approve the change | over-enforced; `--escalate omit` leaves it client-only |
 | reads, `logs`, impersonation, time windows, rate limits | never admitted, or no clock at admission | not enforced |
+
+**An approval at the client does not reach the server.** When a person approves a command the hook
+asked about, the agent still sends it with its own identity, and a policy that covers the object
+refuses it: admission sees an identity and a request, and nothing it could trust to say that a person
+agreed. An approved change has to be made by a trusted or break-glass identity. The refusal by an
+`ESCALATE` rule says so (`... blocks this request without a person's approval. Ask your operator,
+...`), so an agent does not take it as final. The refusal by a `BLOCK` rule does not.
 
 **Client parity is reported separately.** The coverage status says whether a rule's meaning reaches
 the cluster, not whether both layers refuse the same commands. The client hook decides on the

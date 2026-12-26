@@ -27,6 +27,10 @@ behaviour.
 - `coverage.json` and `coverage.md` say plainly when a rule has no server-side policy: such a rule
   has a `no_server_policy` sentence, and the top of `coverage.md` names the not-enforced ones. Before, its
   `client_unresolved` list was just empty, which read as if the client had no questions.
+- The refusal of an `ESCALATE` rule compiled for Kubernetes says that a person can approve the change
+  and that a trusted identity has to make it. It read like the refusal of a `BLOCK` rule, and in a
+  test one agent took it as final. `aegis compile kubernetes --check` reports `policies.yaml` as
+  different until the output is compiled again. What is denied does not change.
 - `coverage.json` has a `dry_run` sentence and `coverage.md` a "Dry runs" section. A server-side dry
   run (`--dry-run=server`, `dryRun=All`, `aws ec2 --dry-run`) is denied where the real request is,
   while the client allows every dry run. The report did not mention it.
