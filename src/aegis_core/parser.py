@@ -3379,7 +3379,10 @@ def _from_aws_s3(
 ) -> list[InfrastructureIntent]:
     """One intent per ``s3://`` path: ``cp`` and ``sync`` write the destination (and the
     source is kept as before), ``mv`` also deletes its source, and ``sync --delete``
-    deletes in the destination."""
+    deletes in the destination. Each is on ``s3/bucket/<bucket>`` and, where the command acts on
+    objects, also goes by the ``s3/object/<bucket>/<key>`` that ``s3api`` gives them
+    (:func:`_name_s3_objects`). The objects ``cp``, ``mv`` and ``sync`` read from S3 are an
+    intent of their own, as ``s3api get-object`` is."""
     if operation not in _AWS_S3_VERB_MAP:
         raise ValueError(f"unsupported 'aws s3' subcommand: {argv!r}")
     action = _AWS_S3_VERB_MAP[operation]
@@ -3393,9 +3396,12 @@ def _from_aws_s3(
     # --include/--exclude filters when aws runs: the key is then only a prefix
     many = operation == "sync" or params.get("recursive") is True
 
-    def add(uri: str, action: str, destination: bool = False) -> None:
+    def add(uri: str, action: str, destination: bool = False, objects: bool = False) -> None:
         bucket, _, key = uri[len("s3://") :].partition("/")
-        intent_params = {**params, "key": key} if key else dict(params)
+        intent_params = copy.deepcopy(params)
+        if key:
+            intent_params["key"] = key
+        intent_params["bucket"] = bucket
         if many:
             # every key under the path (a prefix, as aws lists it)
             _mark_key_prefix(intent_params, key)
@@ -3403,18 +3409,52 @@ def _from_aws_s3(
             # cp/mv to s3://b/dir/ writes dir/<source's base name> (aws s3 never treats a
             # key without the slash as a folder)
             _copy_destination_key(intent_params, rest[:-1], False, folders=False)
+        intent_metadata = dict(metadata)
+        if objects:
+            name = _name_s3_objects(intent_params, bucket, folder=many)
+            if action == "read" and operation != "ls":
+                intents.append(InfrastructureIntent(resource=name, action=action, provider="aws",
+                                                    params=intent_params,
+                                                    metadata=intent_metadata))
+                return
+            intent_metadata["resource_aliases"] = [name]
         intents.append(InfrastructureIntent(resource=f"s3/bucket/{bucket}", action=action,
                                             provider="aws", params=intent_params,
-                                            metadata=dict(metadata)))
+                                            metadata=intent_metadata))
 
-    for uri in uris:
-        add(uri, action, destination=operation in ("cp", "mv") and rest[-1:] == [uri]
-            and uri == uris[-1])
+    copies = operation in ("cp", "mv", "sync")
+    for n, uri in enumerate(uris):
+        last = rest[-1:] == [uri] and n == len(uris) - 1
+        add(uri, action, destination=operation in ("cp", "mv") and last,
+            # rb deletes the objects too with --force; a copy writes only its destination
+            objects=(last if copies else operation in ("rm", "ls")
+                     or (operation == "rb" and params.get("force") is True)))
     if operation == "mv" and rest and rest[0].startswith("s3://"):
-        add(rest[0], "delete")
+        add(rest[0], "delete", objects=True)
     if operation == "sync" and params.get("delete") is True and rest[-1:] == uris[-1:]:
-        add(uris[-1], "delete")
+        add(uris[-1], "delete", objects=True)
+    if copies:
+        for uri in rest[:-1]:
+            if uri.startswith("s3://"):
+                add(uri, "read", objects=True)
     return intents
+
+
+def _name_s3_objects(params: dict[str, Any], bucket: str, folder: bool) -> str:
+    """The ``s3/object/<bucket>/<key>`` an ``aws s3`` command acts on, so that a rule on
+    objects meets it as it meets ``s3api``. When the command reaches every key under a path, or
+    a key only aws can tell, that is ``<prefix>*``, and ``params`` is marked: a rule on some of
+    those keys escalates. ``folder``: ``--recursive`` and ``sync`` take the path as a folder, so
+    aws adds the slash (awscli/customizations/s3/fileformat.py)."""
+    key = params.get("key", "")
+    if key and not folder and "key" not in params.get("unresolved_scope", ()) \
+            and params.get("raw_action") != "s3-ls":
+        return f"s3/object/{bucket}/{key}"
+    if key and folder and not key.endswith("/"):
+        key += "/"
+    kind = f"s3/object/{bucket}"
+    _mark_aws_open(params, kind, name_prefix=key)
+    return f"{kind}/{key}*"
 
 
 _IAM_PRIVILEGE_OPERATIONS = {

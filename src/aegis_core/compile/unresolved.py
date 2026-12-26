@@ -502,6 +502,7 @@ _AWS_FILL = {"FILE": "f", "DIR": "d"}
 # The high-level s3 commands, which take no --cli-input-json: with a bucket, the IAM action.
 _S3_FORMS = (("aws s3 rm s3://BUCKET --recursive", "s3:DeleteObject"),
              ("aws s3 rm s3://BUCKET/KEY", "s3:DeleteObject"),
+             ("aws s3 rb s3://BUCKET --force", "s3:DeleteObject"),
              ("aws s3 mv s3://BUCKET DIR --recursive", "s3:DeleteObject"),
              ("aws s3 mv s3://BUCKET/KEY FILE", "s3:DeleteObject"),
              ("aws s3 sync DIR s3://BUCKET --delete", "s3:DeleteObject"),

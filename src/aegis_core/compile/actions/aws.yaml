@@ -26,7 +26,8 @@
 #              coverage report says "unverified" for every rule that uses it
 #
 # Acceptance run 2026-09-28 (scripts/aws_acceptance.py; evidence in
-# docs/dev/aws-acceptance/): every IAM action below but the unverified_iam ones, compiled into SCPs attached
+# docs/dev/aws-acceptance/): every IAM action below but the unverified_iam ones,
+# compiled into SCPs attached
 # to a sandbox member account, was denied to the agent identity and allowed to
 # trusted, break-glass and path-qualified SSO roles -- by live calls where AWS
 # authorizes before looking the resource up, and by the IAM policy simulator
@@ -74,7 +75,7 @@ types:
   s3/bucket:
     arn: "arn:{partition}:s3:::{name}"
     actions:
-      # `aws s3 rm s3://b/k` parses as delete on s3/bucket/b, so a bucket
+      # `aws s3 rm s3://b/k` parses as delete on s3/bucket/b too, so a bucket
       # delete rule blocks object deletes on the client too
       delete:
         # the other sub-resources (CORS, tagging, encryption, ...) are deleted with the

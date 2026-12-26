@@ -59,6 +59,15 @@ behaviour.
   no longer asks. That flag is now a param of the intent also when another flag names the target:
   a rule on `eks/nodegroup/*` scoped to `cluster-name: prod` did not apply before.
 - `client_unresolved` lists these forms, for the rules the client asks about on them.
+- The client let the high-level `aws s3` commands past a rule on objects. With `delete` on
+  `s3/object/b/*`, `aws s3api delete-object --bucket b --key k` was blocked and `aws s3 rm s3://b/k`
+  was allowed, because the command was read as acting on the bucket only. `rm`, `cp`, `mv`, `sync`,
+  `ls` and `rb --force` now meet rules on `s3/object/<bucket>/<key>` as the `s3api` commands do, and
+  still meet rules on the bucket. With `--recursive`, `sync` and `rb --force`, a rule on every key
+  under the path blocks and a rule on some of them escalates with `target-unresolved: <id>`. **Under
+  such rules these commands are now blocked or ask.** A copy, move or sync out of S3 carries one more
+  intent (`read` on the source objects), which counts in plan constraints, and `bucket` is now a
+  param of these commands, so a rule scoped on it applies.
 - `aegis compile kubernetes` compiled built-in kinds it had no entry for under a guessed resource
   name, and for a kind ending in `s` the guess was wrong: a rule on `runtimeclass/*` became a policy
   on `runtimeclasss`, which matches nothing, while the report said it was enforced. The same held
