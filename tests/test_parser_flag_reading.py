@@ -545,6 +545,8 @@ def test_aws_s3_reads_every_path(command, targets):
     ("s3/object/b/k", "read", "cp s3://b/k f", "BLOCK"),
     ("s3/object/b/k", "read", "mv s3://b/k s3://c/k", "BLOCK"),
     ("s3/object/b/*", "read", "ls s3://b", "BLOCK"),
+    ("s3/object/b/logs2/k", "read", "ls s3://b/logs", "ESCALATE"),  # ls adds no slash
+    ("s3/object/b/logs2/k", "read", "ls s3://b/logs --recursive", "ESCALATE"),
     # every key under a path
     ("s3/object/b/*", "delete", "rm s3://b --recursive", "BLOCK"),
     ("s3/object/b/logs/*", "delete", "rm s3://b/logs --recursive", "BLOCK"),
@@ -580,11 +582,34 @@ def test_a_scoped_rule_on_objects_meets_aws_s3_as_it_meets_s3api(scope, verdict)
         assert _verdict([rule], command) == verdict, command
 
 
-def test_an_access_point_is_named_as_s3api_names_it():
-    arn = "arn:aws:s3:us-east-1:123456789012:accesspoint/ap"
-    rule = _rule("aws", f"s3/object/{arn}/k", ["delete"])
-    for command in (f"aws s3 rm s3://{arn}/k", f"aws s3api delete-object --bucket {arn} --key k"):
-        assert _verdict([rule], command) == "BLOCK", command
+@pytest.mark.parametrize("arn", [
+    "arn:aws:s3:us-east-1:123456789012:accesspoint/ap",
+    "arn:aws:s3:us-east-1:123456789012:accesspoint:ap",
+    "arn:aws:s3::123456789012:accesspoint/m.mrap",
+    "arn:aws:s3-outposts:us-east-1:123456789012:outpost/op-1/accesspoint/ap"])
+def test_an_access_point_is_named_as_s3api_names_it(arn):
+    for scope in ({}, {"key": "d/k"}, {"bucket": arn}):
+        rule = _rule("aws", f"s3/object/{arn}/d/k", ["delete"], scope=scope)
+        for command in (f"aws s3 rm s3://{arn}/d/k",
+                        f"aws s3api delete-object --bucket {arn} --key d/k"):
+            assert _verdict([rule], command) == "BLOCK", (command, scope)
+    assert _verdict([_rule("aws", f"s3/bucket/{arn}", ["delete"])],
+                    f"aws s3 rm s3://{arn}/d/k") == "BLOCK"
+
+
+@pytest.mark.parametrize("action,command,east,west", [
+    # east: a rule scoped to the source's region; west: to the destination's
+    ("read", "cp s3://b/k s3://c/k --source-region us-east-1", "BLOCK", "ALLOW"),
+    ("delete", "mv s3://b/k s3://c/k --source-region us-east-1", "BLOCK", "ALLOW"),
+    ("read", "sync s3://b s3://c --source-region us-east-1", "ESCALATE", "ALLOW"),
+    ("read", "cp s3://b/k s3://c/k", "ALLOW", "BLOCK"),
+    ("read", "cp s3://b/k f --source-region us-east-1", "ALLOW", "BLOCK"),  # aws ignores it
+    ("read", "cp s3://b/k s3://c/k --source-region file://r", "ESCALATE", "ESCALATE"),
+])
+def test_the_source_of_a_copy_is_in_its_own_region(action, command, east, west):
+    for region, verdict in (("us-east-1", east), ("us-west-2", west)):
+        rule = _rule("aws", "s3/object/b/k", [action], scope={"region": region})
+        assert _verdict([rule], f"aws s3 {command} --region us-west-2") == verdict, region
 
 
 def test_aws_s3_copy_meets_a_rule_on_the_destination():

@@ -3396,8 +3396,13 @@ def _from_aws_s3(
     # --include/--exclude filters when aws runs: the key is then only a prefix
     many = operation == "sync" or params.get("recursive") is True
 
-    def add(uri: str, action: str, destination: bool = False, objects: bool = False) -> None:
-        bucket, _, key = uri[len("s3://") :].partition("/")
+    # between two buckets, the source is read (and by mv deleted) in --source-region when it
+    # is given, and at AWS's own endpoint there (subcommands.py, _source_client)
+    source_region = params.get("source-region") if len(uris) > 1 else None
+
+    def add(uri: str, action: str, destination: bool = False, objects: bool = False,
+            source: bool = False) -> None:
+        bucket, key = _s3_uri_parts(uri)
         intent_params = copy.deepcopy(params)
         if key:
             intent_params["key"] = key
@@ -3410,8 +3415,15 @@ def _from_aws_s3(
             # key without the slash as a folder)
             _copy_destination_key(intent_params, rest[:-1], False, folders=False)
         intent_metadata = dict(metadata)
+        if source and source_region:
+            intent_metadata.pop("endpoint_url", None)
+            if _aws_file_ref(source_region):
+                intent_metadata.pop("region", None)
+                _mark_unresolved(intent_params, "region")
+            else:
+                intent_metadata["region"] = source_region
         if objects:
-            name = _name_s3_objects(intent_params, bucket, folder=many)
+            name = _name_s3_objects(intent_params, bucket, many, folder=operation != "ls")
             if action == "read" and operation != "ls":
                 intents.append(InfrastructureIntent(resource=name, action=action, provider="aws",
                                                     params=intent_params,
@@ -3430,27 +3442,43 @@ def _from_aws_s3(
             objects=(last if copies else operation in ("rm", "ls")
                      or (operation == "rb" and params.get("force") is True)))
     if operation == "mv" and rest and rest[0].startswith("s3://"):
-        add(rest[0], "delete", objects=True)
+        add(rest[0], "delete", objects=True, source=True)
     if operation == "sync" and params.get("delete") is True and rest[-1:] == uris[-1:]:
         add(uris[-1], "delete", objects=True)
     if copies:
         for uri in rest[:-1]:
             if uri.startswith("s3://"):
-                add(uri, "read", objects=True)
+                add(uri, "read", objects=True, source=True)
     return intents
 
 
-def _name_s3_objects(params: dict[str, Any], bucket: str, folder: bool) -> str:
+# An access point's ARN has a slash of its own (awscli/customizations/s3/utils.py).
+_S3_ACCESS_POINT_URI = re.compile(
+    r"(arn:aws[^:]*:s3:[a-z0-9-]*:[0-9]{12}:accesspoint[:/][^/]+"
+    r"|arn:aws[^:]*:s3-outposts:[a-z0-9-]+:[0-9]{12}:outpost[/:][a-zA-Z0-9-]{1,63}"
+    r"[/:]accesspoint[/:][a-zA-Z0-9-]{1,63})[/:]?(.*)", re.DOTALL)
+
+
+def _s3_uri_parts(uri: str) -> tuple[str, str]:
+    """``(bucket, key)`` of an ``s3://`` path, the bucket being a name or an access point ARN."""
+    path = uri[len("s3://"):]
+    if match := _S3_ACCESS_POINT_URI.fullmatch(path):
+        return match[1], match[2]
+    bucket, _, key = path.partition("/")
+    return bucket, key
+
+
+def _name_s3_objects(params: dict[str, Any], bucket: str, many: bool, folder: bool) -> str:
     """The ``s3/object/<bucket>/<key>`` an ``aws s3`` command acts on, so that a rule on
     objects meets it as it meets ``s3api``. When the command reaches every key under a path, or
     a key only aws can tell, that is ``<prefix>*``, and ``params`` is marked: a rule on some of
-    those keys escalates. ``folder``: ``--recursive`` and ``sync`` take the path as a folder, so
-    aws adds the slash (awscli/customizations/s3/fileformat.py)."""
+    those keys escalates. ``many``: ``--recursive`` and ``sync``, which take the path as a folder,
+    so aws adds the slash (awscli/customizations/s3/fileformat.py). Not so ``ls`` (``folder``
+    False), which always lists every key that starts with the path."""
     key = params.get("key", "")
-    if key and not folder and "key" not in params.get("unresolved_scope", ()) \
-            and params.get("raw_action") != "s3-ls":
+    if key and folder and not many and "key" not in params.get("unresolved_scope", ()):
         return f"s3/object/{bucket}/{key}"
-    if key and folder and not key.endswith("/"):
+    if key and folder and many and not key.endswith("/"):
         key += "/"
     kind = f"s3/object/{bucket}"
     _mark_aws_open(params, kind, name_prefix=key)

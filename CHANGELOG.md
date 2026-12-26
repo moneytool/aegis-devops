@@ -67,7 +67,9 @@ behaviour.
   under the path blocks and a rule on some of them escalates with `target-unresolved: <id>`. **Under
   such rules these commands are now blocked or ask.** A copy, move or sync out of S3 carries one more
   intent (`read` on the source objects), which counts in plan constraints, and `bucket` is now a
-  param of these commands, so a rule scoped on it applies.
+  param of these commands, so a rule scoped on it applies. The source of a copy between buckets
+  is in `--source-region` when that is given, and an access point ARN in an `s3://` path is read
+  whole (it was cut at its first slash).
 - `aegis compile kubernetes` compiled built-in kinds it had no entry for under a guessed resource
   name, and for a kind ending in `s` the guess was wrong: a rule on `runtimeclass/*` became a policy
   on `runtimeclasss`, which matches nothing, while the report said it was enforced. The same held
