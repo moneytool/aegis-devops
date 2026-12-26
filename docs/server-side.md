@@ -221,7 +221,7 @@ CD, Flux) in `trusted`.
 | `scope.env` / `cluster` / `context` | compiled per cluster | exact |
 | other scope keys | dropped | over-enforced |
 | name and namespace globs | RE2 regular expressions | exact |
-| a kind that is not built in (a CRD) | that resource name in any API group | over-enforced |
+| a kind that is not built in (a CRD) | its likely plural, in any API group (a word ending in `s` also as it is). A CRD chooses its own plural: if it is another one, the policy does not match it, so check the resource names in `coverage.md` | over-enforced |
 | `ESCALATE` | Deny (admission cannot ask) | over-enforced; `--escalate omit` leaves it client-only |
 | reads, `logs`, impersonation, time windows, rate limits | never admitted, or no clock at admission | not enforced |
 

@@ -52,6 +52,16 @@ behaviour.
   no longer asks. That flag is now a param of the intent also when another flag names the target:
   a rule on `eks/nodegroup/*` scoped to `cluster-name: prod` did not apply before.
 - `client_unresolved` lists these forms, for the rules the client asks about on them.
+- `aegis compile kubernetes` compiled built-in kinds it had no entry for under a guessed resource
+  name, and for a kind ending in `s` the guess was wrong: a rule on `runtimeclass/*` became a policy
+  on `runtimeclasss`, which matches nothing, while the report said it was enforced. The same held
+  for `ipaddress`, `deviceclass`, `volumeattributesclass` and `componentstatus`. Every built-in kind
+  now has its real API group and resource name, so rules on them are no longer reported as reaching
+  any API group. For a custom kind the plural is still a guess, now with `-es` and `-ies` where
+  English has them (`gateway` is `gateways`, not `gatewaies`), a word ending in `s` is compiled as it
+  is too, and the report says that a CustomResourceDefinition with another plural is not matched.
+  **A cluster-scoped kind among them (`runtimeclass`, `csidriver`, ...) now counts as one on the
+  client too: a rule scoped to a namespace never covers it, so the client no longer asks.**
 
 ## [1.6.0] — 2026-12-16
 

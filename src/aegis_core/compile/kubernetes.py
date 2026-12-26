@@ -76,9 +76,64 @@ _reg("customresourcedefinition", "apiextensions.k8s.io", "customresourcedefiniti
 _reg("priorityclass", "scheduling.k8s.io", "priorityclasses", False)
 _reg("certificatesigningrequest", "certificates.k8s.io", "certificatesigningrequests", False)
 _reg("lease", "coordination.k8s.io", "leases", True)
-for _k in ("validatingwebhookconfiguration", "mutatingwebhookconfiguration",
-           "validatingadmissionpolicy", "validatingadmissionpolicybinding"):
-    _reg(_k, "admissionregistration.k8s.io", _k + "s", False, "unadmitted")
+for _k, _r in (("validatingwebhookconfiguration", "validatingwebhookconfigurations"),
+               ("mutatingwebhookconfiguration", "mutatingwebhookconfigurations"),
+               ("validatingadmissionpolicy", "validatingadmissionpolicies"),
+               ("validatingadmissionpolicybinding", "validatingadmissionpolicybindings")):
+    _reg(_k, "admissionregistration.k8s.io", _r, False, "unadmitted")
+# The remaining built-in kinds, as the API server lists them (kubectl api-resources).
+for _k, _g, _r, _n in (
+        ("binding", "", "bindings", True),
+        ("componentstatus", "", "componentstatuses", False),
+        ("podtemplate", "", "podtemplates", True),
+        ("mutatingadmissionpolicy", "admissionregistration.k8s.io",
+         "mutatingadmissionpolicies", False),
+        ("mutatingadmissionpolicybinding", "admissionregistration.k8s.io",
+         "mutatingadmissionpolicybindings", False),
+        ("apiservice", "apiregistration.k8s.io", "apiservices", False),
+        ("controllerrevision", "apps", "controllerrevisions", True),
+        ("selfsubjectreview", "authentication.k8s.io", "selfsubjectreviews", False),
+        ("tokenreview", "authentication.k8s.io", "tokenreviews", False),
+        ("localsubjectaccessreview", "authorization.k8s.io", "localsubjectaccessreviews", True),
+        ("selfsubjectaccessreview", "authorization.k8s.io", "selfsubjectaccessreviews", False),
+        ("selfsubjectrulesreview", "authorization.k8s.io", "selfsubjectrulesreviews", False),
+        ("subjectaccessreview", "authorization.k8s.io", "subjectaccessreviews", False),
+        ("clustertrustbundle", "certificates.k8s.io", "clustertrustbundles", False),
+        ("podcertificaterequest", "certificates.k8s.io", "podcertificaterequests", True),
+        ("endpointslice", "discovery.k8s.io", "endpointslices", True),
+        ("flowschema", "flowcontrol.apiserver.k8s.io", "flowschemas", False),
+        ("prioritylevelconfiguration", "flowcontrol.apiserver.k8s.io",
+         "prioritylevelconfigurations", False),
+        ("ipaddress", "networking.k8s.io", "ipaddresses", False),
+        ("servicecidr", "networking.k8s.io", "servicecidrs", False),
+        ("runtimeclass", "node.k8s.io", "runtimeclasses", False),
+        ("deviceclass", "resource.k8s.io", "deviceclasses", False),
+        ("devicetaintrule", "resource.k8s.io", "devicetaintrules", False),
+        ("resourceclaim", "resource.k8s.io", "resourceclaims", True),
+        ("resourceclaimtemplate", "resource.k8s.io", "resourceclaimtemplates", True),
+        ("resourceslice", "resource.k8s.io", "resourceslices", False),
+        ("csidriver", "storage.k8s.io", "csidrivers", False),
+        ("csinode", "storage.k8s.io", "csinodes", False),
+        ("csistoragecapacity", "storage.k8s.io", "csistoragecapacities", True),
+        ("volumeattachment", "storage.k8s.io", "volumeattachments", False),
+        ("volumeattributesclass", "storage.k8s.io", "volumeattributesclasses", False),
+        ("storageversionmigration", "storagemigration.k8s.io", "storageversionmigrations",
+         False)):
+    _reg(_k, _g, _r, _n)
+
+
+def plural_names(kind: str) -> list[str]:
+    """The resource names a kind that is not built in may have, the likeliest first. A
+    CustomResourceDefinition chooses its own plural, so this is the English one, and also
+    the word itself when it ends in ``s``: it may be written in the plural already."""
+    if re.search(r"(s|x|z|ch|sh)$", kind):
+        names = [kind + "es"]
+    elif re.search(r"[^aeiou]y$", kind):
+        names = [kind[:-1] + "ies"]
+    else:
+        names = [kind + "s"]
+    return [*names, kind] if kind.endswith("s") else names
+
 
 # Updates: every client spelling of "change this object" is an UPDATE at the API.
 _UPDATE_VERBS = frozenset({"update", "patch", "edit", "replace"})
@@ -542,10 +597,12 @@ def _kinds_for(pattern: str) -> tuple[list[tuple[str, str, bool, frozenset[str],
     if kind_glob in REGISTRY:
         g, r, ns, f = REGISTRY[kind_glob]
         return [(kind_glob, g, r, ns, f)], None, name
-    plural = kind_glob[:-1] + "ies" if kind_glob.endswith("y") else kind_glob + "s"
-    return [(kind_glob, "*", plural, True, frozenset())], (
-        f"{kind_glob!r} is not a built-in kind: compiled as resource {plural!r} in any API "
-        "group, which may also match another group's resource of that name"), name
+    plurals = plural_names(kind_glob)
+    return [(kind_glob, "*", plural, True, frozenset()) for plural in plurals], (
+        f"{kind_glob!r} is not a built-in kind: compiled as resource "
+        f"{' and '.join(map(repr, plurals))} in any API group, which may also match another "
+        "group's resource of that name; if its CustomResourceDefinition has another plural, "
+        "this policy does not match it"), name
 
 
 def _scope(rule: _Rule, target: KubernetesTarget) -> None:
@@ -714,6 +771,9 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
         rule.status = "over-enforced"
     else:
         rule.status = "exact"
+    # a kind compiled under two resource names repeats what is said about it
+    rule.over = list(dict.fromkeys(rule.over))
+    rule.not_enforced = list(dict.fromkeys(rule.not_enforced))
     return rule
 
 

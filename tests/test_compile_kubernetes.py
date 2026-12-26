@@ -21,7 +21,7 @@ from aegis_core.compile.kubernetes import (
 )
 from aegis_core.identity import load_identity_model
 from aegis_core.interceptor import AegisInterceptor
-from aegis_core.parser import from_kubectl_multi
+from aegis_core.parser import _KUBECTL_BUILTIN_KINDS, from_kubectl_multi
 from aegis_core.signing import load_key, sign_file
 from aegis_core.store import (
     Constraint,
@@ -198,6 +198,34 @@ def test_unknown_kinds_are_over_enforced_across_groups(tmp_path):
     rules = _policy(r, "cert")["spec"]["matchConstraints"]["resourceRules"]
     assert rules == [{"apiGroups": ["*"], "apiVersions": ["*"], "operations": ["DELETE"],
                       "resources": ["certificates"]}]
+
+
+@pytest.mark.parametrize("kind", sorted(_KUBECTL_BUILTIN_KINDS))
+def test_every_built_in_kind_compiles_to_its_real_resource(tmp_path, kind):
+    """The parser's table is a copy of `kubectl api-resources`: the plural comes first
+    (endpoints is its own)."""
+    plural = "endpoints" if kind == "endpoints" else _KUBECTL_BUILTIN_KINDS[kind][0]
+    group, resource, _namespaced, flags = REGISTRY[kind]
+    assert resource == plural and group != "*"
+    if "unadmitted" not in flags:
+        r = _compile(tmp_path, _rule("r", f"{kind}/*", ["delete"]))
+        rules = _policy(r, "r")["spec"]["matchConstraints"]["resourceRules"]
+        assert {"apiGroups": [group], "apiVersions": ["*"], "operations": ["DELETE"],
+                "resources": [plural]} in rules
+
+
+@pytest.mark.parametrize("kind, resources", [
+    ("widget", ["widgets"]), ("gateway", ["gateways"]), ("certificate", ["certificates"]),
+    ("clusterpolicy", ["clusterpolicies"]), ("gatewayclass", ["gatewayclasses", "gatewayclass"]),
+    ("mesh", ["meshes"]), ("switch", ["switches"]), ("sandbox", ["sandboxes"]),
+    ("prometheus", ["prometheuses", "prometheus"]), ("widgets", ["widgetses", "widgets"]),
+])
+def test_a_custom_kind_is_compiled_under_its_likely_plurals(tmp_path, kind, resources):
+    r = _compile(tmp_path, _rule("r", f"{kind}/*", ["delete"]))
+    rules = _policy(r, "r")["spec"]["matchConstraints"]["resourceRules"]
+    assert sorted(x["resources"][0] for x in rules) == sorted(resources)
+    (over,) = _cov(r, "r")["over_enforced"]
+    assert "has another plural" in over
 
 
 def test_env_cluster_and_other_scopes(tmp_path):
@@ -462,7 +490,7 @@ def test_every_kubectl_command_is_placed():
     ("pod/*", "attach", "exact", ["create", "debug", "run"]),
     ("pod/*", "run", "exact", ["apply", "create", "debug", "replace"]),
     ("pod/*", "port-forward", "exact", ["create"]),
-    ("selfsubjectreview/*", "create", "over-enforced", ["apply", "auth", "replace"]),
+    ("selfsubjectreview/*", "create", "exact", ["apply", "auth", "replace"]),
     ("deployment/*", "patch", "over-enforced",
      sorted(["apply", "scale", *_UPDATES_DEPLOYMENT])),
     ("deployment/*", "apply", "over-enforced",
