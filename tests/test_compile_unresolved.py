@@ -540,8 +540,8 @@ def test_every_mapped_aws_action_the_client_reads_has_its_input_form(tmp_path):
                            "target-unresolved")
             assert bool([f for f in forms if f.endswith("--cli-input-json file://FILE")]) == (
                 f"{rtype} {action}" not in read_apart), (rtype, action)
-    tagging = _aws_record(tmp_path, _aws_rule("r", "s3/bucket/b", ["put"]))
-    assert not any("put-bucket-tagging" in f for e in tagging for f in e["forms"])
+    tagging = _aws_record(tmp_path, _aws_rule("r", "s3/bucket/b", ["delete"]))
+    assert not any("delete-bucket-tagging" in f for e in tagging for f in e["forms"])
 
 
 AWS_SCOPES = [{}, {"region": "r"}, {"raw_action": "delete-db-instance"},

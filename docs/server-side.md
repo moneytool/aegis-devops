@@ -7,7 +7,7 @@ platform's own controls, so the platform refuses the call whatever the client.
 
 ← back to the [README](https://github.com/moneytool/aegis-devops#readme) · design: [`dev/DESIGN-v0.3-server-side.md`](https://github.com/moneytool/aegis-devops/blob/main/docs/dev/DESIGN-v0.3-server-side.md)
 
-> **Status: preview.** `aegis compile aws` is implemented, and every action mapping was verified
+> **Status: preview.** `aegis compile aws` is implemented, and the action map of that date was verified
 > on 2026-09-28 in a sandbox AWS Organization: compiled SCPs denied each mapped action to an agent
 > identity and allowed it to trusted, break-glass and path-qualified SSO roles, by live calls and
 > the IAM policy simulator ([`dev/aws-acceptance/`](https://github.com/moneytool/aegis-devops/blob/main/docs/dev/aws-acceptance/README.md)). A mapping
@@ -70,7 +70,7 @@ environment).
 
 | Policy construct | In the SCP | Coverage |
 |---|---|---|
-| `BLOCK` on (aws, action, resource pattern) | `Deny` on the mapped IAM actions and ARNs | exact, as far as the action map goes |
+| `BLOCK` on (aws, action, resource pattern) | `Deny` on the mapped IAM actions and ARNs | exact when every aws operation the client matches on the rule is denied, and nothing else |
 | `ESCALATE` | `Deny` (a cloud API cannot ask) | over-enforced; `--escalate omit` leaves them client-only |
 | `scope.env`, `scope.account` | compiled per account | exact |
 | `scope.region` | `aws:RequestedRegion` | exact; over-enforced for global services (IAM, Route 53, Organizations) |
@@ -78,6 +78,8 @@ environment).
 | resource name patterns | ARN globs; a rule covering every name denies the action on any resource | exact for `*`/`?`; a `[...]` class becomes `?` (over-enforced). "Any resource" includes another account's resources reached cross-account, which the CLI blocks too |
 | recurring `time_window`, `rate_limit` | none | not enforced: stays client-side |
 | a resource type or action not in the action map | none | not enforced — never widened |
+| an aws operation the client matches on the rule but whose permission is not denied | none | partial: the report names the operations. For example `delete` on `s3/bucket/*`: AWS authorizes `delete-bucket-cors` with `s3:PutBucketCORS`, which would also stop every put |
+| a denied permission that also authorizes operations the client does not match on the rule | the same `Deny` | over-enforced: the report names the operations |
 | rules for other providers | none | not applicable |
 
 The action map (`src/aegis_core/compile/actions/aws.yaml`) is keyed by what the CLI parser

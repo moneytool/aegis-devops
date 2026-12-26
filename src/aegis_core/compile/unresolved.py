@@ -555,8 +555,36 @@ def _iam_name(command: str) -> str:
     name = command.rsplit(" ", 1)[1].replace("-", "")
     if command.startswith("aws s3api "):
         renamed = {event.lower(): iam.lower() for event, iam in _S3_EVENT_TO_IAM.items()}
-        name = {**renamed, "putpublicaccessblock": "putbucketpublicaccessblock"}.get(name, name)
+        name = renamed.get(name, name)
     return name
+
+
+@lru_cache(maxsize=64)
+def aws_operation_reads(
+    service: str,
+) -> tuple[tuple[str, str, frozenset[tuple[str, str]]], ...]:
+    """``(operation, IAM action name in lower case, the (resource type, action) pairs the
+    client reads it as)`` for each operation of ``service``, s3control's among S3's (they are for
+    S3 on Outposts, or for types of their own, so their permissions carry another service)."""
+    from aegis_core.parser import from_argv
+
+    out = []
+    for cli in ("s3", "s3control") if service == "s3" else (service,):
+        outposts = "s3-outposts:" if cli == "s3control" else ""
+        for command, _naming, _options in _aws_operations(cli):
+            words = tuple(command.split(" "))
+            reads = set()
+            # with an input file too: it may name a target of another type (an upload's key)
+            for argv in (words, (*words, "--cli-input-json", "file://FILE")):
+                try:
+                    intents = from_argv(list(argv))
+                except ValueError:
+                    continue
+                reads |= {("/".join(i.resource.split("/", 2)[:2]), i.action) for i in intents
+                          if i.provider == "aws"}
+            name = f"s3control {words[-1]}" if cli == "s3control" else words[-1]
+            out.append((name, f"{outposts}{_iam_name(command)}", frozenset(reads)))
+    return tuple(out)
 
 
 def _aws_tries(form: str, scope: dict[str, Any], options: Iterable[str],

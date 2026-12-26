@@ -80,6 +80,18 @@ behaviour.
   wrong: the API server shows them to admission policies (checked on Kubernetes 1.34.3 and
   1.36.1), and a compiled `*/*` rule already denied writes to them. **Rules on these kinds now
   compile to a policy.**
+- The AWS action map lacked most S3 operations: a `put` rule on `s3/bucket/*` did not deny
+  `put-bucket-cors`, `put-bucket-tagging`, `put-bucket-replication` and others, a rule on `s3/object/*`
+  did not deny `put-object-acl`, `delete-object-tagging` and others, and the report said `exact`. The
+  permissions are now in the map (and `sqs:PurgeQueue`, which the client reads as a queue delete).
+  No acceptance run has covered them yet, so rules that use one are reported `unverified` and name
+  it. **SCPs with S3 rules grow, and deny more.**
+- An AWS rule is no longer `exact` when the client matches an aws operation on it whose permission the
+  SCP does not deny: it is `partial` and names the operations. A `delete` rule on `s3/bucket/*` is one:
+  AWS authorizes `delete-bucket-cors`, `delete-bucket-tagging` and similar with the permission to put
+  them, which a delete rule does not deny. A rule on `actions: ["*"]` is too, since the map holds no
+  reads. Where the denied permissions also authorize operations the client does not match on the
+  rule, it is `over-enforced` and names them.
 
 ## [1.6.0] — 2026-12-16
 
