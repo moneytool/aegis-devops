@@ -86,7 +86,9 @@ for _k, _r in (("validatingwebhookconfiguration", "validatingwebhookconfiguratio
                ("validatingadmissionpolicy", "validatingadmissionpolicies"),
                ("validatingadmissionpolicybinding", "validatingadmissionpolicybindings")):
     _reg(_k, "admissionregistration.k8s.io", _r, False)
-# The remaining built-in kinds, as the API server lists them (kubectl api-resources).
+# The remaining built-in kinds, as the API server lists them (kubectl api-resources). Kinds of
+# alpha APIs that are off by default (Workload, PodGroup) are not here: other projects define
+# custom kinds of the same name.
 for _k, _g, _r, _n in (
         ("binding", "", "bindings", True),
         ("componentstatus", "", "componentstatuses", False),
@@ -122,6 +124,8 @@ for _k, _g, _r, _n in (
         ("csistoragecapacity", "storage.k8s.io", "csistoragecapacities", True),
         ("volumeattachment", "storage.k8s.io", "volumeattachments", False),
         ("volumeattributesclass", "storage.k8s.io", "volumeattributesclasses", False),
+        ("leasecandidate", "coordination.k8s.io", "leasecandidates", True),
+        ("storageversion", "internal.apiserver.k8s.io", "storageversions", False),
         ("storageversionmigration", "storagemigration.k8s.io", "storageversionmigrations",
          False)):
     _reg(_k, _g, _r, _n)
@@ -633,10 +637,11 @@ def _kinds_for(pattern: str) -> tuple[list[tuple[str, str, bool, frozenset[str],
         return [(kind_glob, g, r, ns, f)], None, name
     plurals = plural_names(kind_glob)
     return [(kind_glob, "*", plural, True, frozenset()) for plural in plurals], (
-        f"{kind_glob!r} is not a built-in kind: compiled as resource "
+        f"{kind_glob!r} is not a built-in kind this compiler knows: compiled as resource "
         f"{' and '.join(map(repr, plurals))} in any API group, which may also match another "
         "group's resource of that name; if its CustomResourceDefinition has another plural, "
-        "this policy does not match it"), name
+        "or if it is cluster-scoped and the rule names a namespace, this policy does not match it"
+        ), name
 
 
 def _scope(rule: _Rule, target: KubernetesTarget) -> None:

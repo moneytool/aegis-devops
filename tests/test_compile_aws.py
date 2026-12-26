@@ -367,6 +367,16 @@ def test_s3_operations_the_client_reads_are_denied(tmp_path, pattern, operation,
     assert cov["mapping"] == "unverified" and any(iam in n for n in cov["notes"])
 
 
+@pytest.mark.parametrize("key, denied, allowed", [("d/k", "d/k", "d/x"), ("d/*", "d/x", "e")])
+@pytest.mark.parametrize("sep", ["/", ":"])
+def test_an_object_behind_an_access_point_is_named_as_iam_names_it(tmp_path, sep, key, denied,
+                                                                   allowed):
+    arn = f"arn:aws:s3:us-east-1:{ACCOUNT}:accesspoint"
+    r = _compile(tmp_path, _rule("r", f"s3/object/{arn}{sep}ap/{key}", ["delete"]))
+    assert _denied(r, "s3:DeleteObject", f"{arn}/ap/object/{denied}")
+    assert not _denied(r, "s3:DeleteObject", f"{arn}/ap/object/{allowed}")
+
+
 def test_a_rule_is_never_exact_while_an_operation_of_it_is_not_denied(tmp_path):
     """Over the whole map: every aws operation the client reads as the rule's type and action
     is denied, or the rule is partial and names it."""

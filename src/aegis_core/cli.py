@@ -1879,7 +1879,7 @@ def _report_lost_rules(args: argparse.Namespace, snap) -> None:
     # a rejected copy of a rule that still votes leaves the rule in place
     refused = [e for e in snap.excluded if e["id"] not in voting]
     previous = previous_rules(out)
-    before, was_excluded = previous or ({}, set())
+    before = previous or {}
     gone = sorted(set(before) - voting - {e["id"] for e in refused})
     for rule_id in gone:
         print(f"aegis: removed: rule {rule_id} is in the previous output in {out} "
@@ -1887,9 +1887,7 @@ def _report_lost_rules(args: argparse.Namespace, snap) -> None:
               "restore it before you apply this output")
     for e in refused:
         print(f"aegis: excluded: rule {e['id']} ({e['reason']}) is not compiled")
-    # one the previous output excluded already is not what became of a rule it has
-    open_ = [e for e in refused if e["id"] not in allowed
-             and (e["id"] in before or e["id"] not in was_excluded)]
+    open_ = [e for e in refused if e["id"] not in allowed]
     if args.check or not open_:
         if previous is None and args.out:
             print(f"aegis: no previous output in {out} to compare with: a rule deleted since an "

@@ -135,11 +135,24 @@ def test_a_refused_addition_changes_nothing_and_is_named(policy, capsys):
     assert policy.compile() == 0
     assert "excluded: rule stray (" in capsys.readouterr().out
     assert policy.rules() == before
-    # and it does not stand in the way of a later deletion
+    # with a rule missing too, nothing shows that the refused one is not what became of it
     policy.edit(_delete)
-    assert policy.compile() == 0
+    assert policy.compile() == 65
+    assert policy.compile("--allow-excluded", "stray") == 0
     # but a refused edit is still refused
     policy.edit(lambda rules: _find(rules, "no-scale-prod-peak").update(effect="ESCALATE"))
+    assert policy.compile() == 65
+
+
+def test_the_id_of_an_earlier_refused_rule_does_not_hide_an_edit(policy):
+    assert policy.compile() == 0
+    policy.edit(_stray)
+    assert policy.compile() == 0
+
+    def swap(rules):
+        rules.remove(_find(rules, "stray"))
+        _find(rules).update(id="stray", resource_pattern="node/nothing")
+    policy.edit(swap)
     assert policy.compile() == 65
 
 

@@ -43,10 +43,10 @@ previous compile, so `aegis compile --out DIR` compares with what is in `DIR`:
 | In the policy now | What `--out` does |
 |---|---|
 | a refused rule that the previous output has | names it, writes nothing, exits 65. The previous output stays as it was |
-| a newly refused rule, while a rule of the previous output is missing (an edit that also changes the id) | the same |
+| any refused rule, while a rule of the previous output is missing (an edit that also changes the id looks like this) | the same |
 | a refused rule, and no previous output in `DIR` | the same: nothing shows that the rule is new |
 | a refused rule that the previous output does not have, and nothing missing | names it and compiles without it: a refused addition weakens nothing |
-| a rule of the previous output is missing, and nothing is newly refused | prints `removed: rule ID`, compiles without it, exits 0 |
+| a rule of the previous output is missing, and nothing is refused | prints `removed: rule ID`, compiles without it, exits 0 |
 
 To go on, restore or fix the rule in the signed policy, or pass `--allow-excluded ID` to accept that
 the output will not have it. `coverage.json` lists every refused rule under `excluded`.

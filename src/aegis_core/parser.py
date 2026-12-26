@@ -215,7 +215,8 @@ _TERRAFORM_ACTION_MAP = {
 }
 
 # Every built-in kind with its plural and short names. A fixed copy of `kubectl
-# api-resources` (kubectl 1.36, kind server 1.37), so it needs refreshing when
+# api-resources` (kubectl 1.36, kind server 1.37), with two kinds a cluster serves only when
+# their API is turned on (leasecandidate, storageversion), so it needs refreshing when
 # Kubernetes adds a kind: one missing from here counts as a possible custom kind.
 _KUBECTL_BUILTIN_KINDS: dict[str, tuple[str, ...]] = {
     "apiservice": ("apiservices",),
@@ -246,6 +247,7 @@ _KUBECTL_BUILTIN_KINDS: dict[str, tuple[str, ...]] = {
     "ipaddress": ("ipaddresses", "ip"),
     "job": ("jobs",),
     "lease": ("leases",),
+    "leasecandidate": ("leasecandidates",),
     "limitrange": ("limitranges", "limits"),
     "localsubjectaccessreview": ("localsubjectaccessreviews",),
     "mutatingadmissionpolicy": ("mutatingadmissionpolicies",),
@@ -280,6 +282,7 @@ _KUBECTL_BUILTIN_KINDS: dict[str, tuple[str, ...]] = {
     "servicecidr": ("servicecidrs",),
     "statefulset": ("statefulsets", "sts"),
     "storageclass": ("storageclasses", "sc"),
+    "storageversion": ("storageversions",),
     "storageversionmigration": ("storageversionmigrations",),
     "subjectaccessreview": ("subjectaccessreviews",),
     "tokenreview": ("tokenreviews",),
@@ -3412,8 +3415,10 @@ def _from_aws_s3(
             _mark_key_prefix(intent_params, key)
         elif destination:
             # cp/mv to s3://b/dir/ writes dir/<source's base name> (aws s3 never treats a
-            # key without the slash as a folder)
-            _copy_destination_key(intent_params, rest[:-1], False, folders=False)
+            # key without the slash as a folder). A source key that ends in a slash has an
+            # empty base name, so its copy is the destination key as it is.
+            if not (rest[0].startswith("s3://") and rest[0].endswith("/")):
+                _copy_destination_key(intent_params, rest[:-1], False, folders=False)
         intent_metadata = dict(metadata)
         if source and source_region:
             intent_metadata.pop("endpoint_url", None)

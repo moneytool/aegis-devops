@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import fnmatch
 import importlib.resources
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -251,6 +252,12 @@ def _arn_form(template: str, arn: str, partition: str) -> str:
     return arn + template.split("{name}", 1)[1]
 
 
+# The client names an object behind an access point <access point ARN>/<key>, as s3api takes
+# them; IAM names it <access point ARN>/object/<key>, with a slash before the name.
+_ACCESS_POINT_OBJECT = re.compile(
+    r"(arn:[^:]+:s3:[^:]*:[^:]*:accesspoint)[:/]([^/]+)/(.+)", re.DOTALL)
+
+
 @dataclass
 class _Rule:
     c: Constraint
@@ -414,6 +421,8 @@ def _compile_rule(c: Constraint, target: AwsTarget, amap: dict[str, TypeMap]) ->
                 rule.not_enforced.append(f"{tm.type}: {name!r} is not an ARN of this "
                                          f"service in partition {target.partition}")
                 continue
+        if tm.type == "s3/object" and (m := _ACCESS_POINT_OBJECT.fullmatch(arn_name)):
+            arn_name = f"{m[1]}/{m[2]}/object/{m[3]}"
         if tm.names == "cli-missing" and arn_name != "*":
             rule.notes.append(f"{tm.type}: the client-side parser does not extract a name "
                               f"for this type, so the CLI check never matches {name!r}; the "

@@ -58,14 +58,13 @@ def write_outputs(out_dir: str | Path, files: dict[str, str]) -> list[Path]:
     return written
 
 
-def previous_rules(out_dir: str | Path) -> tuple[dict[str, str], set[str]] | None:
-    """``({rule id: status}, excluded ids)`` of the compile that wrote ``out_dir``, from its
-    ``coverage.json``, which lists every verified rule, enforced or not. ``None`` when there is no
-    output there that can be read."""
+def previous_rules(out_dir: str | Path) -> dict[str, str] | None:
+    """``{rule id: status}`` of the compile that wrote ``out_dir``, from its ``coverage.json``,
+    which lists every verified rule, enforced or not. ``None`` when there is no output there that
+    can be read."""
     try:
         coverage = json.loads((Path(out_dir) / "coverage.json").read_text())
-        return ({str(r["id"]): str(r["status"]) for r in coverage["rules"]},
-                {str(e["id"]) for e in coverage["excluded"]})
+        return {str(r["id"]): str(r["status"]) for r in coverage["rules"]}
     except (OSError, ValueError, KeyError, TypeError):
         return None
 

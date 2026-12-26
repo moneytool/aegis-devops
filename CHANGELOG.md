@@ -70,11 +70,13 @@ behaviour.
   param of these commands, so a rule scoped on it applies. The source of a copy between buckets
   is in `--source-region` when that is given, and an access point ARN in an `s3://` path is read
   whole (it was cut at its first slash).
+- An SCP rule on an object behind an access point (`s3/object/<access point ARN>/<key>`) named the
+  object without the `/object/` IAM puts before the key, so it denied nothing.
 - `aegis compile kubernetes` compiled built-in kinds it had no entry for under a guessed resource
   name, and for a kind ending in `s` the guess was wrong: a rule on `runtimeclass/*` became a policy
   on `runtimeclasss`, which matches nothing, while the report said it was enforced. The same held
-  for `ipaddress`, `deviceclass`, `volumeattributesclass` and `componentstatus`. Every built-in kind
-  now has its real API group and resource name, so rules on them are no longer reported as reaching
+  for `ipaddress`, `deviceclass`, `volumeattributesclass` and `componentstatus`. Every kind a
+  cluster serves by default now has its real API group and resource name, so rules on them are no longer reported as reaching
   any API group. For a custom kind the plural is still a guess, now with `-es` and `-ies` where
   English has them (`gateway` is `gateways`, not `gatewaies`), a word ending in `s` is compiled as it
   is too, and the report says that a CustomResourceDefinition with another plural is not matched.
@@ -100,7 +102,7 @@ behaviour.
 - `aegis compile` wrote a weaker policy without a word when an edit to an accepted rule was refused
   (unauthorized, forged, tampered, ...): the snapshot is built from the current files, so the rule was
   gone from the output, and the exit code was 0. With `--out`, it now compares with the output already
-  in the directory. If a refused rule was in it, or a rule of it is missing while another is newly
+  in the directory. If a refused rule was in it, or a rule of it is missing while any other is
   refused, the command names the rules, writes nothing and exits 65. With no previous output to
   compare with, any refused rule does the same. `--allow-excluded ID` (repeatable) compiles without
   that rule. A refused addition is still left out, and is now named in the command's output.

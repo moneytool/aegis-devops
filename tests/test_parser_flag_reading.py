@@ -542,6 +542,8 @@ def test_aws_s3_reads_every_path(command, targets):
     ("s3/object/b/k", "put", "cp f s3://b/k", "BLOCK"),
     ("s3/object/b/d/f", "put", "cp f s3://b/d/", "BLOCK"),
     ("s3/object/b/f", "put", "mv f s3://b", "BLOCK"),
+    ("s3/object/b/d/", "put", "cp s3://a/source/ s3://b/d/", "BLOCK"),  # an empty base name
+    ("s3/object/b/d/", "put", "cp s3://a/source s3://b/d/", "ALLOW"),
     ("s3/object/b/k", "read", "cp s3://b/k f", "BLOCK"),
     ("s3/object/b/k", "read", "mv s3://b/k s3://c/k", "BLOCK"),
     ("s3/object/b/*", "read", "ls s3://b", "BLOCK"),
