@@ -831,6 +831,10 @@ def test_the_report_says_that_a_scoped_rule_reaches_the_namespace_object(tmp_pat
             ("*/*", ["label"], {"namespace": "prod"}, True),
             ("*/*", ["delete"], {"namespace": "prod"}, False),
             ("*/*", ["patch"], {}, False),
+            ("*/web", ["patch"], {"namespace": "prod"}, False),
             ("deployment/*", ["patch"], {"namespace": "prod"}, False)):
         cov = _cov(_compile(tmp_path, _rule("r", pattern, verbs, scope=scope)), "r")
-        assert any(text in t for t in cov.get("over_enforced", [])) is said
+        hits = [t for t in cov.get("over_enforced", []) if text in t]
+        assert bool(hits) is said
+        # it promises no more than the clauses: a label rule does not deny an annotation
+        assert not said or f"denies for {verbs[0]} it also" in hits[0]

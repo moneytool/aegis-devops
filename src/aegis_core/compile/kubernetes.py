@@ -849,12 +849,14 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
                              for n in rule.namespaces)
             # a cluster-scoped request has namespace '', which `*` would match
             body = f"variables.ns != '' && ({ns}) && ({body})"
-            if any(e["kind"] == "*" and r.startswith("UPDATE")
-                   for e in rule.enforced for r in e["requests"]):
+            changing = sorted({e["action"] for e in rule.enforced if e["kind"] == "*"
+                               and any(r.startswith("UPDATE") for r in e["requests"])})
+            if changing and name == "*":
                 # seen on kind: request.namespace of a Namespace object is its own name
-                rule.over.append("*: admission sees a Namespace object as inside itself, so a "
-                                 "change to the Namespace a rule is scoped to (its labels or "
-                                 "annotations) is denied too; the client does not match it")
+                rule.over.append("*: admission sees a Namespace object as inside itself, so "
+                                 f"what this policy denies for {', '.join(changing)} it also "
+                                 "denies on the Namespace the rule is scoped to; the client "
+                                 "does not match that object")
         match.append(f"({body})")
     if cascade:
         match.append(cascade)
