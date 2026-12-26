@@ -784,7 +784,8 @@ def test_a_verb_the_rules_other_verbs_deny_is_not_called_unenforced(
     e = enforced[(pattern.split("/")[0], verb)]
     assert e["requests"] == requests and e["through"] == through
     assert not [t for t in missing if verb in t or "scale" in t or "containers" in t]
-    assert f"denied because this rule also names {', '.join(through)}" in result.files["coverage.md"]
+    said = f"denied because this rule also names {', '.join(through)}"
+    assert said in result.files["coverage.md"]
     alone = _compile(tmp_path, _rule("r", pattern, [v for v in verbs if v != verb]))
     assert _expr(result, "r") == _expr(alone, "r")  # only the report changes
 
