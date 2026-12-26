@@ -540,8 +540,19 @@ def test_every_mapped_aws_action_the_client_reads_has_its_input_form(tmp_path):
                            "target-unresolved")
             assert bool([f for f in forms if f.endswith("--cli-input-json file://FILE")]) == (
                 f"{rtype} {action}" not in read_apart), (rtype, action)
-    tagging = _aws_record(tmp_path, _aws_rule("r", "s3/bucket/b", ["put"]))
-    assert not any("put-bucket-tagging" in f for e in tagging for f in e["forms"])
+    tagging = _aws_record(tmp_path, _aws_rule("r", "s3/bucket/b", ["delete"]))
+    assert not any("delete-bucket-tagging" in f for e in tagging for f in e["forms"])
+
+
+def test_aws_s3_commands_that_may_reach_an_object_are_listed_for_a_rule_on_it(tmp_path):
+    forms = {a: _forms(_aws_record(tmp_path, _aws_rule("r", "s3/object/b/k", [a])),
+                       "target-unresolved") for a in ("delete", "put")}
+    assert {"aws s3 rm s3://BUCKET --recursive", "aws s3 rb s3://BUCKET --force",
+            "aws s3 mv s3://BUCKET DIR --recursive",
+            "aws s3 sync DIR s3://BUCKET --delete"} <= set(forms["delete"])
+    assert {"aws s3 cp DIR s3://BUCKET --recursive",
+            "aws s3 sync DIR s3://BUCKET"} <= set(forms["put"])
+    assert "aws s3 rm s3://BUCKET/KEY" not in forms["delete"]
 
 
 AWS_SCOPES = [{}, {"region": "r"}, {"raw_action": "delete-db-instance"},

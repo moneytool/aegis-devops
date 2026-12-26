@@ -252,6 +252,12 @@ on drift. It refuses `--insecure` and unsigned policy like `aegis snapshot`, and
 ValidatingAdmissionPolicies (`policies.yaml`, for `kubectl apply -f`) scoped to the same
 agents, with the same coverage report, manifest and `--check DIR`; `--escalate deny|omit`.
 
+Both name the rules the output lost: `excluded: rule ID (reason)` for one that was refused, and
+`removed: rule ID` for one that the previous output in `DIR` has and the policy no longer does. With
+`--out` they exit 65 and write nothing when a refused rule may be one that was accepted before.
+`--allow-excluded ID` (repeatable) compiles without it. See
+[When a rule is refused or deleted](server-side.md#when-a-rule-is-refused-or-deleted).
+
 ### Identity audit
 
 `aegis audit-identity aws` checks `agents.yaml` against the IAM roles and users that actually
@@ -306,7 +312,7 @@ copy saved with `--save-inventory`):
   users, groups, ServiceAccounts or UIDs; update, patch or delete ValidatingAdmissionPolicies,
   their bindings or webhook configurations; create mutating webhooks or policies; or escalate,
   bind or write cluster role bindings. Admission cannot see impersonation or protect admission
-  objects, so RBAC is the only control there. Each is asked as the identity with the groups it
+  policies, so RBAC is the only control there. Each is asked as the identity with the groups it
   really carries, by name for every trusted and break-glass user, group and ServiceAccount
   (RBAC can grant impersonation by `resourceNames`), and per namespace for ServiceAccounts (a
   RoleBinding grants it in one namespace). Note that the built-in `edit` and `admin` roles

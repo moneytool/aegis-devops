@@ -155,6 +155,13 @@ escalates, while `storage/bucket/*` matches it outright. A wildcard object, `-r`
 (`params.possible_resources`): `git push origin v1.2.0` pushes `ref/v1.2.0`, which is
 `tag/v1.2.0` when the local ref of that name is a tag.
 
+The high-level `aws s3` commands meet rules on the bucket (`s3/bucket/<bucket>`) and on the objects,
+`s3/object/<bucket>/<key>`, as the `s3api` commands name them: `rm`, `rb --force` and the source of
+`mv` are `delete`, the destination of `cp`, `mv` and `sync` is `put` (`sync --delete` also
+`delete`), and their source and `ls` are `read`. `aws s3 rm s3://b/logs --recursive` is
+`s3/object/b/logs/*`: a rule on `s3/object/b/*` matches it, and one on `s3/object/b/logs/a`
+escalates with `target-unresolved: <id>`.
+
 `kubectl describe TYPE NAME` describes the object called NAME, and if there is none, every object
 whose name starts with NAME. So `kubectl describe pod pay` is `pod/pay`, and a `describe` rule that
 can match a name starting with `pay` (`pod/payments-0`, `pod/*-0`) escalates with

@@ -20,11 +20,14 @@
 #              {iam: [...], arn: [...]} for permissions on other ARNs
 #   same_effect action -> what reaches the same outcome without that action;
 #              listed in the coverage report when the rule does not block it
+#   unverified_iam  the permissions of a verified type that no acceptance run has covered
+#              yet; a rule that uses one is reported "unverified" and names it
 #   verified   false until a sandbox acceptance run confirms the mapping; the
 #              coverage report says "unverified" for every rule that uses it
 #
 # Acceptance run 2026-09-28 (scripts/aws_acceptance.py; evidence in
-# docs/dev/aws-acceptance/): every IAM action below, compiled into SCPs attached
+# docs/dev/aws-acceptance/): every IAM action below but the unverified_iam ones,
+# compiled into SCPs attached
 # to a sandbox member account, was denied to the agent identity and allowed to
 # trusted, break-glass and path-qualified SSO roles -- by live calls where AWS
 # authorizes before looking the resource up, and by the IAM policy simulator
@@ -72,29 +75,64 @@ types:
   s3/bucket:
     arn: "arn:{partition}:s3:::{name}"
     actions:
-      # `aws s3 rm s3://b/k` parses as delete on s3/bucket/b, so a bucket
+      # `aws s3 rm s3://b/k` parses as delete on s3/bucket/b too, so a bucket
       # delete rule blocks object deletes on the client too
       delete:
-        - iam: [s3:DeleteBucket]
+        # the other sub-resources (CORS, tagging, encryption, ...) are deleted with the
+        # permission to put them, which a delete rule does not deny: the report lists them
+        - iam: [s3:DeleteBucket, s3:DeleteBucketPolicy, s3:DeleteBucketWebsite,
+                s3:DeleteBucketMetadataTableConfiguration]
         - iam: [s3:DeleteObject, s3:DeleteObjectVersion]
           arn: "arn:{partition}:s3:::{name}/*"
-      create: [s3:CreateBucket]
+      create: [s3:CreateBucket, s3:CreateBucketMetadataTableConfiguration]
       put:
         - iam: [s3:PutObject]
           arn: "arn:{partition}:s3:::{name}/*"
         - iam: [s3:PutBucketPolicy, s3:PutBucketAcl, s3:PutLifecycleConfiguration,
                 s3:PutBucketVersioning, s3:PutEncryptionConfiguration,
-                s3:PutBucketPublicAccessBlock]
+                s3:PutBucketPublicAccessBlock, s3:PutAccelerateConfiguration,
+                s3:PutAnalyticsConfiguration, s3:PutBucketAbac, s3:PutBucketCORS,
+                s3:PutBucketLogging, s3:PutBucketNotification, s3:PutBucketOwnershipControls,
+                s3:PutBucketRequestPayment, s3:PutBucketTagging, s3:PutBucketWebsite,
+                s3:PutIntelligentTieringConfiguration, s3:PutInventoryConfiguration,
+                s3:PutMetricsConfiguration, s3:PutReplicationConfiguration]
+      update: [s3:UpdateBucketMetadataAnnotationTableConfiguration,
+               s3:UpdateBucketMetadataInventoryTableConfiguration,
+               s3:UpdateBucketMetadataJournalTableConfiguration]
     same_effect:
       delete:
         - "s3:PutLifecycleConfiguration: an expiration rule deletes every object (blocked only if the rule also blocks put)"
         - "s3:PutBucketPolicy: a deny-all bucket policy locks everyone out (blocked only if the rule also blocks put)"
+    unverified_iam: [
+      s3:CreateBucketMetadataTableConfiguration, s3:DeleteBucketMetadataTableConfiguration,
+      s3:DeleteBucketPolicy, s3:DeleteBucketWebsite, s3:PutAccelerateConfiguration,
+      s3:PutAnalyticsConfiguration, s3:PutBucketAbac, s3:PutBucketCORS, s3:PutBucketLogging,
+      s3:PutBucketNotification, s3:PutBucketOwnershipControls, s3:PutBucketRequestPayment,
+      s3:PutBucketTagging, s3:PutBucketWebsite, s3:PutIntelligentTieringConfiguration,
+      s3:PutInventoryConfiguration, s3:PutMetricsConfiguration, s3:PutReplicationConfiguration,
+      s3:UpdateBucketMetadataAnnotationTableConfiguration,
+      s3:UpdateBucketMetadataInventoryTableConfiguration,
+      s3:UpdateBucketMetadataJournalTableConfiguration]
     verified: true
   s3/object:
     arn: "arn:{partition}:s3:::{name}"
     actions:
-      delete: [s3:DeleteObject, s3:DeleteObjectVersion]
-      put: [s3:PutObject]
+      delete: [s3:DeleteObject, s3:DeleteObjectVersion, s3:DeleteObjectAnnotation,
+               s3:DeleteObjectVersionAnnotation, s3:DeleteObjectTagging,
+               s3:DeleteObjectVersionTagging]
+      # put-object-lock-configuration is about the bucket, not an object: not mapped
+      put: [s3:PutObject, s3:PutObjectAcl, s3:PutObjectVersionAcl, s3:PutObjectAnnotation,
+            s3:PutObjectVersionAnnotation, s3:PutObjectLegalHold, s3:PutObjectRetention,
+            s3:PutObjectTagging, s3:PutObjectVersionTagging]
+      abort: [s3:AbortMultipartUpload]
+      restore: [s3:RestoreObject]
+      update: [s3:UpdateObjectEncryption]
+    unverified_iam: [
+      s3:AbortMultipartUpload, s3:DeleteObjectAnnotation, s3:DeleteObjectTagging,
+      s3:DeleteObjectVersionAnnotation, s3:DeleteObjectVersionTagging, s3:PutObjectAcl,
+      s3:PutObjectAnnotation, s3:PutObjectLegalHold, s3:PutObjectRetention, s3:PutObjectTagging,
+      s3:PutObjectVersionAcl, s3:PutObjectVersionAnnotation, s3:PutObjectVersionTagging,
+      s3:RestoreObject, s3:UpdateObjectEncryption]
     verified: true
   rds/db-instance:
     arn: "arn:{partition}:rds:*:{account}:db:{name}"
@@ -309,7 +347,8 @@ types:
     arn: "arn:{partition}:sqs:*:{account}:*"
     names: wildcard-only
     actions:
-      delete: [sqs:DeleteQueue]
+      delete: [sqs:DeleteQueue, sqs:PurgeQueue]  # the client reads purge-queue as delete
+    unverified_iam: [sqs:PurgeQueue]
     verified: true
   elasticache/cache-cluster:
     arn: "arn:{partition}:elasticache:*:{account}:cluster:{name}"

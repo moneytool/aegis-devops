@@ -71,6 +71,27 @@ _S3_EVENT_TO_IAM = {
     "DeleteBucketReplication": "PutReplicationConfiguration",
     "DeleteBucketPublicAccessBlock": "PutBucketPublicAccessBlock",
     "DeleteObjects": "DeleteObject",
+    # Deleting a bucket's sub-resource is mostly authorized by the permission to put it.
+    "PutBucketAccelerateConfiguration": "PutAccelerateConfiguration",
+    **{f"{verb}Bucket{what}Configuration": f"Put{what}Configuration"
+       for verb in ("Put", "Delete")
+       for what in ("Analytics", "IntelligentTiering", "Inventory", "Metrics")},
+    "PutBucketCors": "PutBucketCORS",
+    "DeleteBucketCors": "PutBucketCORS",
+    "DeleteBucketOwnershipControls": "PutBucketOwnershipControls",
+    "DeleteBucketTagging": "PutBucketTagging",
+    "PutBucketNotificationConfiguration": "PutBucketNotification",
+    "PutPublicAccessBlock": "PutBucketPublicAccessBlock",
+    "DeletePublicAccessBlock": "PutBucketPublicAccessBlock",
+    "PutObjectLockConfiguration": "PutBucketObjectLockConfiguration",
+    "CreateBucketMetadataConfiguration": "CreateBucketMetadataTableConfiguration",
+    "DeleteBucketMetadataConfiguration": "DeleteBucketMetadataTableConfiguration",
+    # Every way to write an object is s3:PutObject.
+    "CopyObject": "PutObject",
+    "CreateMultipartUpload": "PutObject",
+    "UploadPart": "PutObject",
+    "UploadPartCopy": "PutObject",
+    "CompleteMultipartUpload": "PutObject",
 }
 _ENCODED = re.compile(r"encoded authorization failure message", re.IGNORECASE)
 DEFAULT_QUIET_DAYS = 30

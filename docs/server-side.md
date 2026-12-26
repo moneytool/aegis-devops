@@ -7,7 +7,7 @@ platform's own controls, so the platform refuses the call whatever the client.
 
 ← back to the [README](https://github.com/moneytool/aegis-devops#readme) · design: [`dev/DESIGN-v0.3-server-side.md`](https://github.com/moneytool/aegis-devops/blob/main/docs/dev/DESIGN-v0.3-server-side.md)
 
-> **Status: preview.** `aegis compile aws` is implemented, and every action mapping was verified
+> **Status: preview.** `aegis compile aws` is implemented, and the action map of that date was verified
 > on 2026-09-28 in a sandbox AWS Organization: compiled SCPs denied each mapped action to an agent
 > identity and allowed it to trusted, break-glass and path-qualified SSO roles, by live calls and
 > the IAM policy simulator ([`dev/aws-acceptance/`](https://github.com/moneytool/aegis-devops/blob/main/docs/dev/aws-acceptance/README.md)). A mapping
@@ -32,6 +32,31 @@ policies) alongside Aegis.
 3. **The compiler** writes policy files, a coverage report and a manifest. Aegis never holds
    cloud write credentials: you review the output and apply it with your own infrastructure as
    code.
+
+### When a rule is refused or deleted
+
+The snapshot is built from the current policy files, not from their history. So when somebody edits an
+accepted rule and the edit is refused (an unauthorized author, a source that does not back it), the
+accepted version is gone too. The only record of what was accepted before is the output of the
+previous compile, so `aegis compile --out DIR` compares with what is in `DIR`:
+
+| In the policy now | What `--out` does |
+|---|---|
+| a refused rule that the previous output has | names it, writes nothing, exits 65. The previous output stays as it was |
+| any refused rule, while a rule of the previous output is missing (an edit that also changes the id looks like this) | the same |
+| a refused rule, and no previous output in `DIR` | the same: nothing shows that the rule is new |
+| a refused rule that the previous output does not have, and nothing missing | names it and compiles without it: a refused addition weakens nothing |
+| a rule of the previous output is missing, and nothing is refused | prints `removed: rule ID`, compiles without it, exits 0 |
+
+To go on, restore or fix the rule in the signed policy, or pass `--allow-excluded ID` to accept that
+the output will not have it. `coverage.json` lists every refused rule under `excluded`.
+
+Limits. **A deletion is reported, not refused**: the signed policy does not say who deleted a
+rule, so an authorized deletion and any other look the same. The comparison needs the previous output,
+so compile into the directory that holds it (the committed one), not into an empty one, and run
+`--check` against the committed output in CI: it exits 1 on any difference and names the removed
+rules. An accepted edit that weakens a rule is not reported here. Review policy changes where they
+are made, with a gate that compares the old and the new version of a rule.
 
 ## AWS: Service Control Policies
 
@@ -70,7 +95,7 @@ environment).
 
 | Policy construct | In the SCP | Coverage |
 |---|---|---|
-| `BLOCK` on (aws, action, resource pattern) | `Deny` on the mapped IAM actions and ARNs | exact, as far as the action map goes |
+| `BLOCK` on (aws, action, resource pattern) | `Deny` on the mapped IAM actions and ARNs | exact when every aws operation the client matches on the rule is denied, and nothing else |
 | `ESCALATE` | `Deny` (a cloud API cannot ask) | over-enforced; `--escalate omit` leaves them client-only |
 | `scope.env`, `scope.account` | compiled per account | exact |
 | `scope.region` | `aws:RequestedRegion` | exact; over-enforced for global services (IAM, Route 53, Organizations) |
@@ -78,6 +103,8 @@ environment).
 | resource name patterns | ARN globs; a rule covering every name denies the action on any resource | exact for `*`/`?`; a `[...]` class becomes `?` (over-enforced). "Any resource" includes another account's resources reached cross-account, which the CLI blocks too |
 | recurring `time_window`, `rate_limit` | none | not enforced: stays client-side |
 | a resource type or action not in the action map | none | not enforced — never widened |
+| an aws operation the client matches on the rule but whose permission is not denied | none | partial: the report names the operations. For example `delete` on `s3/bucket/*`: AWS authorizes `delete-bucket-cors` with `s3:PutBucketCORS`, which would also stop every put |
+| a denied permission that also authorizes operations the client does not match on the rule | the same `Deny` | over-enforced: the report names the operations |
 | rules for other providers | none | not applicable |
 
 The action map (`src/aegis_core/compile/actions/aws.yaml`) is keyed by what the CLI parser
@@ -220,8 +247,9 @@ CD, Flux) in `trusted`.
 | `scope.namespace` | `request.namespace`, which must be non-empty | exact; a cluster-scoped kind has no namespace, so it is not enforced there (the client never matches it either) |
 | `scope.env` / `cluster` / `context` | compiled per cluster | exact |
 | other scope keys | dropped | over-enforced |
+| review kinds (`tokenreview`, `subjectaccessreview`, ...), admission policies (validating and mutating) and their bindings | nothing: the API server never shows them to an admission policy | not enforced: RBAC is the control. A rule on every kind that covers them is `partial` and names them |
 | name and namespace globs | RE2 regular expressions | exact |
-| a kind that is not built in (a CRD) | that resource name in any API group | over-enforced |
+| a kind that is not built in (a CRD) | its likely plural, in any API group (a word ending in `s` also as it is). A CRD chooses its own plural: if it is another one, the policy does not match it, so check the resource names in `coverage.md` | over-enforced |
 | `ESCALATE` | Deny (admission cannot ask) | over-enforced; `--escalate omit` leaves it client-only |
 | reads, `logs`, impersonation, time windows, rate limits | never admitted, or no clock at admission | not enforced |
 
@@ -294,8 +322,10 @@ Kubernetes and for AWS, has a `client_unresolved` list, and `coverage.md` shows 
 
 The list depends on the rule. `kubectl delete deployment -l app=web` asks under a rule on
 `deployment/web`, and is blocked outright by one on `deployment/*`, which therefore does not list
-it. An empty list means the rule has no such form, or compiled to nothing (`not-enforced`,
-`not-applicable`). The coverage status and `client_parity` do not depend on it.
+it. An empty list means the rule has no such form, or compiled to nothing. A rule that compiled to
+nothing (`not-enforced`, `not-applicable`) also has a `no_server_policy` sentence, and the top of
+`coverage.md` names the not-enforced ones: nothing in the output enforces it, and the client may still ask
+about commands under it. The coverage status and `client_parity` do not depend on it.
 
 An entry says that the client asks, not what the policy answers: the policy denies the request if the
 object is one the rule covers and lets it through if not. A person who approves the client's
@@ -316,12 +346,23 @@ asks:
 - Each form is tried with the rule's own scope values placed where the command takes them: in a
   flag of that name (from `kubectl <command> --help` or the aws option table) or in the
   `KEY=VALUE` word of the form. A scope key that a command can only meet some other way is taken as
-  not met, and the form is then left out. A dry run is allowed by the client and is never listed.
+  not met, and the form is then left out. A dry run is allowed by the client and is never listed
+  (see [Dry runs](#dry-runs)).
 - The conditions in words ("a command with no --region") are listed for every enforced action of
   a rule scoped on that key. They hold for a command that meets the rule's other scope keys, and
   whether an action has such a command is not checked.
 - The list is about questions only. A command that the client allows while the policy denies the
   request is a difference in what the two layers enforce, and it does not appear here.
+
+### Dry runs
+
+A server-side dry run (`kubectl --dry-run=server`, `dryRun=All` in the API) goes through admission
+like the real request. The compiled policies and the guardrails do not look at the flag, so they
+deny it where they deny the real request, and only warn in report-only mode. The client hook allows
+a dry run whatever a rule says. The two layers therefore differ on every dry run of a request a
+policy denies. `kubectl --dry-run=client` sends no write, so no policy sees it. On AWS, `aws ec2 ...
+--dry-run` is authorized like the real call, so an SCP denies it too, and `aws s3 --dryrun` sends no
+write. Each coverage report has this under "Dry runs" (`dry_run` in `coverage.json`).
 
 ### Guardrails
 
@@ -330,8 +371,9 @@ mint a token for another ServiceAccount (`serviceaccounts/token`), and pods or p
 they create or update must run as the agent's own ServiceAccount (or `default` for an agent that
 is not a ServiceAccount).
 
-Admission cannot protect the policies themselves — ValidatingAdmissionPolicies, their bindings
-and webhook configurations are never admitted (verified on kind) — so agents must have no RBAC
+Admission cannot protect the policies themselves — ValidatingAdmissionPolicies,
+MutatingAdmissionPolicies and their bindings are never shown to an admission policy (verified on
+kind 1.34.3 and 1.36.1; webhook configurations are, so a rule on those is enforced) — so agents must have no RBAC
 write access to `admissionregistration.k8s.io`, and no `impersonate` verb (impersonation happens
 before admission, which then sees the impersonated identity). Both are listed in every coverage
 report under "not enforced by this layer".

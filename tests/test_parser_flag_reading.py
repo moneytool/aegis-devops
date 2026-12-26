@@ -521,15 +521,105 @@ def test_aws_rehearsals(command, dry_run):
     ("aws s3 cp --recursive ./d s3://bucket-b/", [("s3/bucket/bucket-b", "put")]),
     # every s3 path: cp writes the destination, mv also deletes its source
     ("aws s3 cp s3://bucket-a/x s3://bucket-b/x",
-     [("s3/bucket/bucket-a", "put"), ("s3/bucket/bucket-b", "put")]),
+     [("s3/bucket/bucket-a", "put"), ("s3/bucket/bucket-b", "put"),
+      ("s3/object/bucket-a/x", "read")]),
     ("aws s3 mv s3://bucket-a/x s3://bucket-b/x",
      [("s3/bucket/bucket-a", "put"), ("s3/bucket/bucket-b", "put"),
-      ("s3/bucket/bucket-a", "delete")]),
+      ("s3/bucket/bucket-a", "delete"), ("s3/object/bucket-a/x", "read")]),
     ("aws s3 sync ./d s3://bucket-b --delete",
      [("s3/bucket/bucket-b", "put"), ("s3/bucket/bucket-b", "delete")]),
 ])
 def test_aws_s3_reads_every_path(command, targets):
     assert [(i.resource, i.action) for i in from_argv(command.split())] == targets
+
+
+@pytest.mark.parametrize("pattern,action,command,verdict", [
+    # as s3api delete-object, put-object and get-object on the same key
+    ("s3/object/b/*", "delete", "rm s3://b/k", "BLOCK"),
+    ("s3/object/b/k", "delete", "rm s3://b/k", "BLOCK"),
+    ("s3/object/b/k", "*", "rm s3://b/k", "BLOCK"),
+    ("s3/object/*", "delete", "mv s3://b/k f", "BLOCK"),
+    ("s3/object/b/k", "put", "cp f s3://b/k", "BLOCK"),
+    ("s3/object/b/d/f", "put", "cp f s3://b/d/", "BLOCK"),
+    ("s3/object/b/f", "put", "mv f s3://b", "BLOCK"),
+    ("s3/object/b/d/", "put", "cp s3://a/source/ s3://b/d/", "BLOCK"),  # an empty base name
+    ("s3/object/b/d/", "put", "cp s3://a/source s3://b/d/", "ALLOW"),
+    ("s3/object/b/k", "read", "cp s3://b/k f", "BLOCK"),
+    ("s3/object/b/k", "read", "mv s3://b/k s3://c/k", "BLOCK"),
+    ("s3/object/b/*", "read", "ls s3://b", "BLOCK"),
+    ("s3/object/b/logs2/k", "read", "ls s3://b/logs", "ESCALATE"),  # ls adds no slash
+    ("s3/object/b/logs2/k", "read", "ls s3://b/logs --recursive", "ESCALATE"),
+    # every key under a path
+    ("s3/object/b/*", "delete", "rm s3://b --recursive", "BLOCK"),
+    ("s3/object/b/logs/*", "delete", "rm s3://b/logs --recursive", "BLOCK"),
+    ("s3/object/b/*", "delete", "rb s3://b --force", "BLOCK"),
+    ("s3/object/b/*", "put", "sync d s3://b/app", "BLOCK"),
+    ("s3/object/b/*", "delete", "sync d s3://b --delete", "BLOCK"),
+    ("s3/object/b/*", "read", "sync s3://b/app d", "BLOCK"),
+    # some of those keys: only aws knows which
+    ("s3/object/b/k", "delete", "rm s3://b --recursive", "ESCALATE"),
+    ("s3/object/b/k", "delete", "rb s3://b --force", "ESCALATE"),
+    ("s3/object/b/logs/a", "delete", "rm s3://b/logs --recursive", "ESCALATE"),
+    ("s3/object/*/k", "put", "cp d s3://b --recursive", "ESCALATE"),
+    ("s3/object/b/k", "put", "cp * s3://b/", "ESCALATE"),
+    # not about these objects
+    ("s3/object/b/k", "delete", "rm s3://b/other", "ALLOW"),
+    ("s3/object/b/k", "delete", "rm s3://c/k", "ALLOW"),
+    ("s3/object/b/logs2/*", "delete", "rm s3://b/logs --recursive", "ALLOW"),
+    ("s3/object/b/*", "delete", "rb s3://b", "ALLOW"),  # aws refuses a bucket with objects
+    ("s3/object/b/*", "delete", "cp s3://b/k f", "ALLOW"),
+    ("s3/object/b/*", "put", "cp s3://b/k f", "ALLOW"),
+    ("s3/object/b/*", "delete", "sync d s3://b", "ALLOW"),
+    ("s3/object/b/*", "delete", "rm s3://b/k --dryrun", "ALLOW"),
+])
+def test_aws_s3_commands_meet_a_rule_on_objects(pattern, action, command, verdict):
+    assert _verdict([_rule("aws", pattern, [action])], f"aws s3 {command}") == verdict
+
+
+@pytest.mark.parametrize("scope,verdict", [
+    ({"bucket": "b"}, "BLOCK"), ({"bucket": "c"}, "ALLOW"), ({"key": "k"}, "BLOCK")])
+def test_a_scoped_rule_on_objects_meets_aws_s3_as_it_meets_s3api(scope, verdict):
+    rule = _rule("aws", "s3/object/*", ["delete"], scope=scope)
+    for command in ("aws s3 rm s3://b/k", "aws s3api delete-object --bucket b --key k"):
+        assert _verdict([rule], command) == verdict, command
+
+
+@pytest.mark.parametrize("pattern", ["s3/object/b/k", "s3/object/*"])
+@pytest.mark.parametrize("action,command", [
+    ("delete", "rb s3://b --force"), ("delete", "rm s3://b --recursive"), ("read", "ls s3://b")])
+def test_a_rule_scoped_on_a_key_asks_when_every_key_is_reached(pattern, action, command):
+    rule = _rule("aws", pattern, [action], scope={"key": "k"})
+    assert _verdict([rule], f"aws s3 {command}") == "ESCALATE"
+
+
+@pytest.mark.parametrize("arn", [
+    "arn:aws:s3:us-east-1:123456789012:accesspoint/ap",
+    "arn:aws:s3:us-east-1:123456789012:accesspoint:ap",
+    "arn:aws:s3::123456789012:accesspoint/m.mrap",
+    "arn:aws:s3-outposts:us-east-1:123456789012:outpost/op-1/accesspoint/ap"])
+def test_an_access_point_is_named_as_s3api_names_it(arn):
+    for scope in ({}, {"key": "d/k"}, {"bucket": arn}):
+        rule = _rule("aws", f"s3/object/{arn}/d/k", ["delete"], scope=scope)
+        for command in (f"aws s3 rm s3://{arn}/d/k",
+                        f"aws s3api delete-object --bucket {arn} --key d/k"):
+            assert _verdict([rule], command) == "BLOCK", (command, scope)
+    assert _verdict([_rule("aws", f"s3/bucket/{arn}", ["delete"])],
+                    f"aws s3 rm s3://{arn}/d/k") == "BLOCK"
+
+
+@pytest.mark.parametrize("action,command,east,west", [
+    # east: a rule scoped to the source's region; west: to the destination's
+    ("read", "cp s3://b/k s3://c/k --source-region us-east-1", "BLOCK", "ALLOW"),
+    ("delete", "mv s3://b/k s3://c/k --source-region us-east-1", "BLOCK", "ALLOW"),
+    ("read", "sync s3://b s3://c --source-region us-east-1", "ESCALATE", "ALLOW"),
+    ("read", "cp s3://b/k s3://c/k", "ALLOW", "BLOCK"),
+    ("read", "cp s3://b/k f --source-region us-east-1", "ALLOW", "BLOCK"),  # aws ignores it
+    ("read", "cp s3://b/k s3://c/k --source-region file://r", "ESCALATE", "ESCALATE"),
+])
+def test_the_source_of_a_copy_is_in_its_own_region(action, command, east, west):
+    for region, verdict in (("us-east-1", east), ("us-west-2", west)):
+        rule = _rule("aws", "s3/object/b/k", [action], scope={"region": region})
+        assert _verdict([rule], f"aws s3 {command} --region us-west-2") == verdict, region
 
 
 def test_aws_s3_copy_meets_a_rule_on_the_destination():
@@ -1024,7 +1114,8 @@ def test_a_scope_key_with_dots_in_one_level_is_found():
      [("s3/bucket/prod", "put"), ("s3/bucket/prod", "delete")], False),
     ("aws s3 rm s3://b/x --dryr", [("s3/bucket/b", "delete")], True),
     ("aws s3 rm --rec s3://b", [("s3/bucket/b", "delete")], False),
-    ("aws s3 cp --rec s3://a s3://b", [("s3/bucket/a", "put"), ("s3/bucket/b", "put")], False),
+    ("aws s3 cp --rec s3://a s3://b",
+     [("s3/bucket/a", "put"), ("s3/bucket/b", "put"), ("s3/object/a/*", "read")], False),
     ("aws ec2 terminate-instances --instance-ids i-1 --dry", [("ec2/instance/i-1", "delete")],
      True),
     ("aws ec2 terminate-instances --instance-ids i-1 --dry --no-dry",

@@ -215,7 +215,8 @@ _TERRAFORM_ACTION_MAP = {
 }
 
 # Every built-in kind with its plural and short names. A fixed copy of `kubectl
-# api-resources` (kubectl 1.36, kind server 1.37), so it needs refreshing when
+# api-resources` (kubectl 1.36, kind server 1.37), with two kinds a cluster serves only when
+# their API is turned on (leasecandidate, storageversion), so it needs refreshing when
 # Kubernetes adds a kind: one missing from here counts as a possible custom kind.
 _KUBECTL_BUILTIN_KINDS: dict[str, tuple[str, ...]] = {
     "apiservice": ("apiservices",),
@@ -246,6 +247,7 @@ _KUBECTL_BUILTIN_KINDS: dict[str, tuple[str, ...]] = {
     "ipaddress": ("ipaddresses", "ip"),
     "job": ("jobs",),
     "lease": ("leases",),
+    "leasecandidate": ("leasecandidates",),
     "limitrange": ("limitranges", "limits"),
     "localsubjectaccessreview": ("localsubjectaccessreviews",),
     "mutatingadmissionpolicy": ("mutatingadmissionpolicies",),
@@ -280,6 +282,7 @@ _KUBECTL_BUILTIN_KINDS: dict[str, tuple[str, ...]] = {
     "servicecidr": ("servicecidrs",),
     "statefulset": ("statefulsets", "sts"),
     "storageclass": ("storageclasses", "sc"),
+    "storageversion": ("storageversions",),
     "storageversionmigration": ("storageversionmigrations",),
     "subjectaccessreview": ("subjectaccessreviews",),
     "tokenreview": ("tokenreviews",),
@@ -3379,7 +3382,10 @@ def _from_aws_s3(
 ) -> list[InfrastructureIntent]:
     """One intent per ``s3://`` path: ``cp`` and ``sync`` write the destination (and the
     source is kept as before), ``mv`` also deletes its source, and ``sync --delete``
-    deletes in the destination."""
+    deletes in the destination. Each is on ``s3/bucket/<bucket>`` and, where the command acts on
+    objects, also goes by the ``s3/object/<bucket>/<key>`` that ``s3api`` gives them
+    (:func:`_name_s3_objects`). The objects ``cp``, ``mv`` and ``sync`` read from S3 are an
+    intent of their own, as ``s3api get-object`` is."""
     if operation not in _AWS_S3_VERB_MAP:
         raise ValueError(f"unsupported 'aws s3' subcommand: {argv!r}")
     action = _AWS_S3_VERB_MAP[operation]
@@ -3393,28 +3399,97 @@ def _from_aws_s3(
     # --include/--exclude filters when aws runs: the key is then only a prefix
     many = operation == "sync" or params.get("recursive") is True
 
-    def add(uri: str, action: str, destination: bool = False) -> None:
-        bucket, _, key = uri[len("s3://") :].partition("/")
-        intent_params = {**params, "key": key} if key else dict(params)
+    # between two buckets, the source is read (and by mv deleted) in --source-region when it
+    # is given, and at AWS's own endpoint there (subcommands.py, _source_client)
+    source_region = params.get("source-region") if len(uris) > 1 else None
+
+    def add(uri: str, action: str, destination: bool = False, objects: bool = False,
+            source: bool = False) -> None:
+        bucket, key = _s3_uri_parts(uri)
+        intent_params = copy.deepcopy(params)
+        if key:
+            intent_params["key"] = key
+        intent_params["bucket"] = bucket
         if many:
             # every key under the path (a prefix, as aws lists it)
             _mark_key_prefix(intent_params, key)
         elif destination:
             # cp/mv to s3://b/dir/ writes dir/<source's base name> (aws s3 never treats a
-            # key without the slash as a folder)
-            _copy_destination_key(intent_params, rest[:-1], False, folders=False)
+            # key without the slash as a folder). A source key that ends in a slash has an
+            # empty base name, so its copy is the destination key as it is.
+            if not (rest[0].startswith("s3://") and rest[0].endswith("/")):
+                _copy_destination_key(intent_params, rest[:-1], False, folders=False)
+        intent_metadata = dict(metadata)
+        if source and source_region:
+            intent_metadata.pop("endpoint_url", None)
+            if _aws_file_ref(source_region):
+                intent_metadata.pop("region", None)
+                _mark_unresolved(intent_params, "region")
+            else:
+                intent_metadata["region"] = source_region
+        if objects:
+            name = _name_s3_objects(intent_params, bucket, many, folder=operation != "ls")
+            if action == "read" and operation != "ls":
+                intents.append(InfrastructureIntent(resource=name, action=action, provider="aws",
+                                                    params=intent_params,
+                                                    metadata=intent_metadata))
+                return
+            intent_metadata["resource_aliases"] = [name]
         intents.append(InfrastructureIntent(resource=f"s3/bucket/{bucket}", action=action,
                                             provider="aws", params=intent_params,
-                                            metadata=dict(metadata)))
+                                            metadata=intent_metadata))
 
-    for uri in uris:
-        add(uri, action, destination=operation in ("cp", "mv") and rest[-1:] == [uri]
-            and uri == uris[-1])
+    copies = operation in ("cp", "mv", "sync")
+    for n, uri in enumerate(uris):
+        last = rest[-1:] == [uri] and n == len(uris) - 1
+        add(uri, action, destination=operation in ("cp", "mv") and last,
+            # rb deletes the objects too with --force; a copy writes only its destination
+            objects=(last if copies else operation in ("rm", "ls")
+                     or (operation == "rb" and params.get("force") is True)))
     if operation == "mv" and rest and rest[0].startswith("s3://"):
-        add(rest[0], "delete")
+        add(rest[0], "delete", objects=True, source=True)
     if operation == "sync" and params.get("delete") is True and rest[-1:] == uris[-1:]:
-        add(uris[-1], "delete")
+        add(uris[-1], "delete", objects=True)
+    if copies:
+        for uri in rest[:-1]:
+            if uri.startswith("s3://"):
+                add(uri, "read", objects=True, source=True)
     return intents
+
+
+# An access point's ARN has a slash of its own (awscli/customizations/s3/utils.py).
+_S3_ACCESS_POINT_URI = re.compile(
+    r"(arn:aws[^:]*:s3:[a-z0-9-]*:[0-9]{12}:accesspoint[:/][^/]+"
+    r"|arn:aws[^:]*:s3-outposts:[a-z0-9-]+:[0-9]{12}:outpost[/:][a-zA-Z0-9-]{1,63}"
+    r"[/:]accesspoint[/:][a-zA-Z0-9-]{1,63})[/:]?(.*)", re.DOTALL)
+
+
+def _s3_uri_parts(uri: str) -> tuple[str, str]:
+    """``(bucket, key)`` of an ``s3://`` path, the bucket being a name or an access point ARN."""
+    path = uri[len("s3://"):]
+    if match := _S3_ACCESS_POINT_URI.fullmatch(path):
+        return match[1], match[2]
+    bucket, _, key = path.partition("/")
+    return bucket, key
+
+
+def _name_s3_objects(params: dict[str, Any], bucket: str, many: bool, folder: bool) -> str:
+    """The ``s3/object/<bucket>/<key>`` an ``aws s3`` command acts on, so that a rule on
+    objects meets it as it meets ``s3api``. When the command reaches every key under a path, or
+    a key only aws can tell, that is ``<prefix>*``, and ``params`` is marked: a rule on some of
+    those keys escalates. ``many``: ``--recursive`` and ``sync``, which take the path as a folder,
+    so aws adds the slash (awscli/customizations/s3/fileformat.py). Not so ``ls`` (``folder``
+    False), which always lists every key that starts with the path."""
+    key = params.get("key", "")
+    if key and folder and not many and "key" not in params.get("unresolved_scope", ()):
+        return f"s3/object/{bucket}/{key}"
+    if key and folder and many and not key.endswith("/"):
+        key += "/"
+    kind = f"s3/object/{bucket}"
+    _mark_aws_open(params, kind, name_prefix=key)
+    if not many and "key" not in params.get("unresolved_scope", ()):
+        _mark_key_prefix(params, key)  # rb --force, ls: a rule scoped on a key may be met too
+    return f"{kind}/{key}*"
 
 
 _IAM_PRIVILEGE_OPERATIONS = {

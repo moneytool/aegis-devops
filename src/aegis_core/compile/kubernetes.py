@@ -29,7 +29,12 @@ import yaml
 
 from aegis_core.compile import CompileError, canonical_json, pretty_json, sha256_text
 from aegis_core.compile.aws import CompileResult
-from aegis_core.compile.unresolved import coverage_lines, kubernetes_unresolved
+from aegis_core.compile.unresolved import (
+    NO_SERVER_POLICY,
+    coverage_lines,
+    kubernetes_unresolved,
+    no_policy_lines,
+)
 from aegis_core.identity import IdentityModel
 from aegis_core.store import ANY_ACTION, Constraint, VerifiedSnapshot, scope_value_matches
 
@@ -38,7 +43,7 @@ API_VERSION = "admissionregistration.k8s.io/v1"
 # kind (the parser's normal form) -> (API group, resource, namespaced, flags)
 # flags: "scale" (has a scale subresource), "template" (a pod template at
 # spec.template), "jobtemplate" (at spec.jobTemplate.spec.template), "pod",
-# "unadmitted" (admission never sees writes to it; RBAC is the control)
+# "unadmitted" (the API server never shows it to an admission policy; see _UNADMITTED)
 REGISTRY: dict[str, tuple[str, str, bool, frozenset[str]]] = {}
 
 
@@ -76,9 +81,83 @@ _reg("customresourcedefinition", "apiextensions.k8s.io", "customresourcedefiniti
 _reg("priorityclass", "scheduling.k8s.io", "priorityclasses", False)
 _reg("certificatesigningrequest", "certificates.k8s.io", "certificatesigningrequests", False)
 _reg("lease", "coordination.k8s.io", "leases", True)
-for _k in ("validatingwebhookconfiguration", "mutatingwebhookconfiguration",
-           "validatingadmissionpolicy", "validatingadmissionpolicybinding"):
-    _reg(_k, "admissionregistration.k8s.io", _k + "s", False, "unadmitted")
+for _k, _r in (("validatingwebhookconfiguration", "validatingwebhookconfigurations"),
+               ("mutatingwebhookconfiguration", "mutatingwebhookconfigurations"),
+               ("validatingadmissionpolicy", "validatingadmissionpolicies"),
+               ("validatingadmissionpolicybinding", "validatingadmissionpolicybindings")):
+    _reg(_k, "admissionregistration.k8s.io", _r, False)
+# The remaining built-in kinds, as the API server lists them (kubectl api-resources). Kinds of
+# alpha APIs that are off by default (Workload, PodGroup) are not here: other projects define
+# custom kinds of the same name.
+for _k, _g, _r, _n in (
+        ("binding", "", "bindings", True),
+        ("componentstatus", "", "componentstatuses", False),
+        ("podtemplate", "", "podtemplates", True),
+        ("mutatingadmissionpolicy", "admissionregistration.k8s.io",
+         "mutatingadmissionpolicies", False),
+        ("mutatingadmissionpolicybinding", "admissionregistration.k8s.io",
+         "mutatingadmissionpolicybindings", False),
+        ("apiservice", "apiregistration.k8s.io", "apiservices", False),
+        ("controllerrevision", "apps", "controllerrevisions", True),
+        ("selfsubjectreview", "authentication.k8s.io", "selfsubjectreviews", False),
+        ("tokenreview", "authentication.k8s.io", "tokenreviews", False),
+        ("localsubjectaccessreview", "authorization.k8s.io", "localsubjectaccessreviews", True),
+        ("selfsubjectaccessreview", "authorization.k8s.io", "selfsubjectaccessreviews", False),
+        ("selfsubjectrulesreview", "authorization.k8s.io", "selfsubjectrulesreviews", False),
+        ("subjectaccessreview", "authorization.k8s.io", "subjectaccessreviews", False),
+        ("clustertrustbundle", "certificates.k8s.io", "clustertrustbundles", False),
+        ("podcertificaterequest", "certificates.k8s.io", "podcertificaterequests", True),
+        ("endpointslice", "discovery.k8s.io", "endpointslices", True),
+        ("flowschema", "flowcontrol.apiserver.k8s.io", "flowschemas", False),
+        ("prioritylevelconfiguration", "flowcontrol.apiserver.k8s.io",
+         "prioritylevelconfigurations", False),
+        ("ipaddress", "networking.k8s.io", "ipaddresses", False),
+        ("servicecidr", "networking.k8s.io", "servicecidrs", False),
+        ("runtimeclass", "node.k8s.io", "runtimeclasses", False),
+        ("deviceclass", "resource.k8s.io", "deviceclasses", False),
+        ("devicetaintrule", "resource.k8s.io", "devicetaintrules", False),
+        ("resourceclaim", "resource.k8s.io", "resourceclaims", True),
+        ("resourceclaimtemplate", "resource.k8s.io", "resourceclaimtemplates", True),
+        ("resourceslice", "resource.k8s.io", "resourceslices", False),
+        ("csidriver", "storage.k8s.io", "csidrivers", False),
+        ("csinode", "storage.k8s.io", "csinodes", False),
+        ("csistoragecapacity", "storage.k8s.io", "csistoragecapacities", True),
+        ("volumeattachment", "storage.k8s.io", "volumeattachments", False),
+        ("volumeattributesclass", "storage.k8s.io", "volumeattributesclasses", False),
+        ("leasecandidate", "coordination.k8s.io", "leasecandidates", True),
+        ("storageversion", "internal.apiserver.k8s.io", "storageversions", False),
+        ("storageversionmigration", "storagemigration.k8s.io", "storageversionmigrations",
+         False)):
+    _reg(_k, _g, _r, _n)
+
+# The kinds the API server never shows to an admission policy, whatever the policy matches: the
+# policies and bindings themselves, and the review APIs, which answer a question and store
+# nothing. Checked on kind (Kubernetes 1.34.3 and 1.36.1) with a policy that denies everything;
+# the same policy does deny writes to webhook configurations.
+_ADMISSION_POLICY_KINDS = (
+    "mutatingadmissionpolicy", "mutatingadmissionpolicybinding",
+    "validatingadmissionpolicy", "validatingadmissionpolicybinding")
+_REVIEW_KINDS = (
+    "localsubjectaccessreview", "selfsubjectaccessreview", "selfsubjectreview",
+    "selfsubjectrulesreview", "subjectaccessreview", "tokenreview")
+_UNADMITTED = (*_ADMISSION_POLICY_KINDS, *_REVIEW_KINDS)
+for _k in _UNADMITTED:
+    _g, _r, _n, _f = REGISTRY[_k]
+    REGISTRY[_k] = (_g, _r, _n, _f | {"unadmitted"})
+
+
+def plural_names(kind: str) -> list[str]:
+    """The resource names a kind that is not built in may have, the likeliest first. A
+    CustomResourceDefinition chooses its own plural, so this is the English one, and also
+    the word itself when it ends in ``s``: it may be written in the plural already."""
+    if re.search(r"(s|x|z|ch|sh)$", kind):
+        names = [kind + "es"]
+    elif re.search(r"[^aeiou]y$", kind):
+        names = [kind[:-1] + "ies"]
+    else:
+        names = [kind + "s"]
+    return [*names, kind] if kind.endswith("s") else names
+
 
 # Updates: every client spelling of "change this object" is an UPDATE at the API.
 _UPDATE_VERBS = frozenset({"update", "patch", "edit", "replace"})
@@ -100,9 +179,13 @@ _CONTROL_PLANE_GROUPS = ("system:nodes", "system:serviceaccounts:kube-system")
 NOT_ENFORCED_BY_THIS_LAYER = (
     "Impersonation (kubectl --as) is authentication: admission sees the impersonated "
     "identity. Agents must not hold RBAC 'impersonate'; aegis audit-identity checks it.",
-    "ValidatingAdmissionPolicies, their bindings and webhook configurations are never "
-    "admitted, so these policies cannot protect themselves: agents must not have RBAC write "
-    "access to admissionregistration.k8s.io.",
+    "ValidatingAdmissionPolicies, MutatingAdmissionPolicies and their bindings are never shown "
+    "to admission policies, so these policies cannot protect themselves: agents must not have "
+    "RBAC write access to admissionregistration.k8s.io. (Webhook configurations are shown to "
+    "them, so a rule on those is enforced.)",
+    "The review APIs (TokenReview, SubjectAccessReview, LocalSubjectAccessReview, "
+    "SelfSubjectAccessReview, SelfSubjectRulesReview, SelfSubjectReview) are never shown to "
+    "admission policies either: RBAC on 'create' is the control.",
     "The control plane (system:* users other than ServiceAccounts, system:nodes and kube-system "
     "ServiceAccounts) is always exempt in deny-by-default; cascades it performs -- the "
     "namespace controller emptying a namespace, garbage collection -- pass. Rules stop the "
@@ -110,6 +193,15 @@ NOT_ENFORCED_BY_THIS_LAYER = (
     "exec into a pod that runs as another ServiceAccount: CONNECT carries no pod spec.",
     "Reads (get, logs) are never admitted.",
 )
+
+# How the two layers treat a dry run, for the report. The compiled policies do not tell one
+# from the real request: denying it is what the platform does with any admission failure.
+DRY_RUN = (
+    "A server-side dry run (kubectl --dry-run=server, dryRun=All in the API) goes through "
+    "admission like the real request, so every policy here, the guardrails included, treats it "
+    "as that request and denies it where it denies the real one. The client hook allows a dry "
+    "run whatever a rule says, so the two layers differ on it. kubectl --dry-run=client sends "
+    "no write, and no policy sees it.")
 
 
 def _cel(value: str) -> str:
@@ -420,9 +512,8 @@ KUBECTL_REQUESTS: dict[str, tuple[_Request, ...]] = {
     "attach": (_Request("CONNECT", "attach", _POD),),
     "port-forward": (_Request("CONNECT", "portforward", _POD),),
     "certificate": (_Request("UPDATE", "approval", _on("certificatesigningrequest")),),
-    # reconcile; can-i and whoami create a review
-    "auth": (_Request("CREATE", kinds=_RBAC), _Request("UPDATE", kinds=_RBAC),
-             _Request("CREATE", kinds=_on("selfsubjectaccessreview", "selfsubjectreview"))),
+    # reconcile (can-i and whoami create a review, which no admission policy sees)
+    "auth": (_Request("CREATE", kinds=_RBAC), _Request("UPDATE", kinds=_RBAC)),
 }
 # What the condition of a field-derived clause looks for, by the action it was
 # compiled for.
@@ -521,6 +612,8 @@ class _Rule:
                 d[key] = value
         d["client_parity"] = self.client_parity()
         d["client_unresolved"] = self.client_unresolved()
+        if self.expression is None:
+            d["no_server_policy"] = NO_SERVER_POLICY
         return d
 
 
@@ -542,10 +635,13 @@ def _kinds_for(pattern: str) -> tuple[list[tuple[str, str, bool, frozenset[str],
     if kind_glob in REGISTRY:
         g, r, ns, f = REGISTRY[kind_glob]
         return [(kind_glob, g, r, ns, f)], None, name
-    plural = kind_glob[:-1] + "ies" if kind_glob.endswith("y") else kind_glob + "s"
-    return [(kind_glob, "*", plural, True, frozenset())], (
-        f"{kind_glob!r} is not a built-in kind: compiled as resource {plural!r} in any API "
-        "group, which may also match another group's resource of that name"), name
+    plurals = plural_names(kind_glob)
+    return [(kind_glob, "*", plural, True, frozenset()) for plural in plurals], (
+        f"{kind_glob!r} is not a built-in kind this compiler knows: compiled as resource "
+        f"{' and '.join(map(repr, plurals))} in any API group, which may also match another "
+        "group's resource of that name; if its CustomResourceDefinition has another plural, "
+        "or if it is cluster-scoped and the rule names a namespace, this policy does not match it"
+        ), name
 
 
 def _scope(rule: _Rule, target: KubernetesTarget) -> None:
@@ -569,6 +665,17 @@ def _scope(rule: _Rule, target: KubernetesTarget) -> None:
         else:
             rule.over.append(f"scope {key}={value!r} is not visible at admission; the "
                              "condition is dropped, so the deny applies more widely")
+
+
+def _unadmitted_under(verbs: list[str], namespaced_only: bool) -> list[str]:
+    """The kinds a rule for ``verbs`` on every kind covers and no admission policy sees. A review
+    can only be created; ``run`` creates only pods and services."""
+    operations = {cl.operation for verb in verbs if verb != "run"
+                  for cl in clauses_for(verb, "*", frozenset())[0]
+                  if cl.subresource in ("", "*") and cl.operation != "CONNECT"}
+    kinds = (*(_ADMISSION_POLICY_KINDS if operations else ()),
+             *(_REVIEW_KINDS if "CREATE" in operations else ()))
+    return [k for k in kinds if REGISTRY[k][2] or not namespaced_only]
 
 
 def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
@@ -615,8 +722,13 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
                                      "cannot match it at admission")
             continue
         if "unadmitted" in flags:
-            rule.not_enforced.append(f"{kind}: never admitted; RBAC is the control")
+            rule.not_enforced.append(f"{kind}: the API server never shows this kind to an "
+                                     "admission policy; RBAC is the control")
             continue
+        if kind == "*" and (hidden := _unadmitted_under(verbs, bool(rule.namespaces))):
+            rule.not_enforced.append(
+                f"the kinds the API server never shows to an admission policy "
+                f"({', '.join(hidden)}); RBAC is the control for them")
         for verb in verbs:
             clauses, why = clauses_for(verb, kind, flags)
             if not clauses:
@@ -714,6 +826,9 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
         rule.status = "over-enforced"
     else:
         rule.status = "exact"
+    # a kind compiled under two resource names repeats what is said about it
+    rule.over = list(dict.fromkeys(rule.over))
+    rule.not_enforced = list(dict.fromkeys(rule.not_enforced))
     return rule
 
 
@@ -830,6 +945,7 @@ def compile_kubernetes(
         "summary": dict(sorted(counts.items())), "rules": rules,
         "excluded": list(snapshot.excluded),
         "self_protection": guard_desc,
+        "dry_run": DRY_RUN,
         "not_enforced_by_this_layer": list(NOT_ENFORCED_BY_THIS_LAYER),
     }
     files["coverage.json"] = pretty_json(coverage)
@@ -859,6 +975,7 @@ def _coverage_md(cov: dict[str, Any]) -> str:
                   "agents.yaml (a signed change) and compile again.", ""]
     lines += ["| status | rules |", "|---|---|"]
     lines += [f"| {k} | {v} |" for k, v in cov["summary"].items()]
+    lines += no_policy_lines(cov["rules"])
     lines += ["", "## Rules", ""]
     for r in cov["rules"]:
         if r["status"] == "not-applicable":
@@ -889,6 +1006,7 @@ def _coverage_md(cov: dict[str, Any]) -> str:
         lines.append("")
     lines += ["## Self-protection (policy `aegis-guardrails`)", ""]
     lines += [f"- {s['name']}: {s['why']}" for s in cov["self_protection"]]
+    lines += ["", "## Dry runs", "", cov["dry_run"]]
     lines += ["", "## Not enforced by this layer", ""]
     lines += [f"- {n}" for n in cov["not_enforced_by_this_layer"]]
     return "\n".join(lines) + "\n"

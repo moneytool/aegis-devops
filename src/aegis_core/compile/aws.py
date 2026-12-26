@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import fnmatch
 import importlib.resources
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -28,7 +29,13 @@ from typing import Any
 import yaml
 
 from aegis_core.compile import CompileError, canonical_json, pretty_json, sha256_text
-from aegis_core.compile.unresolved import aws_unresolved, coverage_lines
+from aegis_core.compile.unresolved import (
+    NO_SERVER_POLICY,
+    aws_operation_reads,
+    aws_unresolved,
+    coverage_lines,
+    no_policy_lines,
+)
 from aegis_core.identity import IdentityModel
 from aegis_core.store import ANY_ACTION, Constraint, VerifiedSnapshot, scope_value_matches
 
@@ -66,10 +73,20 @@ NOT_ENFORCED_BY_THIS_LAYER = (
     "caller's identity: a role whose trust policy accepts an agent's federated subject is an "
     "escape. Bind CI subjects to workflows (agents.yaml warns on workflow-unbound ones) and "
     "check trust policies with aegis audit-identity.",
+    "S3 directory buckets (names ending in --x-s3) and S3 on Outposts are authorized by s3express "
+    "and s3-outposts permissions, which the action map does not have: a rule on S3 buckets or "
+    "objects does not reach them here, only on the client.",
     "Delegation to exempt actors: CloudFormation stacks, Service Catalog products and SSM "
     "Automation that already run with exempt roles act for whoever starts them. Passing an "
     "exempt role is denied; roles already attached are not.",
 )
+
+# How the two layers treat a dry run, for the report.
+DRY_RUN = (
+    "aws ec2 --dry-run (DryRun in the API) asks AWS whether the call would be authorized, so an "
+    "SCP here that denies the call denies its dry run too. The client hook allows a dry run "
+    "whatever a rule says, so the two layers differ on it. aws s3 --dryrun is the CLI's own: it "
+    "sends no write.")
 
 
 # --- the action map --------------------------------------------------------------
@@ -89,6 +106,7 @@ class TypeMap:
     grants: dict[str, tuple[Grant, ...]]
     same_effect: dict[str, tuple[str, ...]]
     verified: bool
+    unverified_iam: frozenset[str] = frozenset()
 
 
 def _as_tuple(value: Any, where: str) -> tuple[str, ...]:
@@ -135,8 +153,12 @@ def load_action_map(path: str | Path | None = None) -> dict[str, TypeMap]:
             raise ValueError(f"{w}: no actions")
         same = {verb: _as_tuple(v, f"{w}.same_effect.{verb}")
                 for verb, v in (spec.get("same_effect") or {}).items()}
+        unverified = frozenset(_as_tuple(spec["unverified_iam"], f"{w}.unverified_iam")
+                               if "unverified_iam" in spec else ())
+        if extra := unverified - {a for gs in grants.values() for g in gs for a in g.iam}:
+            raise ValueError(f"{w}.unverified_iam: not in actions: {', '.join(sorted(extra))}")
         out[rtype] = TypeMap(rtype, bool(spec.get("regional", True)), names, grants, same,
-                             spec.get("verified") is True)
+                             spec.get("verified") is True, unverified)
     return out
 
 
@@ -230,6 +252,12 @@ def _arn_form(template: str, arn: str, partition: str) -> str:
     return arn + template.split("{name}", 1)[1]
 
 
+# The client names an object behind an access point <access point ARN>/<key>, as s3api takes
+# them; IAM names it <access point ARN>/object/<key>, with a slash before the name.
+_ACCESS_POINT_OBJECT = re.compile(
+    r"(arn:[^:]+:s3:[^:]*:[^:]*:accesspoint)[:/]([^/]+)/(.+)", re.DOTALL)
+
+
 @dataclass
 class _Rule:
     c: Constraint
@@ -262,6 +290,8 @@ class _Rule:
         # requests on which the client asks while the SCP decides (compile/unresolved.py)
         d["client_unresolved"] = aws_unresolved(
             self.c, [(e["type"], e["action"], e["iam"]) for e in self.enforced])
+        if not self.enforced:
+            d["no_server_policy"] = NO_SERVER_POLICY
         return d
 
 
@@ -295,6 +325,43 @@ def _apply_scope(rule: _Rule, target: AwsTarget) -> None:
         else:
             rule.over.append(f"scope {key}={value!r} cannot be expressed in an SCP; the "
                              "condition is dropped, so the deny applies more widely")
+
+
+def _compare_operations(rule: _Rule, rtype: str, amap: dict[str, TypeMap]) -> None:
+    """Says where the denied permissions and the aws operations the client matches on this rule
+    differ, for one type: an operation the client reads as an enforced action of the rule and whose
+    permission is not denied, and one whose permission is denied although the client reads it
+    as something the rule is not about. The operations are those of aws-cli's own table, read
+    by the real parser."""
+    denied = {a.partition(":")[2].lower()
+              for e in rule.enforced if e["type"] == rtype for a in e["iam"]}
+    if not denied:
+        return
+    every = ANY_ACTION in rule.c.actions
+    verbs = {e["action"] for e in rule.enforced if e["type"] == rtype}
+
+    def matched(reads: frozenset[tuple[str, str]]) -> bool:
+        types = {t: amap.get(t) or TypeMap(t, True, "name", {}, {}, False) for t, _v in reads
+                 if t.count("/") == 1}
+        hits = {tm.type for tm, _name in _types_for(rule.c.resource_pattern, types)[0]}
+        return any(t in hits and (every or v in rule.c.actions) for t, v in reads)
+
+    missing, wider = [], []
+    for command, iam, reads in aws_operation_reads(rtype.partition("/")[0]):
+        if iam in denied:
+            if not matched(reads):
+                wider.append(command)
+        elif any(t == rtype and (every or v in verbs) for t, v in reads):
+            missing.append(command)
+    if missing:
+        rule.not_enforced.append(
+            f"{rtype}: the client also matches {', '.join(missing)} on this rule, and this "
+            "policy does not deny the permission they need; only the client hook decides them "
+            "(it asks when it cannot tell the target)")
+    if wider:
+        rule.over.append(
+            f"{rtype}: the denied permissions also authorize {', '.join(wider)}, which the client "
+            "does not match on this rule; this policy denies them as well")
 
 
 def _compile_rule(c: Constraint, target: AwsTarget, amap: dict[str, TypeMap]) -> _Rule:
@@ -354,6 +421,8 @@ def _compile_rule(c: Constraint, target: AwsTarget, amap: dict[str, TypeMap]) ->
                 rule.not_enforced.append(f"{tm.type}: {name!r} is not an ARN of this "
                                          f"service in partition {target.partition}")
                 continue
+        if tm.type == "s3/object" and (m := _ACCESS_POINT_OBJECT.fullmatch(arn_name)):
+            arn_name = f"{m[1]}/{m[2]}/object/{m[3]}"
         if tm.names == "cli-missing" and arn_name != "*":
             rule.notes.append(f"{tm.type}: the client-side parser does not extract a name "
                               f"for this type, so the CLI check never matches {name!r}; the "
@@ -372,8 +441,6 @@ def _compile_rule(c: Constraint, target: AwsTarget, amap: dict[str, TypeMap]) ->
             if not grants:
                 rule.not_enforced.append(f"{tm.type}: action {verb!r} is not in the action map")
                 continue
-            if not tm.verified:
-                rule.verified = False
             iam: list[str] = []
             for g in grants:
                 if arn_name == "*":
@@ -392,8 +459,15 @@ def _compile_rule(c: Constraint, target: AwsTarget, amap: dict[str, TypeMap]) ->
                 iam.extend(g.iam)
             rule.enforced.append({"type": tm.type, "action": verb, "name": arn_name,
                                   "iam": sorted(set(iam))})
+            if not tm.verified:
+                rule.verified = False
+            elif unchecked := sorted(tm.unverified_iam & set(iam)):
+                rule.verified = False
+                rule.notes.append(f"{tm.type} {verb}: no acceptance run has covered "
+                                  f"{', '.join(unchecked)} yet")
             for effect in tm.same_effect.get(verb, ()):
                 rule.same_effect.append(f"{tm.type} {verb}: {effect}")
+        _compare_operations(rule, tm.type, amap)
 
     if not rule.enforced:
         rule.status = "not-enforced"
@@ -619,6 +693,7 @@ def compile_aws(
         "rules": rules,
         "excluded": list(snapshot.excluded),
         "self_protection": self_protection,
+        "dry_run": DRY_RUN,
         "not_enforced_by_this_layer": list(NOT_ENFORCED_BY_THIS_LAYER),
     }
     files["coverage.json"] = pretty_json(coverage)
@@ -664,6 +739,7 @@ def _coverage_md(cov: dict[str, Any]) -> str:
         ]
     lines += ["| status | rules |", "|---|---|"]
     lines += [f"| {k} | {v} |" for k, v in cov["summary"].items()]
+    lines += no_policy_lines(cov["rules"])
     lines += ["", "## Rules", ""]
     for r in cov["rules"]:
         if r["status"] == "not-applicable":
@@ -694,6 +770,7 @@ def _coverage_md(cov: dict[str, Any]) -> str:
     lines += ["## Self-protection", ""]
     lines += [f"- {s['name']} ({', '.join(s['statements'])}): {s['why']}"
               for s in cov["self_protection"]]
+    lines += ["", "## Dry runs", "", cov["dry_run"]]
     lines += ["", "## Not enforced by this layer", ""]
     lines += [f"- {n}" for n in cov["not_enforced_by_this_layer"]]
     return "\n".join(lines) + "\n"
