@@ -763,3 +763,43 @@ def test_refusal_of_an_escalate_rule_says_a_person_can_approve(tmp_path):
         'who can approve it and run it as a trusted identity: " + request.operation')
     assert said["aegis-no"].startswith('"aegis: rule no blocks this request: "')
     assert "approv" not in said["aegis-no"]
+
+
+def _said(result, rule_id):
+    r = _cov(result, rule_id)
+    return ({(e["kind"], e["action"]): e for e in r["enforced"]}, r.get("not_enforced", []), r)
+
+
+@pytest.mark.parametrize("pattern, verbs, verb, requests, through", [
+    ("deployment/*", ["patch", "set-env"], "set-env", ["UPDATE deployments"], ["patch"]),
+    ("deployment/*", ["apply", "set-resources"], "set-resources", ["UPDATE deployments"],
+     ["apply"]),
+    ("*/*", ["edit", "scale"], "scale", ["UPDATE */scale"], ["edit"]),
+    ("*/*", ["apply", "patch", "set-image"], "set-image", ["UPDATE *"], ["apply", "patch"]),
+])
+def test_a_verb_the_rules_other_verbs_deny_is_not_called_unenforced(
+        tmp_path, pattern, verbs, verb, requests, through):
+    result = _compile(tmp_path, _rule("r", pattern, verbs))
+    enforced, missing, _ = _said(result, "r")
+    e = enforced[(pattern.split("/")[0], verb)]
+    assert e["requests"] == requests and e["through"] == through
+    assert not [t for t in missing if verb in t or "scale" in t or "containers" in t]
+    assert f"denied because this rule also names {', '.join(through)}" in result.files["coverage.md"]
+    alone = _compile(tmp_path, _rule("r", pattern, [v for v in verbs if v != verb]))
+    assert _expr(result, "r") == _expr(alone, "r")  # only the report changes
+
+
+@pytest.mark.parametrize("pattern, verbs, text", [
+    # a condition: only updates that change the image are denied
+    ("deployment/*", ["set-env", "set-image"], "action 'set-env' has no admission equivalent"),
+    # apply has no clause on the scale subresource, which kubectl scale updates
+    ("*/*", ["apply", "scale"], "* has no scale subresource"),
+    ("*/*", ["delete", "set-image"], "* has no containers"),
+    ("*/*", ["exec", "patch"], "exec applies to pods"),
+    ("*/*", ["drain", "patch"], "drain applies to nodes"),
+    # the verb sends nothing to this kind
+    ("configmap/*", ["patch", "set-image"], "configmap has no containers"),
+])
+def test_a_verb_they_do_not_deny_stays_unenforced(tmp_path, pattern, verbs, text):
+    _, missing, r = _said(_compile(tmp_path, _rule("r", pattern, verbs)), "r")
+    assert any(text in t for t in missing) and r["status"] == "partial"

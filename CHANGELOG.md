@@ -86,6 +86,11 @@ behaviour.
   is too, and the report says that a CustomResourceDefinition with another plural is not matched.
   **A cluster-scoped kind among them (`runtimeclass`, `csidriver`, ...) now counts as one on the
   client too: a rule scoped to a namespace never covers it, so the client no longer asks.**
+- The Kubernetes coverage report called an action not enforced when the rule's other actions deny every
+  request it sends: `set-env` beside `patch`, or `scale` and `set-image` beside `edit` in a rule on
+  every kind. The action is now in `enforced`, with the actions that deny it in a new `through`
+  list, and `client_unresolved` covers it. **Such a rule is no longer `partial` for that reason
+  alone.** No compiled policy changes.
 - The Kubernetes coverage report said rules on review kinds (`tokenreview`, `subjectaccessreview`,
   `localsubjectaccessreview`, `selfsubjectaccessreview`, `selfsubjectrulesreview`,
   `selfsubjectreview`) and on `mutatingadmissionpolicy` and its binding were enforced. The API

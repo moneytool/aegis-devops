@@ -545,6 +545,21 @@ def _client_verbs(cl: Clause, owner: str, kind: str, flags: frozenset[str]) -> s
             if any(_sends_into(r, cl, owner, kind, flags) for r in requests)}
 
 
+def _denied_with(verb: str, kind: str, flags: frozenset[str],
+                 clauses: list[tuple[str, Clause]]) -> tuple[list[_Request], list[str]] | None:
+    """For a verb with no clause of its own: the requests it sends to ``kind`` and the rule's
+    other verbs whose clauses deny every one of them, or None. Only clauses without a condition
+    count: they deny the request whatever it changes."""
+    requests = [r for r in KUBECTL_REQUESTS.get(verb, ())
+                if kind == "*" or r.kinds is None or r.kinds(kind, flags)]
+    owners = [{owner for owner, cl in clauses if cl.condition is None
+               and cl.operation == r.operation and cl.subresource in ("*", r.subresource)}
+              for r in requests]
+    if not requests or not all(owners):
+        return None
+    return requests, sorted(set().union(*owners))
+
+
 # kubectl verbs the client parser also reads as creating another object (parser.py
 # _kubectl_created_objects): the object's kind.
 _CLIENT_CREATES = {"expose": "service", "autoscale": "horizontalpodautoscaler"}
@@ -729,11 +744,14 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
             rule.not_enforced.append(
                 f"the kinds the API server never shows to an admission policy "
                 f"({', '.join(hidden)}); RBAC is the control for them")
+        compiled: list[tuple[str, Clause]] = []
+        without: list[tuple[str, str | None]] = []
         for verb in verbs:
             clauses, why = clauses_for(verb, kind, flags)
             if not clauses:
-                rule.not_enforced.append(f"{kind}: {why}")
+                without.append((verb, why))
                 continue
+            compiled += [(verb, cl) for cl in clauses]
             parts, requests = [], []
             for cl in clauses:
                 cg, cr = group, resource
@@ -783,6 +801,16 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
                 rule.not_enforced.append("node: a drain's pod evictions are not tied to the "
                                          "node at admission (only its cordon is); a pod delete "
                                          "rule covers evictions")
+        for verb, why in without:
+            # `set env` has no clause here, but a rule that also names `patch` denies every
+            # update, and so what `set env` sends: calling it not enforced was a false warning
+            if (hit := _denied_with(verb, kind, flags, compiled)) is None:
+                rule.not_enforced.append(f"{kind}: {why}")
+                continue
+            requests, owners = hit
+            rule.enforced.append({"kind": kind, "action": verb, "through": owners, "requests": [
+                f"{r.operation} {resource}" + (f"/{r.subresource}" if r.subresource else "")
+                for r in requests]})
 
     # the namespace cascade: `kubectl delete ns x` is also a delete of */* in x,
     # so a namespace-scoped rule covering */* deletes also denies deleting x
@@ -988,7 +1016,10 @@ def _coverage_md(cov: dict[str, Any]) -> str:
         lines.append(f"### `{r['id']}`: {r['status']}"
                      + (f" (policy `{r['policy']}`)" if r.get("policy") else ""))
         for e in r.get("enforced", []):
-            lines.append(f"- enforced: {e['kind']} {e['action']} ({', '.join(e['requests'])})")
+            through = (f"; denied because this rule also names {', '.join(e['through'])}"
+                       if "through" in e else "")
+            lines.append(f"- enforced: {e['kind']} {e['action']} ({', '.join(e['requests'])}"
+                         f"{through})")
         for key, label in (("not_enforced", "not enforced"), ("over_enforced", "over-enforced"),
                            ("notes", "note")):
             lines += [f"- {label}: {item}" for item in r.get(key, [])]
