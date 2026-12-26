@@ -229,6 +229,20 @@ def test_a_rule_on_every_kind_that_covers_none_of_them_stays_exact(tmp_path, ver
     assert cov["status"] == "exact" and "not_enforced" not in cov
 
 
+@pytest.mark.parametrize("kind", ["validatingwebhookconfiguration",
+                                  "mutatingwebhookconfiguration"])
+def test_webhook_configurations_are_enforced(tmp_path, kind):
+    """The API server shows them to admission policies (kind, 1.34.3 and 1.36.1)."""
+    r = _compile(tmp_path, _rule("w", f"{kind}/*", ["delete"]))
+    assert _cov(r, "w")["status"] == "exact"
+    assert _policy(r, "w")["spec"]["matchConstraints"]["resourceRules"] == [
+        {"apiGroups": ["admissionregistration.k8s.io"], "apiVersions": ["*"],
+         "operations": ["DELETE"], "resources": [f"{kind}s"]}]
+    for text in r.coverage["not_enforced_by_this_layer"]:
+        assert "ebhook configurations are never" not in text
+    assert kind not in str(_cov(_compile(tmp_path, _rule("a", "*/*", ["*"])), "a"))
+
+
 def test_unknown_kinds_are_over_enforced_across_groups(tmp_path):
     r = _compile(tmp_path, _rule("cert", "certificate/*", ["delete"]))
     cov = _cov(r, "cert")

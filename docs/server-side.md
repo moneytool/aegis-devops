@@ -332,8 +332,8 @@ they create or update must run as the agent's own ServiceAccount (or `default` f
 is not a ServiceAccount).
 
 Admission cannot protect the policies themselves — ValidatingAdmissionPolicies,
-MutatingAdmissionPolicies, their bindings and webhook configurations are never shown to an
-admission policy (verified on kind) — so agents must have no RBAC
+MutatingAdmissionPolicies and their bindings are never shown to an admission policy (verified on
+kind 1.34.3 and 1.36.1; webhook configurations are, so a rule on those is enforced) — so agents must have no RBAC
 write access to `admissionregistration.k8s.io`, and no `impersonate` verb (impersonation happens
 before admission, which then sees the impersonated identity). Both are listed in every coverage
 report under "not enforced by this layer".

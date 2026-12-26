@@ -68,6 +68,11 @@ behaviour.
   server never shows these kinds to an admission policy, so the compiled policy did nothing. They
   are now `not-enforced`, with RBAC named as the control, and no policy is written for them. A rule on
   every kind (`*/*`) that covers any of them lists them and is `partial`, no longer `exact`.
+- The coverage report and docs said webhook configurations are never admitted, so a rule on
+  `validatingwebhookconfiguration` or `mutatingwebhookconfiguration` compiled to nothing. That is
+  wrong: the API server shows them to admission policies (checked on Kubernetes 1.34.3 and
+  1.36.1), and a compiled `*/*` rule already denied writes to them. **Rules on these kinds now
+  compile to a policy.**
 
 ## [1.6.0] — 2026-12-16
 

@@ -123,11 +123,11 @@ for _k, _g, _r, _n in (
 
 # The kinds the API server never shows to an admission policy, whatever the policy matches: the
 # policies and bindings themselves, and the review APIs, which answer a question and store
-# nothing. Checked on kind (Kubernetes 1.34.3 and 1.36.1) with a policy that denies everything.
+# nothing. Checked on kind (Kubernetes 1.34.3 and 1.36.1) with a policy that denies everything;
+# the same policy does deny writes to webhook configurations.
 _ADMISSION_POLICY_KINDS = (
     "mutatingadmissionpolicy", "mutatingadmissionpolicybinding",
-    "validatingadmissionpolicy", "validatingadmissionpolicybinding",
-    "mutatingwebhookconfiguration", "validatingwebhookconfiguration")
+    "validatingadmissionpolicy", "validatingadmissionpolicybinding")
 _REVIEW_KINDS = (
     "localsubjectaccessreview", "selfsubjectaccessreview", "selfsubjectreview",
     "selfsubjectrulesreview", "subjectaccessreview", "tokenreview")
@@ -170,9 +170,10 @@ _CONTROL_PLANE_GROUPS = ("system:nodes", "system:serviceaccounts:kube-system")
 NOT_ENFORCED_BY_THIS_LAYER = (
     "Impersonation (kubectl --as) is authentication: admission sees the impersonated "
     "identity. Agents must not hold RBAC 'impersonate'; aegis audit-identity checks it.",
-    "ValidatingAdmissionPolicies, MutatingAdmissionPolicies, their bindings and webhook "
-    "configurations are never shown to admission policies, so these policies cannot protect "
-    "themselves: agents must not have RBAC write access to admissionregistration.k8s.io.",
+    "ValidatingAdmissionPolicies, MutatingAdmissionPolicies and their bindings are never shown "
+    "to admission policies, so these policies cannot protect themselves: agents must not have "
+    "RBAC write access to admissionregistration.k8s.io. (Webhook configurations are shown to "
+    "them, so a rule on those is enforced.)",
     "The review APIs (TokenReview, SubjectAccessReview, LocalSubjectAccessReview, "
     "SelfSubjectAccessReview, SelfSubjectRulesReview, SelfSubjectReview) are never shown to "
     "admission policies either: RBAC on 'create' is the control.",
