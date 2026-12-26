@@ -156,6 +156,20 @@ def test_the_id_of_an_earlier_refused_rule_does_not_hide_an_edit(policy):
     assert policy.compile() == 65
 
 
+def test_a_refused_edit_that_takes_the_id_of_another_rule_is_refused(policy, capsys):
+    assert policy.compile() == 0
+    other = "no-scale-prod-peak"
+    # a refused copy of a rule that still votes weakens nothing by itself
+    saved = policy.path.read_text()
+    policy.edit(lambda rules: rules.append({**_find(rules, other), "resource_pattern": "job/*"}))
+    assert policy.compile() == 0
+    assert "another entry with this id is" in capsys.readouterr().out
+    policy.path.write_text(saved)
+    policy.edit(lambda rules: _find(rules).update(id=other, resource_pattern="node/nothing"))
+    assert policy.compile() == 65
+    assert RULE in capsys.readouterr().err and RULE in policy.rules()
+
+
 def test_a_rejected_copy_leaves_the_rule_in_place(policy, capsys):
     assert policy.compile() == 0
     policy.edit(lambda rules: rules.append(copy.deepcopy(_find(rules))))

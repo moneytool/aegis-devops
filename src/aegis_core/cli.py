@@ -1876,29 +1876,32 @@ def _report_lost_rules(args: argparse.Namespace, snap) -> None:
     out = args.out or args.check
     voting = {c.id for c in snap.constraints}
     allowed = set(args.allow_excluded or ())
-    # a rejected copy of a rule that still votes leaves the rule in place
-    refused = [e for e in snap.excluded if e["id"] not in voting]
+    # an identical copy of a rule that votes is no rule of its own
+    refused = [e for e in snap.excluded
+               if e["id"] not in voting or e["reason"] != "invalid: duplicate id"]
     previous = previous_rules(out)
     before = previous or {}
     gone = sorted(set(before) - voting - {e["id"] for e in refused})
+    lost = sorted(set(before) - voting)
     for rule_id in gone:
         print(f"aegis: removed: rule {rule_id} is in the previous output in {out} "
               f"({before[rule_id]}) and not in the policy any more; if nobody meant to delete it, "
               "restore it before you apply this output")
     for e in refused:
-        print(f"aegis: excluded: rule {e['id']} ({e['reason']}) is not compiled")
+        copy = "; another entry with this id is" if e["id"] in voting else ""
+        print(f"aegis: excluded: rule {e['id']} ({e['reason']}) is not compiled{copy}")
     open_ = [e for e in refused if e["id"] not in allowed]
     if args.check or not open_:
         if previous is None and args.out:
             print(f"aegis: no previous output in {out} to compare with: a rule deleted since an "
                   "earlier compile cannot be reported")
         return
-    if previous is not None and not gone and not any(e["id"] in before for e in open_):
+    if previous is not None and not gone and not {e["id"] for e in open_} & set(lost):
         return
     names = ", ".join(f"{e['id']} ({e['reason']})" for e in open_)
     why = (f"there is no previous output in {out} to show that they are new" if previous is None
            else "the previous output has rules that this one would lose: " + ", ".join(
-               sorted({*gone, *(e["id"] for e in open_ if e["id"] in before)})))
+               lost))
     raise DataError(
         f"compile: refusing to write a policy that may be weaker. Excluded: {names}; {why}. "
         "Nothing was written. Restore or fix the rules in the signed policy, or pass "

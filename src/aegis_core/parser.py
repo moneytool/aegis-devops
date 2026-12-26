@@ -3487,6 +3487,8 @@ def _name_s3_objects(params: dict[str, Any], bucket: str, many: bool, folder: bo
         key += "/"
     kind = f"s3/object/{bucket}"
     _mark_aws_open(params, kind, name_prefix=key)
+    if not many and "key" not in params.get("unresolved_scope", ()):
+        _mark_key_prefix(params, key)  # rb --force, ls: a rule scoped on a key may be met too
     return f"{kind}/{key}*"
 
 

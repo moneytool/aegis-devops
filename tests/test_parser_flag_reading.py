@@ -584,6 +584,14 @@ def test_a_scoped_rule_on_objects_meets_aws_s3_as_it_meets_s3api(scope, verdict)
         assert _verdict([rule], command) == verdict, command
 
 
+@pytest.mark.parametrize("pattern", ["s3/object/b/k", "s3/object/*"])
+@pytest.mark.parametrize("action,command", [
+    ("delete", "rb s3://b --force"), ("delete", "rm s3://b --recursive"), ("read", "ls s3://b")])
+def test_a_rule_scoped_on_a_key_asks_when_every_key_is_reached(pattern, action, command):
+    rule = _rule("aws", pattern, [action], scope={"key": "k"})
+    assert _verdict([rule], f"aws s3 {command}") == "ESCALATE"
+
+
 @pytest.mark.parametrize("arn", [
     "arn:aws:s3:us-east-1:123456789012:accesspoint/ap",
     "arn:aws:s3:us-east-1:123456789012:accesspoint:ap",
