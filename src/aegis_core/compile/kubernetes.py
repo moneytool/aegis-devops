@@ -29,7 +29,12 @@ import yaml
 
 from aegis_core.compile import CompileError, canonical_json, pretty_json, sha256_text
 from aegis_core.compile.aws import CompileResult
-from aegis_core.compile.unresolved import coverage_lines, kubernetes_unresolved
+from aegis_core.compile.unresolved import (
+    NO_SERVER_POLICY,
+    coverage_lines,
+    kubernetes_unresolved,
+    no_policy_lines,
+)
 from aegis_core.identity import IdentityModel
 from aegis_core.store import ANY_ACTION, Constraint, VerifiedSnapshot, scope_value_matches
 
@@ -184,6 +189,15 @@ NOT_ENFORCED_BY_THIS_LAYER = (
     "exec into a pod that runs as another ServiceAccount: CONNECT carries no pod spec.",
     "Reads (get, logs) are never admitted.",
 )
+
+# How the two layers treat a dry run, for the report. The compiled policies do not tell one
+# from the real request: denying it is what the platform does with any admission failure.
+DRY_RUN = (
+    "A server-side dry run (kubectl --dry-run=server, dryRun=All in the API) goes through "
+    "admission like the real request, so every policy here, the guardrails included, treats it "
+    "as that request and denies it where it denies the real one. The client hook allows a dry "
+    "run whatever a rule says, so the two layers differ on it. kubectl --dry-run=client sends "
+    "no write, and no policy sees it.")
 
 
 def _cel(value: str) -> str:
@@ -594,6 +608,8 @@ class _Rule:
                 d[key] = value
         d["client_parity"] = self.client_parity()
         d["client_unresolved"] = self.client_unresolved()
+        if self.expression is None:
+            d["no_server_policy"] = NO_SERVER_POLICY
         return d
 
 
@@ -924,6 +940,7 @@ def compile_kubernetes(
         "summary": dict(sorted(counts.items())), "rules": rules,
         "excluded": list(snapshot.excluded),
         "self_protection": guard_desc,
+        "dry_run": DRY_RUN,
         "not_enforced_by_this_layer": list(NOT_ENFORCED_BY_THIS_LAYER),
     }
     files["coverage.json"] = pretty_json(coverage)
@@ -953,6 +970,7 @@ def _coverage_md(cov: dict[str, Any]) -> str:
                   "agents.yaml (a signed change) and compile again.", ""]
     lines += ["| status | rules |", "|---|---|"]
     lines += [f"| {k} | {v} |" for k, v in cov["summary"].items()]
+    lines += no_policy_lines(cov["rules"])
     lines += ["", "## Rules", ""]
     for r in cov["rules"]:
         if r["status"] == "not-applicable":
@@ -983,6 +1001,7 @@ def _coverage_md(cov: dict[str, Any]) -> str:
         lines.append("")
     lines += ["## Self-protection (policy `aegis-guardrails`)", ""]
     lines += [f"- {s['name']}: {s['why']}" for s in cov["self_protection"]]
+    lines += ["", "## Dry runs", "", cov["dry_run"]]
     lines += ["", "## Not enforced by this layer", ""]
     lines += [f"- {n}" for n in cov["not_enforced_by_this_layer"]]
     return "\n".join(lines) + "\n"

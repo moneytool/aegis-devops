@@ -24,6 +24,13 @@ behaviour.
   but `--check` reports `coverage.json`, `coverage.md` and `manifest.json` as different until the
   output is compiled again.
 
+- `coverage.json` and `coverage.md` say plainly when a rule has no server-side policy: such a rule
+  has a `no_server_policy` sentence, and the top of `coverage.md` names the not-enforced ones. Before, its
+  `client_unresolved` list was just empty, which read as if the client had no questions.
+- `coverage.json` has a `dry_run` sentence and `coverage.md` a "Dry runs" section. A server-side dry
+  run (`--dry-run=server`, `dryRun=All`, `aws ec2 --dry-run`) is denied where the real request is,
+  while the client allows every dry run. The report did not mention it.
+
 ### Fixed
 
 - The client allowed a deletion of namespaces the command does not name under a rule that covers it.

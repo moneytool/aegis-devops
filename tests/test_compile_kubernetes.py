@@ -280,6 +280,33 @@ def test_a_custom_kind_is_compiled_under_its_likely_plurals(tmp_path, kind, reso
     assert "has another plural" in over
 
 
+def test_a_rule_that_compiles_to_nothing_says_so(tmp_path):
+    r = _compile(tmp_path, _rule("reads", "pod/*", ["get"]), _rule("ok", "pod/*", ["delete"]),
+                 _rule("other", "pod/*", ["delete"], scope={"env": "staging"}))
+    for rule_id in ("reads", "other"):
+        cov = _cov(r, rule_id)
+        assert cov["client_unresolved"] == [] and "no server-side policy" in cov["no_server_policy"]
+    assert "no_server_policy" not in _cov(r, "ok")
+    report = r.files["coverage.md"]
+    assert ("**No server-side policy for 1 rule**: nothing in this output enforces "
+            "`reads`.") in report
+    assert 'The rules under "Not applicable to this target" (1) have no policy' in report
+    assert "- **no server-side policy**: this rule produced" in report
+
+
+def test_the_report_says_how_a_dry_run_is_treated(tmp_path):
+    r = _compile(tmp_path, _rule("ok", "pod/*", ["delete"]))
+    assert "--dry-run=server" in r.coverage["dry_run"] and "dryRun=All" in r.coverage["dry_run"]
+    assert "## Dry runs" in r.files["coverage.md"]
+    # what the sentence says: no condition looks at dryRun, and the client allows a dry run
+    assert "dryRun" not in r.files["policies.yaml"]
+    store = ConstraintStore({"admin": {"deletion"}})
+    store.add_constraint(_rule("ok", "pod/*", ["delete"]))
+    for flag, verdict in (("", "BLOCK"), ("--dry-run=server", "ALLOW")):
+        (intent,) = from_kubectl_multi(f"kubectl delete pod x -n a {flag}".split())
+        assert AegisInterceptor(store).intercept(intent).verdict == verdict
+
+
 def test_env_cluster_and_other_scopes(tmp_path):
     prod = _rule("p", "node/*", ["delete"], scope={"env": "prod"})
     assert _cov(_compile(tmp_path, prod), "p")["status"] == "exact"

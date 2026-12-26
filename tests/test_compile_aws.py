@@ -358,6 +358,17 @@ def test_excluded_constraints_are_listed_and_never_compiled(tmp_path):
 # --- limits, output, determinism -----------------------------------------------------------
 
 
+def test_a_rule_that_compiles_to_nothing_says_so_and_dry_runs_are_described(tmp_path):
+    r = _compile(tmp_path, _rule("none", "glue/job/*", ["delete"]),
+                 _rule("ok", "ec2/vpc/*", ["delete"]))
+    cov = _rule_cov(r, "none")
+    assert cov["client_unresolved"] == [] and "no server-side policy" in cov["no_server_policy"]
+    assert "no_server_policy" not in _rule_cov(r, "ok")
+    report = r.files["coverage.md"]
+    assert "**No server-side policy for 1 rule**: nothing in this output enforces `none`" in report
+    assert "aws ec2 --dry-run" in r.coverage["dry_run"] and "## Dry runs" in report
+
+
 def test_statements_merge_exactly(tmp_path):
     """Same resources pool actions, same actions pool resources; no action is
     ever paired with a resource it was not compiled for."""

@@ -486,8 +486,8 @@ for the clouds.
 | `kubectl delete … --all` | Sends one DELETE per object (not the collection API); each was evaluated and denied separately. |
 - **Self-protection**: the compiled bindings and policies are themselves cluster objects;
   agents must not be able to write `validatingadmissionpolicies`/`…bindings` (RBAC, §4.3), and
-  `aegis audit-identity` checks it. Like webhook configurations, these objects are not
-  subject to admission by themselves, so RBAC is the control.
+  `aegis audit-identity` checks it. Admission policies are never shown these objects (they are
+  shown webhook configurations), so RBAC is the control.
 - **Limits**: CEL cost budgets per expression; the compiler splits rules across policies and
   fails loudly if an expression exceeds the budget.
 

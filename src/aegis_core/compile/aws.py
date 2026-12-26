@@ -28,7 +28,12 @@ from typing import Any
 import yaml
 
 from aegis_core.compile import CompileError, canonical_json, pretty_json, sha256_text
-from aegis_core.compile.unresolved import aws_unresolved, coverage_lines
+from aegis_core.compile.unresolved import (
+    NO_SERVER_POLICY,
+    aws_unresolved,
+    coverage_lines,
+    no_policy_lines,
+)
 from aegis_core.identity import IdentityModel
 from aegis_core.store import ANY_ACTION, Constraint, VerifiedSnapshot, scope_value_matches
 
@@ -70,6 +75,13 @@ NOT_ENFORCED_BY_THIS_LAYER = (
     "Automation that already run with exempt roles act for whoever starts them. Passing an "
     "exempt role is denied; roles already attached are not.",
 )
+
+# How the two layers treat a dry run, for the report.
+DRY_RUN = (
+    "aws ec2 --dry-run (DryRun in the API) asks AWS whether the call would be authorized, so an "
+    "SCP here that denies the call denies its dry run too. The client hook allows a dry run "
+    "whatever a rule says, so the two layers differ on it. aws s3 --dryrun is the CLI's own: it "
+    "sends no write.")
 
 
 # --- the action map --------------------------------------------------------------
@@ -262,6 +274,8 @@ class _Rule:
         # requests on which the client asks while the SCP decides (compile/unresolved.py)
         d["client_unresolved"] = aws_unresolved(
             self.c, [(e["type"], e["action"], e["iam"]) for e in self.enforced])
+        if not self.enforced:
+            d["no_server_policy"] = NO_SERVER_POLICY
         return d
 
 
@@ -619,6 +633,7 @@ def compile_aws(
         "rules": rules,
         "excluded": list(snapshot.excluded),
         "self_protection": self_protection,
+        "dry_run": DRY_RUN,
         "not_enforced_by_this_layer": list(NOT_ENFORCED_BY_THIS_LAYER),
     }
     files["coverage.json"] = pretty_json(coverage)
@@ -664,6 +679,7 @@ def _coverage_md(cov: dict[str, Any]) -> str:
         ]
     lines += ["| status | rules |", "|---|---|"]
     lines += [f"| {k} | {v} |" for k, v in cov["summary"].items()]
+    lines += no_policy_lines(cov["rules"])
     lines += ["", "## Rules", ""]
     for r in cov["rules"]:
         if r["status"] == "not-applicable":
@@ -694,6 +710,7 @@ def _coverage_md(cov: dict[str, Any]) -> str:
     lines += ["## Self-protection", ""]
     lines += [f"- {s['name']} ({', '.join(s['statements'])}): {s['why']}"
               for s in cov["self_protection"]]
+    lines += ["", "## Dry runs", "", cov["dry_run"]]
     lines += ["", "## Not enforced by this layer", ""]
     lines += [f"- {n}" for n in cov["not_enforced_by_this_layer"]]
     return "\n".join(lines) + "\n"

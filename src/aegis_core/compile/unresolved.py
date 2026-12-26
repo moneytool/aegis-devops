@@ -142,8 +142,18 @@ def _value(expected: Any) -> str | None:
     return None
 
 
+# Said of every rule that has no policy in the output, whatever the reason: its
+# ``client_unresolved`` list is empty too, and that must not read as "no questions".
+NO_SERVER_POLICY = (
+    "this rule produced no server-side policy: nothing in this output enforces it. The client "
+    "hook still applies it where the hook runs, and may ask about commands it cannot resolve; "
+    "client_unresolved is empty because nothing was compiled, not because there are none")
+
+
 def coverage_lines(rule: dict[str, Any]) -> list[str]:
     """The record of one rule, for ``coverage.md``."""
+    if "no_server_policy" in rule:
+        return [f"- **no server-side policy**: {rule['no_server_policy']}"]
     return [f"- client unresolved (`{e['note']}`), action {', '.join(e['actions'])}: the client "
             f"asks, and this policy still decides, on {'; '.join(e['forms'])}"
             for e in rule["client_unresolved"]]
@@ -410,6 +420,20 @@ def kubernetes_unresolved(
     """The record for a compiled rule; ``enforced`` is each ``(kind, kind flags, action)`` its
     policy covers. A rule's other actions are not listed: the policy does not decide them."""
     return _kubernetes_record(c, enforced).entries()
+
+
+def no_policy_lines(rules: Iterable[dict[str, Any]]) -> list[str]:
+    """The sentence at the top of ``coverage.md`` that names the rules with no policy."""
+    none = [r for r in rules if "no_server_policy" in r]
+    ids = [f"`{r['id']}`" for r in none if r["status"] != "not-applicable"]
+    lines = []
+    if ids:
+        lines += ["", f"**No server-side policy for {len(ids)} rule{'s' if len(ids) > 1 else ''}"
+                  f"**: nothing in this output enforces {', '.join(ids)}. Each is explained below."]
+    if len(none) > len(ids):
+        lines += ["", f"The rules under \"Not applicable to this target\" "
+                  f"({len(none) - len(ids)}) have no policy in this output either."]
+    return lines
 
 
 def _kubernetes_record(

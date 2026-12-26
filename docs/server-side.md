@@ -295,8 +295,10 @@ Kubernetes and for AWS, has a `client_unresolved` list, and `coverage.md` shows 
 
 The list depends on the rule. `kubectl delete deployment -l app=web` asks under a rule on
 `deployment/web`, and is blocked outright by one on `deployment/*`, which therefore does not list
-it. An empty list means the rule has no such form, or compiled to nothing (`not-enforced`,
-`not-applicable`). The coverage status and `client_parity` do not depend on it.
+it. An empty list means the rule has no such form, or compiled to nothing. A rule that compiled to
+nothing (`not-enforced`, `not-applicable`) also has a `no_server_policy` sentence, and the top of
+`coverage.md` names the not-enforced ones: nothing in the output enforces it, and the client may still ask
+about commands under it. The coverage status and `client_parity` do not depend on it.
 
 An entry says that the client asks, not what the policy answers: the policy denies the request if the
 object is one the rule covers and lets it through if not. A person who approves the client's
@@ -317,12 +319,23 @@ asks:
 - Each form is tried with the rule's own scope values placed where the command takes them: in a
   flag of that name (from `kubectl <command> --help` or the aws option table) or in the
   `KEY=VALUE` word of the form. A scope key that a command can only meet some other way is taken as
-  not met, and the form is then left out. A dry run is allowed by the client and is never listed.
+  not met, and the form is then left out. A dry run is allowed by the client and is never listed
+  (see [Dry runs](#dry-runs)).
 - The conditions in words ("a command with no --region") are listed for every enforced action of
   a rule scoped on that key. They hold for a command that meets the rule's other scope keys, and
   whether an action has such a command is not checked.
 - The list is about questions only. A command that the client allows while the policy denies the
   request is a difference in what the two layers enforce, and it does not appear here.
+
+### Dry runs
+
+A server-side dry run (`kubectl --dry-run=server`, `dryRun=All` in the API) goes through admission
+like the real request. The compiled policies and the guardrails do not look at the flag, so they
+deny it where they deny the real request, and only warn in report-only mode. The client hook allows
+a dry run whatever a rule says. The two layers therefore differ on every dry run of a request a
+policy denies. `kubectl --dry-run=client` sends no write, so no policy sees it. On AWS, `aws ec2 ...
+--dry-run` is authorized like the real call, so an SCP denies it too, and `aws s3 --dryrun` sends no
+write. Each coverage report has this under "Dry runs" (`dry_run` in `coverage.json`).
 
 ### Guardrails
 
