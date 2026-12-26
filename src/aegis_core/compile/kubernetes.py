@@ -38,7 +38,7 @@ API_VERSION = "admissionregistration.k8s.io/v1"
 # kind (the parser's normal form) -> (API group, resource, namespaced, flags)
 # flags: "scale" (has a scale subresource), "template" (a pod template at
 # spec.template), "jobtemplate" (at spec.jobTemplate.spec.template), "pod",
-# "unadmitted" (admission never sees writes to it; RBAC is the control)
+# "unadmitted" (the API server never shows it to an admission policy; see _UNADMITTED)
 REGISTRY: dict[str, tuple[str, str, bool, frozenset[str]]] = {}
 
 
@@ -80,7 +80,7 @@ for _k, _r in (("validatingwebhookconfiguration", "validatingwebhookconfiguratio
                ("mutatingwebhookconfiguration", "mutatingwebhookconfigurations"),
                ("validatingadmissionpolicy", "validatingadmissionpolicies"),
                ("validatingadmissionpolicybinding", "validatingadmissionpolicybindings")):
-    _reg(_k, "admissionregistration.k8s.io", _r, False, "unadmitted")
+    _reg(_k, "admissionregistration.k8s.io", _r, False)
 # The remaining built-in kinds, as the API server lists them (kubectl api-resources).
 for _k, _g, _r, _n in (
         ("binding", "", "bindings", True),
@@ -121,6 +121,21 @@ for _k, _g, _r, _n in (
          False)):
     _reg(_k, _g, _r, _n)
 
+# The kinds the API server never shows to an admission policy, whatever the policy matches: the
+# policies and bindings themselves, and the review APIs, which answer a question and store
+# nothing. Checked on kind (Kubernetes 1.34.3 and 1.36.1) with a policy that denies everything.
+_ADMISSION_POLICY_KINDS = (
+    "mutatingadmissionpolicy", "mutatingadmissionpolicybinding",
+    "validatingadmissionpolicy", "validatingadmissionpolicybinding",
+    "mutatingwebhookconfiguration", "validatingwebhookconfiguration")
+_REVIEW_KINDS = (
+    "localsubjectaccessreview", "selfsubjectaccessreview", "selfsubjectreview",
+    "selfsubjectrulesreview", "subjectaccessreview", "tokenreview")
+_UNADMITTED = (*_ADMISSION_POLICY_KINDS, *_REVIEW_KINDS)
+for _k in _UNADMITTED:
+    _g, _r, _n, _f = REGISTRY[_k]
+    REGISTRY[_k] = (_g, _r, _n, _f | {"unadmitted"})
+
 
 def plural_names(kind: str) -> list[str]:
     """The resource names a kind that is not built in may have, the likeliest first. A
@@ -155,9 +170,12 @@ _CONTROL_PLANE_GROUPS = ("system:nodes", "system:serviceaccounts:kube-system")
 NOT_ENFORCED_BY_THIS_LAYER = (
     "Impersonation (kubectl --as) is authentication: admission sees the impersonated "
     "identity. Agents must not hold RBAC 'impersonate'; aegis audit-identity checks it.",
-    "ValidatingAdmissionPolicies, their bindings and webhook configurations are never "
-    "admitted, so these policies cannot protect themselves: agents must not have RBAC write "
-    "access to admissionregistration.k8s.io.",
+    "ValidatingAdmissionPolicies, MutatingAdmissionPolicies, their bindings and webhook "
+    "configurations are never shown to admission policies, so these policies cannot protect "
+    "themselves: agents must not have RBAC write access to admissionregistration.k8s.io.",
+    "The review APIs (TokenReview, SubjectAccessReview, LocalSubjectAccessReview, "
+    "SelfSubjectAccessReview, SelfSubjectRulesReview, SelfSubjectReview) are never shown to "
+    "admission policies either: RBAC on 'create' is the control.",
     "The control plane (system:* users other than ServiceAccounts, system:nodes and kube-system "
     "ServiceAccounts) is always exempt in deny-by-default; cascades it performs -- the "
     "namespace controller emptying a namespace, garbage collection -- pass. Rules stop the "
@@ -475,9 +493,8 @@ KUBECTL_REQUESTS: dict[str, tuple[_Request, ...]] = {
     "attach": (_Request("CONNECT", "attach", _POD),),
     "port-forward": (_Request("CONNECT", "portforward", _POD),),
     "certificate": (_Request("UPDATE", "approval", _on("certificatesigningrequest")),),
-    # reconcile; can-i and whoami create a review
-    "auth": (_Request("CREATE", kinds=_RBAC), _Request("UPDATE", kinds=_RBAC),
-             _Request("CREATE", kinds=_on("selfsubjectaccessreview", "selfsubjectreview"))),
+    # reconcile (can-i and whoami create a review, which no admission policy sees)
+    "auth": (_Request("CREATE", kinds=_RBAC), _Request("UPDATE", kinds=_RBAC)),
 }
 # What the condition of a field-derived clause looks for, by the action it was
 # compiled for.
@@ -628,6 +645,17 @@ def _scope(rule: _Rule, target: KubernetesTarget) -> None:
                              "condition is dropped, so the deny applies more widely")
 
 
+def _unadmitted_under(verbs: list[str], namespaced_only: bool) -> list[str]:
+    """The kinds a rule for ``verbs`` on every kind covers and no admission policy sees. A review
+    can only be created; ``run`` creates only pods and services."""
+    operations = {cl.operation for verb in verbs if verb != "run"
+                  for cl in clauses_for(verb, "*", frozenset())[0]
+                  if cl.subresource in ("", "*") and cl.operation != "CONNECT"}
+    kinds = (*(_ADMISSION_POLICY_KINDS if operations else ()),
+             *(_REVIEW_KINDS if "CREATE" in operations else ()))
+    return [k for k in kinds if REGISTRY[k][2] or not namespaced_only]
+
+
 def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
     rule = _Rule(c)
     if c.provider != "kubernetes":
@@ -672,8 +700,13 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
                                      "cannot match it at admission")
             continue
         if "unadmitted" in flags:
-            rule.not_enforced.append(f"{kind}: never admitted; RBAC is the control")
+            rule.not_enforced.append(f"{kind}: the API server never shows this kind to an "
+                                     "admission policy; RBAC is the control")
             continue
+        if kind == "*" and (hidden := _unadmitted_under(verbs, bool(rule.namespaces))):
+            rule.not_enforced.append(
+                f"the kinds the API server never shows to an admission policy "
+                f"({', '.join(hidden)}); RBAC is the control for them")
         for verb in verbs:
             clauses, why = clauses_for(verb, kind, flags)
             if not clauses:

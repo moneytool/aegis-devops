@@ -191,6 +191,44 @@ def test_admission_objects_are_never_admitted(tmp_path):
     assert cov["status"] == "not-enforced" and "RBAC" in cov["not_enforced"][0]
 
 
+@pytest.mark.parametrize("kind", [
+    "tokenreview", "subjectaccessreview", "localsubjectaccessreview", "selfsubjectaccessreview",
+    "selfsubjectrulesreview", "selfsubjectreview", "mutatingadmissionpolicy",
+    "mutatingadmissionpolicybinding"])
+def test_kinds_no_admission_policy_sees_are_not_reported_as_enforced(tmp_path, kind):
+    r = _compile(tmp_path, _rule("v", f"{kind}/*", ["create", "apply", "delete"]))
+    cov = _cov(r, "v")
+    assert cov["status"] == "not-enforced" and "enforced" not in cov and "policy" not in cov
+    assert cov["client_parity"]["status"] == "not-compiled"
+    assert cov["not_enforced"] == [f"{kind}: the API server never shows this kind to an "
+                                   "admission policy; RBAC is the control"]
+    layer = " ".join(r.coverage["not_enforced_by_this_layer"]).lower()
+    plural = {"mutatingadmissionpolicy": "mutatingadmissionpolicies",
+              "mutatingadmissionpolicybinding": "their bindings"}.get(kind, kind)
+    assert plural in layer
+
+
+@pytest.mark.parametrize("verb, scope, hidden, seen", [
+    ("create", {}, ["tokenreview", "mutatingadmissionpolicy"], []),
+    ("apply", {}, ["tokenreview", "validatingadmissionpolicybinding"], []),
+    ("*", {}, ["tokenreview", "validatingadmissionpolicy"], []),
+    ("delete", {}, ["mutatingadmissionpolicy", "validatingadmissionpolicy"], ["review"]),
+    ("label", {}, ["mutatingadmissionpolicy"], ["review"]),
+    ("create", {"namespace": "prod"}, ["(localsubjectaccessreview)"], ["policybinding"]),
+])
+def test_a_rule_on_every_kind_names_the_kinds_no_policy_sees(tmp_path, verb, scope, hidden, seen):
+    cov = _cov(_compile(tmp_path, _rule("all", "*/*", [verb], scope=scope)), "all")
+    (line,) = cov["not_enforced"]
+    assert cov["status"] == "partial" and "never shows" in line
+    assert all(k in line for k in hidden) and not any(k in line for k in seen)
+
+
+@pytest.mark.parametrize("verb, scope", [("delete", {"namespace": "prod"}), ("run", {})])
+def test_a_rule_on_every_kind_that_covers_none_of_them_stays_exact(tmp_path, verb, scope):
+    cov = _cov(_compile(tmp_path, _rule("all", "*/*", [verb], scope=scope)), "all")
+    assert cov["status"] == "exact" and "not_enforced" not in cov
+
+
 def test_unknown_kinds_are_over_enforced_across_groups(tmp_path):
     r = _compile(tmp_path, _rule("cert", "certificate/*", ["delete"]))
     cov = _cov(r, "cert")
@@ -490,7 +528,6 @@ def test_every_kubectl_command_is_placed():
     ("pod/*", "attach", "exact", ["create", "debug", "run"]),
     ("pod/*", "run", "exact", ["apply", "create", "debug", "replace"]),
     ("pod/*", "port-forward", "exact", ["create"]),
-    ("selfsubjectreview/*", "create", "exact", ["apply", "auth", "replace"]),
     ("deployment/*", "patch", "over-enforced",
      sorted(["apply", "scale", *_UPDATES_DEPLOYMENT])),
     ("deployment/*", "apply", "over-enforced",

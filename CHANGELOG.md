@@ -62,6 +62,12 @@ behaviour.
   is too, and the report says that a CustomResourceDefinition with another plural is not matched.
   **A cluster-scoped kind among them (`runtimeclass`, `csidriver`, ...) now counts as one on the
   client too: a rule scoped to a namespace never covers it, so the client no longer asks.**
+- The Kubernetes coverage report said rules on review kinds (`tokenreview`, `subjectaccessreview`,
+  `localsubjectaccessreview`, `selfsubjectaccessreview`, `selfsubjectrulesreview`,
+  `selfsubjectreview`) and on `mutatingadmissionpolicy` and its binding were enforced. The API
+  server never shows these kinds to an admission policy, so the compiled policy did nothing. They
+  are now `not-enforced`, with RBAC named as the control, and no policy is written for them. A rule on
+  every kind (`*/*`) that covers any of them lists them and is `partial`, no longer `exact`.
 
 ## [1.6.0] — 2026-12-16
 

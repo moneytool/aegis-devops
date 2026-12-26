@@ -220,6 +220,7 @@ CD, Flux) in `trusted`.
 | `scope.namespace` | `request.namespace`, which must be non-empty | exact; a cluster-scoped kind has no namespace, so it is not enforced there (the client never matches it either) |
 | `scope.env` / `cluster` / `context` | compiled per cluster | exact |
 | other scope keys | dropped | over-enforced |
+| review kinds (`tokenreview`, `subjectaccessreview`, ...), admission policies (validating and mutating) and their bindings | nothing: the API server never shows them to an admission policy | not enforced: RBAC is the control. A rule on every kind that covers them is `partial` and names them |
 | name and namespace globs | RE2 regular expressions | exact |
 | a kind that is not built in (a CRD) | its likely plural, in any API group (a word ending in `s` also as it is). A CRD chooses its own plural: if it is another one, the policy does not match it, so check the resource names in `coverage.md` | over-enforced |
 | `ESCALATE` | Deny (admission cannot ask) | over-enforced; `--escalate omit` leaves it client-only |
@@ -330,8 +331,9 @@ mint a token for another ServiceAccount (`serviceaccounts/token`), and pods or p
 they create or update must run as the agent's own ServiceAccount (or `default` for an agent that
 is not a ServiceAccount).
 
-Admission cannot protect the policies themselves — ValidatingAdmissionPolicies, their bindings
-and webhook configurations are never admitted (verified on kind) — so agents must have no RBAC
+Admission cannot protect the policies themselves — ValidatingAdmissionPolicies,
+MutatingAdmissionPolicies, their bindings and webhook configurations are never shown to an
+admission policy (verified on kind) — so agents must have no RBAC
 write access to `admissionregistration.k8s.io`, and no `impersonate` verb (impersonation happens
 before admission, which then sees the impersonated identity). Both are listed in every coverage
 report under "not enforced by this layer".
