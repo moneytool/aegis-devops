@@ -798,6 +798,9 @@ def test_a_verb_the_rules_other_verbs_deny_is_not_called_unenforced(
     ("*/*", ["delete", "set-image"], "* has no containers"),
     ("*/*", ["exec", "patch"], "exec applies to pods"),
     ("*/*", ["drain", "patch"], "drain applies to nodes"),
+    # these create an object with another name than the one the rule names
+    ("service/web", ["create", "expose"], "creates a Service named after the target"),
+    ("pod/web", ["attach", "create", "debug", "delete", "patch"], "action 'debug' has no"),
     # the verb sends nothing to this kind
     ("configmap/*", ["patch", "set-image"], "configmap has no containers"),
 ])
@@ -819,3 +822,15 @@ def test_apply_says_that_scale_is_not_matched_only_when_it_is_not(tmp_path, verb
     over = _cov(_compile(tmp_path, _rule("r", "deployment/*", verbs)), "r")["over_enforced"]
     said = next(t for t in over if t.startswith("deployment apply:"))
     assert ("which this rule does not match" in said) is not matched
+
+
+def test_the_report_says_that_a_scoped_rule_reaches_the_namespace_object(tmp_path):
+    text = "admission sees a Namespace object as inside itself"
+    for pattern, verbs, scope, said in (
+            ("*/*", ["patch"], {"namespace": "prod"}, True),
+            ("*/*", ["label"], {"namespace": "prod"}, True),
+            ("*/*", ["delete"], {"namespace": "prod"}, False),
+            ("*/*", ["patch"], {}, False),
+            ("deployment/*", ["patch"], {"namespace": "prod"}, False)):
+        cov = _cov(_compile(tmp_path, _rule("r", pattern, verbs, scope=scope)), "r")
+        assert any(text in t for t in cov.get("over_enforced", [])) is said

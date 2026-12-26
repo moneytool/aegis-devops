@@ -550,13 +550,15 @@ def _denied_with(verb: str, kind: str, flags: frozenset[str],
                  clauses: list[tuple[str, Clause]]) -> tuple[list[_Request], list[str]] | None:
     """For a verb with no clause of its own: the requests it sends to ``kind`` and the rule's
     other verbs whose clauses deny every one of them, or None. Only clauses without a condition
-    count: they deny the request whatever it changes."""
+    count: they deny the request whatever it changes. Only verbs that do nothing but update the
+    object they name are considered: `expose` and `debug --copy-to` create an object with
+    another name, which the rule's name may not match."""
     requests = [r for r in KUBECTL_REQUESTS.get(verb, ())
                 if kind == "*" or r.kinds is None or r.kinds(kind, flags)]
     owners = [{owner for owner, cl in clauses if cl.condition is None
                and cl.operation == r.operation and cl.subresource in ("*", r.subresource)}
               for r in requests]
-    if not requests or not all(owners):
+    if not requests or not all(owners) or any(r.operation != "UPDATE" for r in requests):
         return None
     return requests, sorted(set().union(*owners))
 
@@ -839,13 +841,20 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
         if name != "*":
             body = f"({_NAME}).matches({_cel(glob_to_re2(name))}) && ({body})"
             if any(r.startswith("CREATE") for e in rule.enforced for r in e["requests"]):
-                rule.notes.append("an object created with generateName has no name at "
-                                  "admission, so a name-specific create rule does not match it")
+                rule.notes.append("the API server fills in generateName before admission, so this "
+                                  "policy matches the generated name (checked on Kubernetes "
+                                  "1.36.1); the client hook does not know that name")
         if rule.namespaces:
             ns = " || ".join(f"variables.ns.matches({_cel(glob_to_re2(n))})"
                              for n in rule.namespaces)
             # a cluster-scoped request has namespace '', which `*` would match
             body = f"variables.ns != '' && ({ns}) && ({body})"
+            if any(e["kind"] == "*" and r.startswith("UPDATE")
+                   for e in rule.enforced for r in e["requests"]):
+                # seen on kind: request.namespace of a Namespace object is its own name
+                rule.over.append("*: admission sees a Namespace object as inside itself, so a "
+                                 "change to the Namespace a rule is scoped to (its labels or "
+                                 "annotations) is denied too; the client does not match it")
         match.append(f"({body})")
     if cascade:
         match.append(cascade)

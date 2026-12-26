@@ -86,6 +86,11 @@ behaviour.
   is too, and the report says that a CustomResourceDefinition with another plural is not matched.
   **A cluster-scoped kind among them (`runtimeclass`, `csidriver`, ...) now counts as one on the
   client too: a rule scoped to a namespace never covers it, so the client no longer asks.**
+- Two sentences of the Kubernetes coverage report were wrong on a real cluster (1.36.1). It said that an
+  object created with `generateName` has no name at admission: the API server fills the name in
+  first, and a name-specific rule matches it. And it did not say that a rule on every kind scoped to
+  a namespace also denies a change to that Namespace object, whose namespace admission takes to be
+  its own name. Only the report changes.
 - `coverage.md` starts with how to read a record: what "not enforced" means for the request, that the
   listed forms of a question are not exact strings, and that a dry run is not asked about. The
   record of a rule on `apply` no longer says that `kubectl scale` is not matched when another action

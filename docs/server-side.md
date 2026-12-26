@@ -234,7 +234,7 @@ CD, Flux) in `trusted`.
 | Rule | At admission | Coverage |
 |---|---|---|
 | `delete` | DELETE; for pods also the eviction a `kubectl drain` sends. The name comes from `request.name`, else the object's — a `delete --all` is admitted per item with an empty `request.name` | exact |
-| `create`, `run` | CREATE (an object created with `generateName` has no name yet, so a name-specific rule does not match it) | exact |
+| `create`, `run` | CREATE (of an object created with `generateName`, admission sees the generated name, checked on Kubernetes 1.36.1; the client does not know it) | exact |
 | `apply` | CREATE or UPDATE of the object (not its subresources) | over-enforced: admission sees the request, not the verb, so every create and update of the kind by an agent is denied (`create`, `set image`, `label`, `annotate`); `kubectl scale` updates the `scale` subresource and is not matched |
 | `update`, `patch`, `edit`, `replace` | UPDATE — all the same request at the API | over-enforced: `label`, `annotate`, `scale`, `set image`, `set resources`, `set env` and `rollout restart` are UPDATEs too, so they are denied as well; the client matches only the verb named |
 | `scale` | the `scale` subresource, or an UPDATE that changes `spec.replicas` | exact |
