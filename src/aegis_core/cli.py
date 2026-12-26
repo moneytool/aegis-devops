@@ -287,6 +287,17 @@ def _add_agents_option(subparser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_allow_excluded_option(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--allow-excluded",
+        action="append",
+        metavar="ID",
+        help="compile although this rule is refused (unauthorized, forged, ...) and so missing "
+        "from the output; repeatable. Without it --out writes nothing when a refused rule may be "
+        "one the previous output has",
+    )
+
+
 def _add_common_options(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument(
         "--config-dir",
@@ -551,6 +562,7 @@ def _build_parser() -> argparse.ArgumentParser:
     out_group.add_argument("--out", metavar="DIR", help="write the output here")
     out_group.add_argument("--check", metavar="DIR",
                            help="exit 1 if DIR differs from a fresh compile (drift check)")
+    _add_allow_excluded_option(aws_parser)
     aws_parser.add_argument("--partition", default="aws", choices=("aws", "aws-cn", "aws-us-gov"))
     aws_parser.add_argument("--escalate", default="deny", choices=("deny", "omit"),
                             help="ESCALATE rules: 'deny' (default; clouds cannot ask) or "
@@ -572,6 +584,7 @@ def _build_parser() -> argparse.ArgumentParser:
     kube_out.add_argument("--out", metavar="DIR", help="write the output here")
     kube_out.add_argument("--check", metavar="DIR",
                           help="exit 1 if DIR differs from a fresh compile (drift check)")
+    _add_allow_excluded_option(kube_parser)
     kube_parser.add_argument("--escalate", default="deny", choices=("deny", "omit"),
                              help="ESCALATE rules: 'deny' (default; admission cannot ask) or "
                              "'omit' (left client-only, reported as not enforced)")
@@ -1848,9 +1861,56 @@ def _compile_inputs(args: argparse.Namespace):
     return store, snap, model, env_map, path
 
 
+def _report_lost_rules(args: argparse.Namespace, snap) -> None:
+    """Says which rules this compile leaves out, and refuses to write when a rule that was
+    refused may be one the previous output enforces.
+
+    The snapshot is built from the current files alone, so an edit that is refused
+    (unauthorized, forged, ...) takes the accepted version of its rule with it, and a deleted rule
+    leaves nothing at all. What was accepted before is known only from the output of the
+    previous compile, in the same directory. A refused rule that output does not have, with
+    every rule it does have still there, is an addition: leaving it out weakens nothing. A
+    deletion is reported and not refused, since the signed policy does not say who made it."""
+    from aegis_core.compile import previous_rules
+
+    out = args.out or args.check
+    voting = {c.id for c in snap.constraints}
+    allowed = set(args.allow_excluded or ())
+    # a rejected copy of a rule that still votes leaves the rule in place
+    refused = [e for e in snap.excluded if e["id"] not in voting]
+    previous = previous_rules(out)
+    before, was_excluded = previous or ({}, set())
+    gone = sorted(set(before) - voting - {e["id"] for e in refused})
+    for rule_id in gone:
+        print(f"aegis: removed: rule {rule_id} is in the previous output in {out} "
+              f"({before[rule_id]}) and not in the policy any more; if nobody meant to delete it, "
+              "restore it before you apply this output")
+    for e in refused:
+        print(f"aegis: excluded: rule {e['id']} ({e['reason']}) is not compiled")
+    # one the previous output excluded already is not what became of a rule it has
+    open_ = [e for e in refused if e["id"] not in allowed
+             and (e["id"] in before or e["id"] not in was_excluded)]
+    if args.check or not open_:
+        if previous is None and args.out:
+            print(f"aegis: no previous output in {out} to compare with: a rule deleted since an "
+                  "earlier compile cannot be reported")
+        return
+    if previous is not None and not gone and not any(e["id"] in before for e in open_):
+        return
+    names = ", ".join(f"{e['id']} ({e['reason']})" for e in open_)
+    why = (f"there is no previous output in {out} to show that they are new" if previous is None
+           else "the previous output has rules that this one would lose: " + ", ".join(
+               sorted({*gone, *(e["id"] for e in open_ if e["id"] in before)})))
+    raise DataError(
+        f"compile: refusing to write a policy that may be weaker. Excluded: {names}; {why}. "
+        "Nothing was written. Restore or fix the rules in the signed policy, or pass "
+        "--allow-excluded ID for each excluded rule to compile without it")
+
+
 def _write_or_check(args: argparse.Namespace, result, snap) -> int | None:
     from aegis_core.compile import check_outputs, write_outputs
 
+    _report_lost_rules(args, snap)
     if args.check:
         drift = check_outputs(args.check, result.files)
         for line in drift:
@@ -1895,7 +1955,7 @@ def _run_compile_kubernetes(args: argparse.Namespace) -> int:
 
 def _run_compile_aws(args: argparse.Namespace) -> int:
     """``aegis compile aws``: SCPs, coverage and manifest for one account."""
-    from aegis_core.compile import CompileError, check_outputs, write_outputs
+    from aegis_core.compile import CompileError
     from aegis_core.compile.aws import AwsTarget, compile_aws
 
     store, snap, authority_map, load = _build_snapshot(args)
@@ -1916,15 +1976,9 @@ def _run_compile_aws(args: argparse.Namespace) -> int:
         result = compile_aws(snap, model, target, identity_sha256=_sha256_file(path))
     except CompileError as exc:
         raise DataError(f"compile: {exc}") from None
-    if args.check:
-        drift = check_outputs(args.check, result.files)
-        for line in drift:
-            print(f"drift: {line}")
-        if not drift:
-            print(f"aegis: {args.check} matches the current policy "
-                  f"(snapshot {snap.digest[:16]})")
-        return 1 if drift else 0
-    write_outputs(args.out, result.files)
+    checked = _write_or_check(args, result, snap)
+    if checked is not None:
+        return checked
     summary = ", ".join(f"{k}={v}" for k, v in result.coverage["summary"].items())
     print(f"aegis: wrote {len(result.policies)} SCP(s) for account {args.account} to "
           f"{args.out} (snapshot {snap.digest[:16]}; {summary})")

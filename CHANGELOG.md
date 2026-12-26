@@ -95,6 +95,18 @@ behaviour.
   permissions are now in the map (and `sqs:PurgeQueue`, which the client reads as a queue delete).
   No acceptance run has covered them yet, so rules that use one are reported `unverified` and name
   it. **SCPs with S3 rules grow, and deny more.**
+- `aegis compile` wrote a weaker policy without a word when an edit to an accepted rule was refused
+  (unauthorized, forged, tampered, ...): the snapshot is built from the current files, so the rule was
+  gone from the output, and the exit code was 0. With `--out`, it now compares with the output already
+  in the directory. If a refused rule was in it, or a rule of it is missing while another is newly
+  refused, the command names the rules, writes nothing and exits 65. With no previous output to
+  compare with, any refused rule does the same. `--allow-excluded ID` (repeatable) compiles without
+  that rule. A refused addition is still left out, and is now named in the command's output.
+  **A pipeline that compiles into an empty directory now fails while the policy has a refused rule.**
+- `aegis compile` says when a rule of the previous output is no longer in the policy (`removed: rule
+  ...`), with `--out` and with `--check`. A deletion left no trace before. With `--out` the exit code
+  stays 0, since the signed policy does not say who deleted the rule; `--check` against the committed
+  output exits 1, as it did.
 - An AWS rule is no longer `exact` when the client matches an aws operation on it whose permission the
   SCP does not deny: it is `partial` and names the operations. A `delete` rule on `s3/bucket/*` is one:
   AWS authorizes `delete-bucket-cors`, `delete-bucket-tagging` and similar with the permission to put

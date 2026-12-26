@@ -33,6 +33,31 @@ policies) alongside Aegis.
    cloud write credentials: you review the output and apply it with your own infrastructure as
    code.
 
+### When a rule is refused or deleted
+
+The snapshot is built from the current policy files, not from their history. So when somebody edits an
+accepted rule and the edit is refused (an unauthorized author, a source that does not back it), the
+accepted version is gone too. The only record of what was accepted before is the output of the
+previous compile, so `aegis compile --out DIR` compares with what is in `DIR`:
+
+| In the policy now | What `--out` does |
+|---|---|
+| a refused rule that the previous output has | names it, writes nothing, exits 65. The previous output stays as it was |
+| a newly refused rule, while a rule of the previous output is missing (an edit that also changes the id) | the same |
+| a refused rule, and no previous output in `DIR` | the same: nothing shows that the rule is new |
+| a refused rule that the previous output does not have, and nothing missing | names it and compiles without it: a refused addition weakens nothing |
+| a rule of the previous output is missing, and nothing is newly refused | prints `removed: rule ID`, compiles without it, exits 0 |
+
+To go on, restore or fix the rule in the signed policy, or pass `--allow-excluded ID` to accept that
+the output will not have it. `coverage.json` lists every refused rule under `excluded`.
+
+Limits. **A deletion is reported, not refused**: the signed policy does not say who deleted a
+rule, so an authorized deletion and any other look the same. The comparison needs the previous output,
+so compile into the directory that holds it (the committed one), not into an empty one, and run
+`--check` against the committed output in CI: it exits 1 on any difference and names the removed
+rules. An accepted edit that weakens a rule is not reported here. Review policy changes where they
+are made, with a gate that compares the old and the new version of a rule.
+
 ## AWS: Service Control Policies
 
 ```bash

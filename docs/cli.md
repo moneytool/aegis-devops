@@ -252,6 +252,12 @@ on drift. It refuses `--insecure` and unsigned policy like `aegis snapshot`, and
 ValidatingAdmissionPolicies (`policies.yaml`, for `kubectl apply -f`) scoped to the same
 agents, with the same coverage report, manifest and `--check DIR`; `--escalate deny|omit`.
 
+Both name the rules the output lost: `excluded: rule ID (reason)` for one that was refused, and
+`removed: rule ID` for one that the previous output in `DIR` has and the policy no longer does. With
+`--out` they exit 65 and write nothing when a refused rule may be one that was accepted before.
+`--allow-excluded ID` (repeatable) compiles without it. See
+[When a rule is refused or deleted](server-side.md#when-a-rule-is-refused-or-deleted).
+
 ### Identity audit
 
 `aegis audit-identity aws` checks `agents.yaml` against the IAM roles and users that actually
