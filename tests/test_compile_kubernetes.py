@@ -804,3 +804,18 @@ def test_a_verb_the_rules_other_verbs_deny_is_not_called_unenforced(
 def test_a_verb_they_do_not_deny_stays_unenforced(tmp_path, pattern, verbs, text):
     _, missing, r = _said(_compile(tmp_path, _rule("r", pattern, verbs)), "r")
     assert any(text in t for t in missing) and r["status"] == "partial"
+
+
+def test_the_report_says_how_to_read_a_record(tmp_path):
+    md = _compile(tmp_path, _rule("r", "deployment/*", ["patch"])).files["coverage.md"]
+    assert md.index("## How to read a record") < md.index("## Rules")
+    assert "the server accepts it unless RBAC" in md and "not exact strings" in md
+
+
+@pytest.mark.parametrize("verbs, matched", [
+    (["apply"], False), (["apply", "delete"], False), (["apply", "edit"], True),
+    (["apply", "scale"], True)])
+def test_apply_says_that_scale_is_not_matched_only_when_it_is_not(tmp_path, verbs, matched):
+    over = _cov(_compile(tmp_path, _rule("r", "deployment/*", verbs)), "r")["over_enforced"]
+    said = next(t for t in over if t.startswith("deployment apply:"))
+    assert ("which this rule does not match" in said) is not matched

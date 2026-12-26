@@ -34,6 +34,7 @@ from aegis_core.compile.unresolved import (
     coverage_lines,
     kubernetes_unresolved,
     no_policy_lines,
+    reading_lines,
 )
 from aegis_core.identity import IdentityModel
 from aegis_core.store import ANY_ACTION, Constraint, VerifiedSnapshot, scope_value_matches
@@ -746,6 +747,10 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
                 f"({', '.join(hidden)}); RBAC is the control for them")
         compiled: list[tuple[str, Clause]] = []
         without: list[tuple[str, str | None]] = []
+        # whether another verb of the rule covers the scale subresource, so that `apply` does
+        # not say that nothing does
+        scales = any(cl.operation == "UPDATE" and cl.subresource in ("*", "scale")
+                     for verb in verbs for cl in clauses_for(verb, kind, flags)[0])
         for verb in verbs:
             clauses, why = clauses_for(verb, kind, flags)
             if not clauses:
@@ -791,8 +796,8 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
                 rule.over.append(f"{kind} apply: admission sees the CREATE or UPDATE an apply "
                                  f"sends, not the client verb, so every create and update of a "
                                  f"{kind} by an agent is denied (create, set image, label, "
-                                 "annotate); kubectl scale updates the scale subresource, "
-                                 "which this rule does not match")
+                                 "annotate)" + ("" if scales else "; kubectl scale updates the "
+                                 "scale subresource, which this rule does not match"))
             elif verb in _UPDATE_VERBS:
                 rule.over.append(f"{kind} {verb}: label, annotate, scale, set image and rollout "
                                  "restart are all UPDATEs at admission, so an agent's "
@@ -1009,6 +1014,7 @@ def _coverage_md(cov: dict[str, Any]) -> str:
     lines += ["| status | rules |", "|---|---|"]
     lines += [f"| {k} | {v} |" for k, v in cov["summary"].items()]
     lines += no_policy_lines(cov["rules"])
+    lines += reading_lines("RBAC", "`-n work`, `--server-side`, `--force`")
     lines += ["", "## Rules", ""]
     for r in cov["rules"]:
         if r["status"] == "not-applicable":

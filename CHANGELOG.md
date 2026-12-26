@@ -86,6 +86,11 @@ behaviour.
   is too, and the report says that a CustomResourceDefinition with another plural is not matched.
   **A cluster-scoped kind among them (`runtimeclass`, `csidriver`, ...) now counts as one on the
   client too: a rule scoped to a namespace never covers it, so the client no longer asks.**
+- `coverage.md` starts with how to read a record: what "not enforced" means for the request, that the
+  listed forms of a question are not exact strings, and that a dry run is not asked about. The
+  record of a rule on `apply` no longer says that `kubectl scale` is not matched when another action
+  of the rule covers it. Only text changes; `--check` reports the coverage files as different until
+  the output is compiled again.
 - The Kubernetes coverage report called an action not enforced when the rule's other actions deny every
   request it sends: `set-env` beside `patch`, or `scale` and `set-image` beside `edit` in a rule on
   every kind. The action is now in `enforced`, with the actions that deny it in a new `through`
