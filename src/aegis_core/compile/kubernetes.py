@@ -170,7 +170,8 @@ _OTHER_GROUPS = {"event": "events.k8s.io"}
 
 # Kind -> the kinds whose deletion also removes objects of it: a controller of the control plane,
 # which no policy restricts, deletes them when the other object is gone. Only what Kubernetes
-# itself does; any object can be given an owner (see NOT_ENFORCED_BY_THIS_LAYER).
+# itself does, one step at a time (_owners follows them); any object can be given an
+# owner (see NOT_ENFORCED_BY_THIS_LAYER).
 _GOES_WITH: dict[str, tuple[str, ...]] = {
     "pod": ("deployment", "replicaset", "statefulset", "daemonset", "job", "cronjob",
             "replicationcontroller", "node"),
@@ -188,6 +189,20 @@ _GOES_WITH: dict[str, tuple[str, ...]] = {
     "lease": ("node",),
     "resourceslice": ("node",),
 }
+
+
+def _owners(kind: str) -> list[str]:
+    """Every kind whose deletion can end in the deletion of a ``kind``, through others too: a
+    Deployment's pods take their ephemeral claims along, and a claim its volume."""
+    found: list[str] = []
+    todo = list(_GOES_WITH.get(kind, ()))
+    while todo:
+        owner = todo.pop(0)
+        if owner not in found:
+            found.append(owner)
+            todo += _GOES_WITH.get(owner, ())
+    return found
+
 
 # Updates: every client spelling of "change this object" is an UPDATE at the API.
 _UPDATE_VERBS = frozenset({"update", "patch", "edit", "replace"})
@@ -250,9 +265,10 @@ DRY_RUN = (
 NOT_COVERED = (
     "- **not covered**: another request that also removes what the rule protects. The policy "
     "denies a deletion of the object itself, by name or in a collection, and does not look at "
-    "this other request. The client hook does not refuse it under this rule either. Another rule "
-    "may cover it. A rule is `exact` only when no such request is known; the end of this file "
-    "has what no record lists.")
+    "this other request. The client hook does not refuse it under this rule either (but for a rule "
+    "on every kind in a namespace it does when the command gives that namespace with a needless "
+    "-n). Another rule may cover it. A rule is `exact` only when no such request is known; the end "
+    "of this file has what no record lists.")
 
 
 def _cel(value: str) -> str:
@@ -743,15 +759,17 @@ def _uncovered_deletions(rule: _Rule, name: str, cascade: bool) -> None:
         if f"DELETE {resource}" not in listed:
             listed.append(f"DELETE {resource}")
 
-    inside = [e for e in entries if known[e["kind"]][1]]
+    # a volume is in no namespace, but the claim it goes with is in one
+    inside = [e for e in entries if known[e["kind"]][1]
+              or any(REGISTRY[k][2] for k in _owners(e["kind"]))]
     if inside and not cascade and not looks_at("namespace"):
         kinds = ", ".join(dict.fromkeys(
             "object" if e["kind"] == "*" else e["kind"] for e in inside))
         where = " or ".join(f"namespace/{n}" for n in rule.namespaces or ["*"])
         rule.not_covered.append(
-            f"{kinds}: DELETE namespaces. Deleting a namespace removes everything in it, and "
-            "neither this policy nor the client hook refuses that under this rule. A `delete` "
-            f"rule on {where} without a namespace scope does")
+            f"{kinds}: DELETE namespaces. Deleting a namespace removes everything in it and what "
+            "goes with that, and neither this policy nor the client hook refuses that under this "
+            f"rule. A `delete` rule on {where} without a namespace scope does")
         for e in inside:
             add(e, "namespaces")
     for e in entries:
@@ -761,10 +779,10 @@ def _uncovered_deletions(rule: _Rule, name: str, cascade: bool) -> None:
             by = ("customresourcedefinition",
                   *dict.fromkeys(k for owners in _GOES_WITH.values() for k in owners))
             text = ("a CustomResourceDefinition takes every object of its kind along, and "
-                    "Kubernetes deletes what belongs to one of the others")
+                    "Kubernetes deletes what goes with one of the others")
         elif kind in REGISTRY:
-            by = _GOES_WITH.get(kind, ())
-            text = f"Kubernetes deletes a {kind} that belongs to one of these"
+            by = tuple(_owners(kind))
+            text = f"Kubernetes deletes a {kind} that goes with one of these"
         else:
             by = ("customresourcedefinition",)
             text = "a CustomResourceDefinition takes every object of its kind along"

@@ -72,7 +72,7 @@ def test_rules_on_some_kinds_or_names_say_that_deleting_the_namespace_passes(
 
 def test_only_a_deletion_rule_on_a_namespaced_kind_speaks_of_the_namespace(tmp_path):
     for pattern, actions in (("deployment/*", ["patch"]), ("node/*", ["delete"]),
-                             ("clusterrole/*", ["delete"])):
+                             ("csinode/*", ["patch"]), ("clusterrole/*", ["delete"])):
         cov = _cov(_compile(tmp_path, _rule("r", pattern, actions)), "r")
         assert "not_covered" not in cov and not any("except" in e for e in cov["enforced"])
     assert cov["status"] == "exact"
@@ -105,6 +105,29 @@ def test_objects_that_go_with_another_deleted_object_are_reported(
     (e,) = [e for e in _deletes(cov) if not e.get("cascade")]
     assert set(gone_with) <= set(e["except"])
     assert all(any(g in t for t in cov["not_covered"]) for g in gone_with)
+
+
+@pytest.mark.parametrize("kind, owners", [
+    ("persistentvolume", {"namespaces", "persistentvolumeclaims", "statefulsets", "pods",
+                          "deployments", "nodes"}),
+    ("persistentvolumeclaim", {"namespaces", "statefulsets", "pods", "deployments", "cronjobs"}),
+    ("resourceclaim", {"namespaces", "pods", "deployments", "jobs"}),
+])
+def test_a_chain_of_deletions_is_followed(tmp_path, kind, owners):
+    cov = _cov(_compile(tmp_path, _rule("r", f"{kind}/*", ["delete"])), "r")
+    assert {f"DELETE {o}" for o in owners} <= set(cov["enforced"][0]["except"])
+
+
+@pytest.mark.parametrize("pattern, scope", [
+    ("pod/*", {}), ("persistentvolume/*", {}), ("secret/s", {"namespace": "prod"}),
+    ("widget/*", {}), ("*/web", {}), ("*/*", {"namespace": "prod"})])
+def test_the_client_lets_through_what_the_record_says_it_does(tmp_path, pattern, scope):
+    rule = _rule("r", pattern, ["delete"], scope=scope)
+    cov = _cov(_compile(tmp_path, rule), "r")
+    for request in {r for e in cov["enforced"] for r in e.get("except", [])}:
+        resource = request.split()[1]
+        inside = resource not in ("namespaces", "nodes", "customresourcedefinitions")
+        assert _verdict(rule, f"delete {resource} other{' -n prod' * inside}") == "ALLOW", request
 
 
 def test_a_cascade_the_rule_itself_denies_is_not_reported(tmp_path):

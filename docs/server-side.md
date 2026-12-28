@@ -323,12 +323,13 @@ rule is `partial`:
 {"status": "partial",
  "enforced": [{"kind": "secret", "action": "delete", "requests": ["DELETE secrets"],
                "except": ["DELETE namespaces", "DELETE serviceaccounts"]}],
- "not_covered": ["secret: DELETE namespaces. Deleting a namespace removes everything in it, ...",
+ "not_covered": ["secret: DELETE namespaces. Deleting a namespace removes everything in it and what goes with that, ...",
                  "secret: DELETE serviceaccounts. ..."]}
 ```
 
 Listed are the namespace, the owners that Kubernetes itself deletes with (a Deployment's pods, a
-claim's volume, a ServiceAccount's token Secrets) and, for custom kinds, the
+claim's volume, a ServiceAccount's token Secrets), step after step (a namespace takes its claims,
+and a claim its volume, so a rule on volumes lists the namespace), and, for custom kinds, the
 CustomResourceDefinition. Both layers let these requests through, so `client_parity` does not show
 them. The list is per rule: another rule may deny the request.
 
