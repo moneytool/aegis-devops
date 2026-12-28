@@ -162,6 +162,16 @@ def test_cli_audit_from_a_saved_inventory(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "PROBLEM serviceaccount/agents:coder can: impersonate-users" in out
     assert "control plane, always exempt: 2" in out
+    assert "GitOps objects NOT CHECKED" in out and "GitOps check: Found:" in out
+    inv.write_text(json.dumps({
+        **INVENTORY, "gitops_kinds": ["applications.argoproj.io"],
+        "gitops_roles": [{"kind": "ClusterRole", "namespace": "", "name": "edit", "rules": [
+            {"apiGroups": ["argoproj.io"], "resources": ["*"], "verbs": ["create"]}]}]}))
+    assert main([*argv, "--pretty"]) == 1
+    out = capsys.readouterr().out
+    assert ("PROBLEM serviceaccount/agents:narrow can write objects that tell a GitOps "
+            "controller what to apply") in out
+    assert "create Argo CD Application in staging" in out and "NOT CHECKED" not in out
 
 
 @pytest.mark.parametrize("check", [c[0] for c in ESCAPE_CHECKS])
@@ -215,7 +225,7 @@ def test_probes_cover_updates_names_and_namespaces(tmp_path):
             "impersonate serviceaccounts/argocd-application-controller -n argocd") in probes
 
 
-def _collect(monkeypatch, tmp_path, grants):
+def _collect(monkeypatch, tmp_path, grants, more=None):
     """collect_inventory against a fake cluster: one agent ServiceAccount,
     granted exactly the can-i argument strings in ``grants``."""
     objects = {
@@ -227,8 +237,11 @@ def _collect(monkeypatch, tmp_path, grants):
              "subjects": [{"kind": "Group", "name": "aegis:break-glass"}]}]},
         "rolebindings": {"items": []},
         "pods": {"items": []},
+        "customresourcedefinitions": "",
     }
-    monkeypatch.setattr(ak, "_kubectl", lambda ctx, *a: json.dumps(objects[a[1]]))
+    objects.update(more or {})
+    monkeypatch.setattr(ak, "_kubectl", lambda ctx, *a: objects[a[1]] if isinstance(
+        objects[a[1]], str) else json.dumps(objects[a[1]]))
 
     def fake_can_i(ctx, args):
         asked = " ".join(args[:args.index("--as")])
@@ -263,3 +276,98 @@ def test_update_only_named_and_cross_namespace_grants_are_found(monkeypatch, tmp
 def test_collector_with_no_grants_is_clean(monkeypatch, tmp_path):
     r = _collect(monkeypatch, tmp_path, set())
     assert r.findings == [] and "serviceaccount/agents:coder" in _ids(r.would_restrict)
+
+
+# --- GitOps objects ---------------------------------------------------------------------------
+
+CODER = {"kind": "ServiceAccount", "name": "coder", "namespace": "agents"}
+CRDS = "".join(f"customresourcedefinition.apiextensions.k8s.io/{k}\n"
+               for k in (*ak.GITOPS_KINDS, "widgets.example.com"))
+
+
+def _role(name, rules, namespace=None):
+    meta = {"name": name, **({"namespace": namespace} if namespace else {})}
+    return {"metadata": meta, "rules": rules}
+
+
+def _rbac(rules, *, role_ns=None, subject=CODER, crds=CRDS):
+    """One role with ``rules`` bound to ``subject``: a Role in ``role_ns``, or a ClusterRole."""
+    role = _role("r", rules, role_ns)
+    ref = {"kind": "Role" if role_ns else "ClusterRole", "name": "r"}
+    binding = {"metadata": role["metadata"], "roleRef": ref, "subjects": [subject]}
+    none = {"items": []}
+    one, bound = {"items": [role]}, {"items": [binding]}
+    # another namespace has a role of the same name with nothing in it
+    return {"customresourcedefinitions": crds,
+            "clusterroles": none if role_ns else one,
+            "roles": {"items": [role, _role("r", [], "other")]} if role_ns else none,
+            "clusterrolebindings": none if role_ns else bound,
+            "rolebindings": bound if role_ns else none}
+
+
+def _gitops(result):
+    return [f for f in result.findings if f["kind"] == ak.GITOPS_CHECK]
+
+
+@pytest.mark.parametrize("crd", list(ak.GITOPS_KINDS))
+@pytest.mark.parametrize("verb", ["create", "update", "patch", "delete", "*"])
+def test_a_right_to_write_a_gitops_object_is_a_problem(monkeypatch, tmp_path, crd, verb):
+    resource, _, group = crd.partition(".")
+    r = _collect(monkeypatch, tmp_path, set(), _rbac(
+        [{"apiGroups": [group], "resources": [resource], "verbs": [verb]}], role_ns="delivery"))
+    (f,) = _gitops(r)
+    assert f["identity"] == "serviceaccount/agents:coder" and r.problems
+    assert f"{ak.GITOPS_KINDS[crd]} in delivery" in f["detail"]
+    assert "with its own identity" in f["why"]
+
+
+@pytest.mark.parametrize("rules, said", [
+    ([{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}], "in every namespace"),
+    ([{"apiGroups": ["argoproj.io"], "resources": ["applications"], "verbs": ["get", "patch"],
+       "resourceNames": ["web"]}], "patch Argo CD Application named web in every namespace"),
+])
+def test_wildcard_and_named_grants_are_found(monkeypatch, tmp_path, rules, said):
+    (f,) = _gitops(_collect(monkeypatch, tmp_path, set(), _rbac(rules)))
+    assert said in f["detail"]
+
+
+@pytest.mark.parametrize("subject", [
+    {"kind": "Group", "name": "system:serviceaccounts:agents"},
+    {"kind": "Group", "name": "system:authenticated"},
+    {"kind": "User", "name": "system:serviceaccount:agents:coder"}])
+def test_a_grant_through_a_group_or_the_user_name_is_found(monkeypatch, tmp_path, subject):
+    r = _collect(monkeypatch, tmp_path, set(), _rbac(
+        [{"apiGroups": ["argoproj.io"], "resources": ["applications"], "verbs": ["create"]}],
+        subject=subject))
+    assert "serviceaccount/agents:coder" in {f["identity"] for f in _gitops(r)}
+
+
+@pytest.mark.parametrize("rules, crds", [
+    ([{"apiGroups": ["argoproj.io"], "resources": ["applications"], "verbs": ["get", "list"]}],
+     CRDS),
+    ([{"apiGroups": ["example.com"], "resources": ["applications"], "verbs": ["*"]}], CRDS),
+    ([{"apiGroups": ["argoproj.io"], "resources": ["workflows"], "verbs": ["*"]}], CRDS),
+    ([{"nonResourceURLs": ["*"], "verbs": ["*"]}], CRDS),
+    # a create cannot be granted by name
+    ([{"apiGroups": ["argoproj.io"], "resources": ["applications"], "verbs": ["create"],
+       "resourceNames": ["web"]}], CRDS),
+    # no such kind in the cluster
+    ([{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}], ""),
+])
+def test_other_rights_are_no_gitops_finding(monkeypatch, tmp_path, rules, crds):
+    r = _collect(monkeypatch, tmp_path, set(), _rbac(rules, crds=crds))
+    assert _gitops(r) == [] and r.gitops["checked"]
+    assert r.gitops["kinds"] == (list(ak.GITOPS_KINDS) if crds else [])
+
+
+def test_a_trusted_controller_is_no_gitops_finding(monkeypatch, tmp_path):
+    subject = {"kind": "ServiceAccount", "name": "argocd-application-controller",
+               "namespace": "argocd"}
+    r = _collect(monkeypatch, tmp_path, set(), _rbac(
+        [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}], subject=subject))
+    assert _gitops(r) == []
+
+
+def test_an_older_inventory_is_not_reported_as_checked(tmp_path):
+    r = audit(INVENTORY, _model(tmp_path))
+    assert r.gitops["checked"] is False and "Not found" in r.gitops["limits"]

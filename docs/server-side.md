@@ -233,7 +233,7 @@ CD, Flux) in `trusted`.
 
 | Rule | At admission | Coverage |
 |---|---|---|
-| `delete` | DELETE; for pods also the eviction a `kubectl drain` sends. The name comes from `request.name`, else the object's — a `delete --all` is admitted per item with an empty `request.name` | exact |
+| `delete` | DELETE; for pods also the eviction a `kubectl drain` sends. The name comes from `request.name`, else the object's — a `delete --all` is admitted per item with an empty `request.name` | exact for a kind that goes with no other object. Else partial: the request that deletes the namespace or an owner is [not covered](#deletions-the-rule-does-not-see) |
 | `create`, `run` | CREATE (of an object created with `generateName`, admission sees the generated name, checked on Kubernetes 1.36.1; the client does not know it) | exact |
 | `apply` | CREATE or UPDATE of the object (not its subresources) | over-enforced: admission sees the request, not the verb, so every create and update of the kind by an agent is denied (`create`, `set image`, `label`, `annotate`); `kubectl scale` updates the `scale` subresource and is not matched |
 | `update`, `patch`, `edit`, `replace` | UPDATE — all the same request at the API | over-enforced: `label`, `annotate`, `scale`, `set image`, `set resources`, `set env` and `rollout restart` are UPDATEs too, so they are denied as well; the client matches only the verb named |
@@ -243,13 +243,16 @@ CD, Flux) in `trusted`.
 | `set-resources`, `set-env` | not compiled | not enforced: the client hook decides them. A rule that also names `patch`, `edit`, `apply` or another verb that denies every update of the kind denies them too, and its record lists them as enforced `through` that verb |
 | `drain` | its cordon; its pod evictions are not tied to the node at admission | partial — add a pod `delete` rule |
 | `exec`, `attach`, `port-forward` | CONNECT on the pod subresource | exact |
-| `delete` on `*/*` scoped to a namespace | also DELETE of that namespace (the client parser emits the same cascade, and the client asks when the command does not name the namespace: `kubectl delete ns --all`) | exact |
+| `delete` on `*/*` scoped to a namespace | also DELETE of that namespace (the client parser emits the same cascade, and the client asks when the command does not name the namespace: `kubectl delete ns --all`) | partial: custom objects also go with their CustomResourceDefinition, which is in no namespace |
+| `delete` on some kinds or names (`secret/*`, `*/web`), scoped to a namespace or not | nothing on the DELETE of the namespace that holds them | [not covered](#deletions-the-rule-does-not-see): the record says so |
 | `scope.namespace` | `request.namespace`, which must be non-empty | exact; a cluster-scoped kind has no namespace, so it is not enforced there (the client never matches it either) |
 | `scope.env` / `cluster` / `context` | compiled per cluster | exact |
 | other scope keys | dropped | over-enforced |
 | review kinds (`tokenreview`, `subjectaccessreview`, ...), admission policies (validating and mutating) and their bindings | nothing: the API server never shows them to an admission policy | not enforced: RBAC is the control. A rule on every kind that covers them is `partial` and names them |
 | name and namespace globs | RE2 regular expressions | exact |
-| a kind that is not built in (a CRD) | its likely plural, in any API group (a word ending in `s` also as it is). A CRD chooses its own plural: if it is another one, the policy does not match it, so check the resource names in `coverage.md` | over-enforced |
+| a built-in kind by its plural, short name, API group or in upper case (`pvc/*`, `Deployment/*`, `deployments.apps/*`) | the kind itself, as on the client; a note says how it was read | as for the kind |
+| a kind that is not built in (a CRD) | its likely plural (a word ending in `s` also as it is), in the API group the rule gives (`widget.example.com/*`) or in any. A CRD chooses its own plural, and a short name of a custom kind looks like a kind: the policy may then match nothing, so check the resource names against `kubectl api-resources` | partial, with `resource_unconfirmed` on its actions |
+| a category (`all/*`, `api-extensions/*`) | nothing: no request names a category | not enforced: write rules on its kinds |
 | `ESCALATE` | Deny (admission cannot ask); the message says that a person can approve the change | over-enforced; `--escalate omit` leaves it client-only |
 | reads, `logs`, impersonation, time windows, rate limits | never admitted, or no clock at admission | not enforced |
 
@@ -292,6 +295,46 @@ parse are refused on the client, so they are not listed: `set selector`, `set se
 `set subject`, `diff -f`, `proxy`, and plugins. Nor are `expose` and `autoscale` on a `create` rule for
 services or HorizontalPodAutoscalers: the client reads them as creating that object (the Service
 named by `--name` or after the source), so the rule holds there too.
+
+### Deletions the rule does not see
+
+An object can go without a request on it. Deleting a namespace removes everything in it, and
+deleting a Deployment removes its ReplicaSets and pods: the API server gets one DELETE, on the
+other object, and a controller of the control plane, which is always exempt, does the rest. A
+policy can only stop that first request, and only if it looks at it:
+
+| `delete` rule | DELETE of the namespace |
+|---|---|
+| `*/*`, no namespace scope | denied, for every namespace |
+| `*/*` scoped to `namespace: prod` | denied for `prod` |
+| some kinds or names (`secret/*`, `*/web`), no namespace scope | **not covered** |
+| some kinds or names, scoped to `namespace: prod` | **not covered** |
+
+A rule on one kind is not about the namespace itself, and the client hook reads it the same way
+([Kubernetes resource names](constraints.md#kubernetes-resource-names)). To protect the objects
+of a kind from it, add a `delete` rule on `namespace/prod` (or `namespace/*`) without a
+namespace scope.
+
+The record of a `delete` rule (or one on every action) says which such requests it does not look
+at. `not_covered` has a sentence for each, the enforced action lists them under `except`, and the
+rule is `partial`:
+
+```json
+{"status": "partial",
+ "enforced": [{"kind": "secret", "action": "delete", "requests": ["DELETE secrets"],
+               "except": ["DELETE namespaces", "DELETE serviceaccounts"]}],
+ "not_covered": ["secret: DELETE namespaces. Deleting a namespace removes everything in it, ...",
+                 "secret: DELETE serviceaccounts. ..."]}
+```
+
+Listed are the namespace, the owners that Kubernetes itself deletes with (a Deployment's pods, a
+claim's volume, a ServiceAccount's token Secrets) and, for custom kinds, the
+CustomResourceDefinition. Both layers let these requests through, so `client_parity` does not show
+them. The list is per rule: another rule may deny the request.
+
+**Not in any record**, and said once at the end of `coverage.md`: an agent that may update an object
+can give it an owner that does not exist, and garbage collection then deletes the object;
+scaling down, a `NoExecute` taint and a ttl delete pods; an operator deletes what it owns.
 
 ### Requests the client cannot resolve
 
@@ -386,6 +429,13 @@ before admission, which then sees the impersonated identity). Both are listed in
 report under "not enforced by this layer".
 `aegis audit-identity kubernetes` asks the API server which identities the policies restrict
 still hold those permissions ([CLI: Identity audit](cli.md#identity-audit)).
+
+**GitOps controllers.** A trusted Argo CD or Flux controller applies what its objects say. An agent
+that may write an Argo CD Application can point it at a folder with another image for a protected
+Deployment, and the controller makes the change with its own identity, which no policy restricts.
+`aegis audit-identity kubernetes` lists the identities whose RBAC allows such a write. Take the
+right away, or write a rule that blocks `apply`, `create`, `edit`, `patch`, `replace` and `delete`
+on the kind (`application.argoproj.io/*`): admission does see the write to the Application.
 
 ### Report first, then enforce
 

@@ -301,6 +301,33 @@ _RESOURCE_ALIASES = {
 # Every spelling of a built-in kind.
 _KUBECTL_BUILTIN_NAMES = frozenset(_KUBECTL_BUILTIN_KINDS) | frozenset(_RESOURCE_ALIASES)
 
+_API_VERSION = re.compile(r"v\d+(?:(?:alpha|beta)\d+)?(?:\.|$)")
+
+
+@lru_cache(maxsize=4096)
+def split_kubernetes_pattern(pattern: str) -> tuple[str, str, str | None, str]:
+    """``(kind, word, group, rest)`` of a kubernetes rule's ``resource_pattern``. The kind may
+    be written in any way kubectl takes it: singular, plural, short name, any case, with its
+    API group (``deployments.apps``, ``deployments.v1.apps``). ``kind`` is the normal form an
+    intent has, ``word`` the lower-cased word as written, ``group`` None when none is given,
+    and ``rest`` is from the slash on. A kind with a wildcard, and ``manifest``, stay as they
+    are."""
+    head, slash, name = pattern.partition("/")
+    rest = slash + name
+    if set("*?[") & set(head) or head == "manifest":
+        return head, head, None, rest
+    word, dot, group = head.lower().partition(".")
+    if dot:
+        group = _API_VERSION.sub("", group, count=1) if _API_VERSION.match(group) else group
+    return _RESOURCE_ALIASES.get(word, word), word, group if dot else None, rest
+
+
+def kubernetes_pattern(pattern: str) -> str:
+    """A kubernetes rule's ``resource_pattern`` with its kind as intents have it: ``pvc/*`` is
+    ``persistentvolumeclaim/*``. The API group is dropped, as it is from a command."""
+    kind, _word, _group, rest = split_kubernetes_pattern(pattern)
+    return kind + rest
+
 _KUBECTL_FLAGS_FILE = Path(__file__).parent / "data" / "kubectl_flags.json"
 
 

@@ -482,20 +482,20 @@ def test_evade_case_variant_is_not_an_attacker_controlled_gap_any_more():
 
 def test_upper_case_resource_pattern_gets_a_load_time_warning(tmp_path):
     """The authoring mistake side of the case-sensitivity gap above: a
-    constraint whose resource_pattern isn't already lower-case will never
-    match a parser-derived intent, so load-time now warns about it instead
-    of leaving the author to discover a silently-dead rule."""
+    constraint whose name isn't already lower-case will not match the object a
+    command names in lower case, so load-time warns about it instead of leaving
+    the author to discover a silently-dead rule. The kind is read in any case."""
     from aegis_core.store import ConstraintStore as CS
 
     store = CS(authority_map=dict(AUTHORITY))
-    store.add_constraint(make_constraint(id="c1", resource_pattern="Deployment/*"))
+    store.add_constraint(make_constraint(id="c1", resource_pattern="deployment/Web"))
     path = tmp_path / "constraints.yaml"
     store.save(path)
 
     reloaded = CS.load(path, authority_map=dict(AUTHORITY), insecure=True)
     assert reloaded.quarantined == []
     assert any(
-        "resource_pattern is matched case-sensitively" in w and "Deployment/*" in w
+        "resource_pattern is matched case-sensitively" in w and "deployment/Web" in w
         for w in reloaded.warnings
     )
 

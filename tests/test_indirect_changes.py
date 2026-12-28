@@ -1,0 +1,196 @@
+"""Changes that reach a protected object without a request on it, and rules that spell a kind
+another way: what the compiled policy denies, what the client decides, and what the report says."""
+
+import datetime as dt
+import json
+
+import pytest
+from test_compile_kubernetes import _compile, _cov, _expr, _policy, _rule
+
+from aegis_core.interceptor import AegisInterceptor
+from aegis_core.ledger import DecisionLedger
+from aegis_core.parser import _KUBECTL_BUILTIN_KINDS, from_kubectl_multi
+from aegis_core.store import ConstraintStore, validate_constraint_dict
+
+NOW = dt.datetime(2026, 12, 28, 12, tzinfo=dt.UTC)
+
+
+def _verdict(rule, command):
+    store = ConstraintStore(authority_map={"admin": {"deletion"}})
+    store.add_constraint(rule)
+    interceptor = AegisInterceptor(store)
+    verdicts = [interceptor.intercept(i, now=NOW).verdict
+                for i in from_kubectl_multi(["kubectl", *command.split()])]
+    return next((v for v in ("BLOCK", "ESCALATE") if v in verdicts), "ALLOW")
+
+
+def _deletes(cov):
+    return [e for e in cov["enforced"] if e["action"] in ("delete", "*")]
+
+
+# --- deletion of a namespace ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("pattern, actions, scope", [
+    ("*/*", ["delete"], {}), ("*", ["delete"], {}), ("*/*", ["*"], {}),
+    ("namespace/*", ["delete"], {}), ("n*/*", ["delete"], {}),
+    ("*/*", ["delete"], {"namespace": "prod"}),
+    ("*/*", ["*"], {"namespace": ["prod", "pay-*"]}),
+])
+def test_rules_that_deny_the_deletion_of_the_namespace(tmp_path, pattern, actions, scope):
+    r = _compile(tmp_path, _rule("r", pattern, actions, scope=scope))
+    cov = _cov(r, "r")
+    resources = {x["resources"][0]
+                 for x in _policy(r, "r")["spec"]["matchConstraints"]["resourceRules"]
+                 if "DELETE" in x["operations"]}
+    assert resources & {"*", "namespaces"}
+    if scope:
+        assert 'request.resource.resource == "namespaces"' in _expr(r, "r")
+    assert not [t for t in cov.get("not_covered", []) if "DELETE namespaces" in t]
+    assert not any("DELETE namespaces" in e.get("except", []) for e in cov["enforced"])
+
+
+@pytest.mark.parametrize("pattern", ["secret/*", "persistentvolumeclaim/data", "deployment/web",
+                                     "pod/*", "pvc/*", "*/web", "widget/*"])
+@pytest.mark.parametrize("scope", [{}, {"namespace": "prod"}])
+@pytest.mark.parametrize("actions", [["delete"], ["*"]])
+def test_rules_on_some_kinds_or_names_say_that_deleting_the_namespace_passes(
+        tmp_path, pattern, scope, actions):
+    """Both layers let it through, so no difference between them shows it."""
+    rule = _rule("r", pattern, actions, scope=scope)
+    r = _compile(tmp_path, rule)
+    cov = _cov(r, "r")
+    assert '"namespaces"' not in _expr(r, "r")
+    (line,) = [t for t in cov["not_covered"] if "DELETE namespaces" in t]
+    assert ("namespace/prod" if scope else "namespace/*") in line
+    assert _deletes(cov) and all("DELETE namespaces" in e["except"] for e in _deletes(cov))
+    assert cov["status"] == "partial"
+    assert f"- not covered: {line}" in r.files["coverage.md"]
+    assert "except when the object goes with DELETE namespaces" in r.files["coverage.md"]
+    assert _verdict(rule, "delete namespace prod") == "ALLOW"
+
+
+def test_only_a_deletion_rule_on_a_namespaced_kind_speaks_of_the_namespace(tmp_path):
+    for pattern, actions in (("deployment/*", ["patch"]), ("node/*", ["delete"]),
+                             ("clusterrole/*", ["delete"])):
+        cov = _cov(_compile(tmp_path, _rule("r", pattern, actions)), "r")
+        assert "not_covered" not in cov and not any("except" in e for e in cov["enforced"])
+    assert cov["status"] == "exact"
+
+
+def test_the_general_sentence_matches_the_three_sorts_of_rule(tmp_path):
+    layer = _compile(tmp_path).coverage["not_enforced_by_this_layer"]
+    (said,) = [t for t in layer if "emptying a namespace" in t]
+    assert "compiled from namespace-scoped delete rules" not in said
+    assert "every kind and name" in said and "with or without a namespace scope" in said
+
+
+# --- other cascades -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("pattern, scope, gone_with", [
+    ("pod/*", {}, ["DELETE deployments", "DELETE statefulsets", "DELETE jobs", "DELETE nodes"]),
+    ("replicaset/*", {}, ["DELETE deployments"]),
+    ("job/*", {}, ["DELETE cronjobs"]),
+    ("persistentvolume/*", {}, ["DELETE persistentvolumeclaims"]),
+    ("secret/*", {}, ["DELETE serviceaccounts"]),
+    ("widget/*", {}, ["DELETE customresourcedefinitions"]),
+    ("*/*", {"namespace": "prod"}, ["DELETE customresourcedefinitions"]),
+])
+def test_objects_that_go_with_another_deleted_object_are_reported(
+        tmp_path, pattern, scope, gone_with):
+    cov = _cov(_compile(tmp_path, _rule("r", pattern, ["delete"], scope=scope)), "r")
+    assert cov["status"] == "partial"
+    (e,) = [e for e in _deletes(cov) if not e.get("cascade")]
+    assert set(gone_with) <= set(e["except"])
+    assert all(any(g in t for t in cov["not_covered"]) for g in gone_with)
+
+
+def test_a_cascade_the_rule_itself_denies_is_not_reported(tmp_path):
+    cov = _cov(_compile(tmp_path, _rule("r", "persistentvolume*/*", ["delete"])), "r")
+    pv = next(e for e in cov["enforced"] if e["kind"] == "persistentvolume")
+    assert "DELETE persistentvolumeclaims" not in pv.get("except", [])
+    every = _cov(_compile(tmp_path, _rule("r", "*/*", ["delete"])), "r")
+    assert "not_covered" not in every
+    # another name of the claim's kind may still go
+    named = _cov(_compile(tmp_path, _rule("r", "persistentvolume*/data", ["delete"])), "r")
+    pv = next(e for e in named["enforced"] if e["kind"] == "persistentvolume")
+    assert "DELETE persistentvolumeclaims" in pv["except"]
+
+
+# --- other spellings of a kind ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind, spelling", [
+    (kind, s) for kind, spellings in sorted(_KUBECTL_BUILTIN_KINDS.items())
+    for s in (*spellings, kind.capitalize())])
+def test_every_spelling_of_a_built_in_kind_is_the_kind(tmp_path, kind, spelling):
+    rule = _rule("r", f"{spelling}/x", ["delete", "patch"])
+    plain = _rule("r", f"{kind}/x", ["delete", "patch"])
+    got, want = _compile(tmp_path, rule), _compile(tmp_path, plain)
+    a, b = _cov(got, "r"), _cov(want, "r")
+    note = f"{spelling + '/x'!r} is read as {kind + '/x'!r}"
+    assert any(note in t for t in a.pop("notes"))
+    b.pop("notes", None)
+    assert a == b
+    if "policy" in b:
+        assert _policy(got, "r")["spec"] == _policy(want, "r")["spec"]
+    assert _verdict(rule, f"delete {kind} x") == "BLOCK"
+    assert _verdict(rule, f"delete {kind} y") == "ALLOW"
+
+
+@pytest.mark.parametrize("pattern, group, resource", [
+    ("deployments.apps/*", "apps", "deployments"),
+    ("deploy.v1.apps/*", "apps", "deployments"),
+    ("Pods.v1./*", "", "pods"),
+    ("ing.networking.k8s.io/*", "networking.k8s.io", "ingresses"),
+    ("widget.example.com/*", "example.com", "widgets"),
+    ("widgets.v1beta1.example.com/*", "example.com", "widgets"),
+    ("service.serving.knative.dev/*", "serving.knative.dev", "services"),
+])
+def test_a_kind_with_its_group_is_compiled_in_that_group_only(tmp_path, pattern, group, resource):
+    r = _compile(tmp_path, _rule("r", pattern, ["delete"]))
+    rules = _policy(r, "r")["spec"]["matchConstraints"]["resourceRules"]
+    direct = [x for x in rules if x["operations"] == ["DELETE"]]
+    assert {x["apiGroups"][0] for x in direct} == {group}
+    assert resource in {x["resources"][0] for x in direct}
+    kind = pattern.partition("/")[0]
+    assert _verdict(_rule("r", pattern, ["delete"]), f"delete {kind} x") == "BLOCK"
+
+
+def test_the_plural_of_a_custom_kind_is_said_to_be_unconfirmed(tmp_path):
+    """A short name of a custom kind cannot be told from a kind."""
+    r = _compile(tmp_path, _rule("r", "wdg/*", ["delete"]))
+    cov = _cov(r, "r")
+    assert cov["status"] == "partial"
+    assert any("short name" in t and "kubectl api-resources" in t for t in cov["not_enforced"])
+    assert all(e["resource_unconfirmed"] for e in cov["enforced"])
+    assert "resource name not confirmed" in r.files["coverage.md"]
+
+
+@pytest.mark.parametrize("category", ["all", "api-extensions"])
+def test_a_category_is_not_a_kind(tmp_path, category):
+    r = _compile(tmp_path, _rule("r", f"{category}/*", ["delete"]))
+    cov = _cov(r, "r")
+    assert cov["status"] == "not-enforced" and "category" in cov["not_enforced"][0]
+    assert "policy" not in cov
+
+
+def test_a_rate_limit_counts_under_a_short_name():
+    rule = _rule("r", "po/*", ["delete"], rate_limit={"max": 1, "per": "1h"})
+    store = ConstraintStore(authority_map={"admin": {"deletion"}})
+    store.add_constraint(rule)
+    interceptor = AegisInterceptor(store, ledger=DecisionLedger())
+    intents = from_kubectl_multi(["kubectl", "delete", "pod", "x"])
+    assert interceptor.intercept(intents[0], now=NOW).verdict == "ALLOW"
+    assert interceptor.intercept(intents[0], now=NOW).verdict == "BLOCK"
+
+
+def test_an_upper_case_name_is_warned_about_and_an_upper_case_kind_is_read():
+    from aegis_core.store import _constraint_to_dict
+
+    for pattern, warned in (("Deployment/*", False), ("deployment/Web", True)):
+        warnings = []
+        entry = json.loads(json.dumps(_constraint_to_dict(_rule("r", pattern, ["delete"]))))
+        assert validate_constraint_dict(entry, warnings=warnings) is None
+        assert bool(warnings) is warned

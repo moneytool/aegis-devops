@@ -107,7 +107,7 @@ import yaml
 from aegis_core.gitsource import GIT_PREFIX, SourceNotChecked, SourceRejected
 from aegis_core.gitsource import REASON_MESSAGES as GIT_REASON_MESSAGES
 from aegis_core.intent import InfrastructureIntent, canonical_key
-from aegis_core.parser import _KUBECTL_BUILTIN_NAMES, normalize_typed
+from aegis_core.parser import _KUBECTL_BUILTIN_NAMES, kubernetes_pattern, normalize_typed
 from aegis_core.provenance import (
     CachingSourceFetcher,
     SourceFetcher,
@@ -437,15 +437,16 @@ def validate_constraint_dict(
     if data.get("scope") is not None and not isinstance(data["scope"], dict):
         return "scope must be a mapping"
     resource_pattern = data["resource_pattern"]
-    if resource_pattern != resource_pattern.lower() and warnings is not None:
+    # the kind of a kubernetes rule is read in any case (kubernetes_pattern); its name is not
+    compared = (kubernetes_pattern(resource_pattern) if data["provider"] == "kubernetes"
+                else resource_pattern)
+    if compared != compared.lower() and warnings is not None:
         # REVIEW-4 extras / adversarial 'evade-case-variant': the parser
         # normalises a kubectl resource *kind* to lower-case (parser.py
-        # `_split_resource_token`), so an intent built via the CLI never
-        # carries an upper-case kind. But `resource_matches` uses a
-        # case-sensitive fnmatch, so a constraint author who writes
-        # `resource_pattern: "Deployment/*"` writes a rule that then never
-        # fires against any CLI-derived intent (which is always
-        # lower-case) -- a self-inflicted authoring mistake, not an
+        # `_split_resource_token`), and `resource_matches` reads the kind of a
+        # kubernetes rule the same way, but names are compared with a
+        # case-sensitive fnmatch, so `deployment/Web` never fires against
+        # `deployment/web` -- a self-inflicted authoring mistake, not an
         # attacker-controlled evasion, but worth a load-time nudge.
         warnings.append(f"resource_pattern is matched case-sensitively: {resource_pattern!r}")
     reason = _validate_time_window(data.get("time_window"), default_tz, tzdata_available)
@@ -730,13 +731,19 @@ def _time_window_matches(
 def resource_matches(pattern: str, intent: InfrastructureIntent) -> bool:
     """``fnmatch`` of ``pattern`` against every alias of the intent's
     resource (:meth:`InfrastructureIntent.resource_aliases`), so
-    ``aws_db_instance.*`` matches ``module.app.aws_db_instance.main``."""
+    ``aws_db_instance.*`` matches ``module.app.aws_db_instance.main``. The kind of a
+    kubernetes pattern may be a plural, a short name or group-qualified
+    (:func:`aegis_core.parser.kubernetes_pattern`); the pattern as written still counts, for
+    an intent that was not made by the parser."""
     if intent.provider == "azure" or (intent.provider == "github"
                                       and intent.resource.startswith("repo/")):
         # Azure resource names and GitHub owner/repo are compared without case
         return any(fnmatch.fnmatchcase(alias.casefold(), pattern.casefold())
                    for alias in intent.resource_aliases())
-    return any(fnmatch.fnmatch(alias, pattern) for alias in intent.resource_aliases())
+    patterns = {pattern}
+    if intent.provider == "kubernetes":
+        patterns.add(kubernetes_pattern(pattern))
+    return any(fnmatch.fnmatch(alias, p) for alias in intent.resource_aliases() for p in patterns)
 
 
 def _pattern_may_start_with(pattern: str, prefix: str) -> bool:
@@ -877,6 +884,8 @@ def _may_be_unresolved_target(pattern: str, intent: InfrastructureIntent) -> boo
     """Whether a rule on ``pattern`` that does not match ``intent`` may still be about
     what it reaches when the tool runs."""
     target = intent.params.get("resolved_at_runtime")
+    if intent.provider == "kubernetes":
+        pattern = kubernetes_pattern(pattern)
     return ((isinstance(target, dict) and _may_be_runtime_target(pattern, target))
             or _may_be_possible_resource(pattern, intent))
 

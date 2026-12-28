@@ -321,8 +321,9 @@ def _read(argv: tuple[str, ...],
 def _raw_path(kind: str) -> str:
     from aegis_core.compile.kubernetes import REGISTRY, plural_names  # local: a cycle
 
+    word, _dot, given = kind.partition(".")  # a kind given with its API group
     group, resource, namespaced, _flags = REGISTRY.get(
-        kind, ("example.com", plural_names(kind)[0], True, frozenset()))
+        kind, (given or "example.com", plural_names(word)[0], True, frozenset()))
     root = f"/apis/{group}/v1" if group else "/api/v1"
     return f"{root}{'/namespaces/ns' if namespaced else ''}/{resource}"
 
@@ -496,7 +497,8 @@ def _kubernetes_record(
                 if rule_action not in (verb, ANY_ACTION) or verb not in _KUBECTL_CUSTOM_KIND_VERBS:
                     continue
                 for attempt in _kubectl_tries(f"{verb} KIND NAME{rest}", c.scope, given):
-                    tried = _fill(attempt, plural_names(rule_kind)[0], "", name)
+                    tried = _fill(attempt, plural_names(rule_kind.partition(".")[0])[0], "",
+                                  name)
                     if (TARGET, verb) in _client_notes(c, tried):
                         record.add(TARGET, {rule_action}, [
                             f"kubectl {verb} with another name of {rule_kind} (its plural or "

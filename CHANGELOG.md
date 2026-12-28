@@ -35,8 +35,36 @@ behaviour.
   run (`--dry-run=server`, `dryRun=All`, `aws ec2 --dry-run`) is denied where the real request is,
   while the client allows every dry run. The report did not mention it.
 
+- `aegis audit-identity kubernetes` finds identities the policies restrict that RBAC lets write the
+  objects of a GitOps controller: Argo CD Applications, ApplicationSets and AppProjects, Flux
+  Kustomizations, HelmReleases and sources. The controller applies them with its own, usually trusted,
+  identity, so an agent could change a protected object through it, and the audit said nothing. The finding
+  is `steer-gitops-controller`. **The command now exits 1 on a cluster where only this is found.**
+  A new `gitops` field has the kinds found in the cluster, whether they were checked (not with an
+  inventory saved by an earlier version) and what the check cannot find. The collector also reads
+  CustomResourceDefinitions, roles and cluster roles.
+
 ### Fixed
 
+- A Kubernetes rule that names a built-in kind by its short name, plural, API group or in upper case
+  (`pvc/*`, `secrets/*`, `deployments.apps/*`, `Deployment/*`) protected nothing. The client never
+  matched it, and the compiled policy named a resource that does not exist (`pvcs`) while the report
+  called the rule `over-enforced`. The kind is now read as in a command, on both layers, in rate
+  limits and in plan constraints, and a note in the report says how. **Such rules now block or ask.**
+  A kind with an API group is compiled in that group only. The load warning about upper case is now
+  about the name only.
+- The Kubernetes coverage report called `delete` enforced without saying that deleting the namespace
+  removes the same objects and is not denied. Only a `delete` rule on `*/*`, scoped to the namespace or
+  not, or on the Namespace denies that; the general sentence in the report said it of every
+  namespace-scoped rule. The record of a rule on some kinds or names now has a `not_covered` sentence
+  and an `except` list on the action, for the namespace and for the other deletions Kubernetes makes
+  when an object goes (a Deployment's pods, a claim's volume, a ServiceAccount's token Secrets, the
+  objects of a CustomResourceDefinition). **Such a rule is now `partial`, not `exact` or
+  `over-enforced`.** What is denied does not change.
+- The Kubernetes coverage report called a rule on a custom kind `over-enforced` although the resource
+  name is a guess. It is now `partial`, its actions have `resource_unconfirmed`, and the doubt
+  about the plural is under `not_enforced`. A rule on a category (`all/*`), which compiled to a policy on `alls`, is
+  now `not-enforced`.
 - The client allowed a deletion of namespaces the command does not name under a rule that covers it.
   With `delete` on `*/*` scoped to `namespace: prod`, `kubectl delete ns prod` was blocked, but
   `kubectl delete ns --all`, `-l`, `--field-selector`, `delete --raw /api/v1/namespaces` and
