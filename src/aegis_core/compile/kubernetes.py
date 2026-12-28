@@ -183,8 +183,12 @@ _GOES_WITH: dict[str, tuple[str, ...]] = {
     "persistentvolumeclaim": ("statefulset", "pod"),
     "resourceclaim": ("pod",),
     "endpoints": ("service",),
-    "endpointslice": ("service",),
+    "endpointslice": ("service", "endpoints"),
+    "ipaddress": ("service",),  # its cluster IP
     "secret": ("serviceaccount",),  # its token Secrets
+    "podcertificaterequest": ("pod",),
+    "volumeattachment": ("pod",),  # detached when the last pod is gone
+    "apiservice": ("customresourcedefinition",),
     "csinode": ("node",),
     "lease": ("node",),
     "resourceslice": ("node",),
@@ -776,8 +780,8 @@ def _uncovered_deletions(rule: _Rule, name: str, cascade: bool) -> None:
         kind = e["kind"]
         if kind == "*":
             # an owner with a covered name is denied, unless it is outside the namespace
-            by = ("customresourcedefinition",
-                  *dict.fromkeys(k for owners in _GOES_WITH.values() for k in owners))
+            by = tuple(dict.fromkeys(("customresourcedefinition", *(
+                k for owners in _GOES_WITH.values() for k in owners))))
             text = ("a CustomResourceDefinition takes every object of its kind along, and "
                     "Kubernetes deletes what goes with one of the others")
         elif kind in REGISTRY:

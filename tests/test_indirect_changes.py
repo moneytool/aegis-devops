@@ -112,6 +112,11 @@ def test_objects_that_go_with_another_deleted_object_are_reported(
                           "deployments", "nodes"}),
     ("persistentvolumeclaim", {"namespaces", "statefulsets", "pods", "deployments", "cronjobs"}),
     ("resourceclaim", {"namespaces", "pods", "deployments", "jobs"}),
+    ("ipaddress", {"namespaces", "services"}),
+    ("endpointslice", {"namespaces", "services", "endpoints"}),
+    ("volumeattachment", {"namespaces", "pods", "nodes"}),
+    ("podcertificaterequest", {"namespaces", "pods"}),
+    ("apiservice", {"customresourcedefinitions"}),
 ])
 def test_a_chain_of_deletions_is_followed(tmp_path, kind, owners):
     cov = _cov(_compile(tmp_path, _rule("r", f"{kind}/*", ["delete"])), "r")
@@ -137,6 +142,8 @@ def test_a_cascade_the_rule_itself_denies_is_not_reported(tmp_path):
     scoped = _cov(_compile(tmp_path, _rule("r", "*/*", ["delete"], scope={"namespace": "a"})), "r")
     assert scoped["enforced"][0]["except"] == [  # the owners in the namespace are denied
         "DELETE customresourcedefinitions", "DELETE nodes"]
+    assert scoped["not_covered"][0].startswith(
+        "object: DELETE customresourcedefinitions, DELETE nodes. A Custom")
     every = _cov(_compile(tmp_path, _rule("r", "*/*", ["delete"])), "r")
     assert "not_covered" not in every
     # another name of the claim's kind may still go
