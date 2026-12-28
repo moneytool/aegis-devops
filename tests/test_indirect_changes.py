@@ -193,6 +193,31 @@ def test_a_kind_with_its_group_is_compiled_in_that_group_only(tmp_path, pattern,
     assert _verdict(_rule("r", pattern, ["delete"]), f"delete {kind} x") == "BLOCK"
 
 
+@pytest.mark.parametrize("command, verdict", [
+    ("delete ksvc web", "ESCALATE"),  # may be its short name: no table here says
+    ("delete ksvc other", "ALLOW"),
+    ("delete service.serving.knative.dev web", "BLOCK"),
+    ("delete deployment web", "ALLOW"),
+])
+def test_a_built_in_name_in_another_group_is_a_custom_kind(tmp_path, command, verdict):
+    rule = _rule("r", "service.serving.knative.dev/web", ["delete"])
+    assert _verdict(rule, command) == verdict
+    asks = _cov(_compile(tmp_path, rule), "r")["client_unresolved"]
+    assert any("another name of service.serving.knative.dev" in f for e in asks for f in e["forms"])
+    # the core kind has no other name than the ones known here
+    for pattern in ("service/web", "services.v1./web", "deployments.apps/web"):
+        assert _verdict(_rule("r", pattern, ["delete"]), "delete ksvc web") == "ALLOW"
+
+
+def test_the_general_sentence_asks_for_every_way_to_write_a_gitops_object(tmp_path):
+    layer = _compile(tmp_path).coverage["not_enforced_by_this_layer"]
+    (said,) = [t for t in layer if "GitOps controller" in t]
+    assert "a rule on those kinds denies it" not in said and "apply, create, edit" in said
+    # and a rule on deletions alone does not look at a create
+    r = _compile(tmp_path, _rule("r", "application.argoproj.io/*", ["delete"]))
+    assert "CREATE" not in _expr(r, "r")
+
+
 def test_the_plural_of_a_custom_kind_is_said_to_be_unconfirmed(tmp_path):
     """A short name of a custom kind cannot be told from a kind."""
     r = _compile(tmp_path, _rule("r", "wdg/*", ["delete"]))

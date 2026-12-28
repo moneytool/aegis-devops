@@ -22,7 +22,7 @@ import fnmatch
 import hashlib
 import json
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any
 
 import yaml
@@ -168,6 +168,12 @@ def plural_names(kind: str) -> list[str]:
 # The API groups that serve a built-in kind beside the one in REGISTRY.
 _OTHER_GROUPS = {"event": "events.k8s.io"}
 
+
+def builtin_group(kind: str, group: str) -> bool:
+    """Whether the API server serves the built-in ``kind`` in ``group``."""
+    return kind in REGISTRY and group in (REGISTRY[kind][0], _OTHER_GROUPS.get(kind))
+
+
 # Kind -> the kinds whose deletion also removes objects of it: a controller of the control plane,
 # which no policy restricts, deletes them when the other object is gone. Only what Kubernetes
 # itself does, one step at a time (_owners follows them); any object can be given an
@@ -251,7 +257,8 @@ NOT_ENFORCED_BY_THIS_LAYER = (
     "A controller applies what an object tells it to, with its own identity. An agent that may "
     "write the objects of a GitOps controller (Argo CD Applications, Flux Kustomizations and "
     "HelmReleases, their sources) can change a protected object through it. aegis audit-identity "
-    "kubernetes lists the identities whose RBAC allows that; a rule on those kinds denies it.",
+    "kubernetes lists the identities whose RBAC allows that. A rule denies such a write only if it "
+    "covers the kind and the way it is written (apply, create, edit, patch, replace, delete).",
     "exec into a pod that runs as another ServiceAccount: CONNECT carries no pod spec.",
     "Reads (get, logs) are never admitted.",
 )
@@ -687,7 +694,7 @@ class _Rule:
 
         kind = _CLIENT_CREATES.get(verb)
         return (kind is not None and "create" in self.c.actions
-                and fnmatch.fnmatch(f"{kind}/x", self.c.resource_pattern))
+                and fnmatch.fnmatch(f"{kind}/x", kubernetes_pattern(self.c.resource_pattern)))
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"id": self.c.id, "effect": self.c.effect, "status": self.status}
@@ -725,7 +732,7 @@ def _kinds_for(pattern: str) -> tuple[list[tuple[str, str, bool, frozenset[str],
             f"({', '.join(h[0] for h in hits) or 'none'}); others are client-side only"), name
     if kind_glob in REGISTRY:
         g, r, ns, f = REGISTRY[kind_glob]
-        if given in (None, g, _OTHER_GROUPS.get(kind_glob, g)):
+        if given is None or builtin_group(kind_glob, given):
             return [(kind_glob, given or g, r, ns, f)], None, None, name
     if given is None:
         given, label = "*", kind_glob
@@ -845,8 +852,6 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
     as_read = kubernetes_pattern(c.resource_pattern)
     if as_read != c.resource_pattern:
         rule.notes.append(f"{c.resource_pattern!r} is read as {as_read!r}")
-    pattern = c.resource_pattern
-    c = rule.c = replace(c, resource_pattern=as_read)  # what intents are matched with
     _scope(rule, target)
     if rule.reason:
         rule.status = "not-applicable"
@@ -877,7 +882,7 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
             f"({', '.join(_KUBECTL_CATEGORIES[category])})")
         return rule
 
-    kinds, over, missing, name = _kinds_for(pattern)
+    kinds, over, missing, name = _kinds_for(c.resource_pattern)
     rule.kinds = kinds
     if over:
         rule.over.append(over)

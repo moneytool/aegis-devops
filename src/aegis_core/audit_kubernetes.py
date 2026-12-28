@@ -65,8 +65,9 @@ GITOPS_KINDS: dict[str, str] = {
 }
 GITOPS_CHECK = "steer-gitops-controller"
 _GITOPS_VERBS = ("create", "update", "patch", "delete", "deletecollection")
-_GITOPS_DETAIL = ("can write objects that tell a GitOps controller what to apply, and so change "
-                  "or delete a protected object through that controller")
+_GITOPS_DETAIL = ("can write objects that tell a GitOps controller what to apply; if such a "
+                  "controller runs and may change a protected object, this identity can change or "
+                  "delete it through the controller")
 _GITOPS_WHY = ("admission sees the write to this object, not the agent behind what the controller "
                "then does with its own identity, which the policies do not restrict when it is "
                "trusted; remove the right, or block the writes with a rule on the kind")
@@ -74,10 +75,10 @@ GITOPS_LIMITS = (
     "Found: a right to write (create, update, patch, delete) the Argo CD and Flux kinds listed "
     "here, when their CustomResourceDefinition is installed, from the RBAC roles and bindings, "
     "by name and by namespace. "
-    "Not found: whether a compiled rule already denies the write, whether the controller watches "
-    "that namespace, may change a protected object or is trusted, rights from an authorizer other "
-    "than RBAC or from a group the inventory does not show for a user, a write to the git, OCI or "
-    "Helm repository a controller reads, to the ConfigMaps and Secrets that configure it or "
+    "Not found: whether a compiled rule already denies the write, whether a controller runs, "
+    "watches that namespace, may change a protected object or is trusted, rights from "
+    "an authorizer other than RBAC or from a group the inventory does not show for a user, a write to "
+    "the git, OCI or Helm repository a controller reads, to the ConfigMaps and Secrets that configure it or "
     "through its own API or UI, and other controllers that apply what an object says.")
 _ADM = "admissionregistration.k8s.io"
 _RBAC = "rbac.authorization.k8s.io"

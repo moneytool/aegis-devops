@@ -493,12 +493,14 @@ def _kubernetes_record(
             # `widgets` may be the plural or short name of any custom kind: tried as the
             # plural, on a name the rule matches
             name = _probe_names("", c.resource_pattern)[-1]
+            word = rule_kind.partition(".")[0]
+            # a built-in name in another API group: its own plural is read as the built-in kind
+            other = _PROBE if _is_builtin(word) else plural_names(word)[0]
             for verb, rest in _OTHER_NAME.items():
                 if rule_action not in (verb, ANY_ACTION) or verb not in _KUBECTL_CUSTOM_KIND_VERBS:
                     continue
                 for attempt in _kubectl_tries(f"{verb} KIND NAME{rest}", c.scope, given):
-                    tried = _fill(attempt, plural_names(rule_kind.partition(".")[0])[0], "",
-                                  name)
+                    tried = _fill(attempt, other, "", name)
                     if (TARGET, verb) in _client_notes(c, tried):
                         record.add(TARGET, {rule_action}, [
                             f"kubectl {verb} with another name of {rule_kind} (its plural or "

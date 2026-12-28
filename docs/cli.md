@@ -321,10 +321,10 @@ copy saved with `--save-inventory`):
 - **GitOps objects** (`steer-gitops-controller`, a problem): an identity the policies restrict that
   RBAC lets create, update, patch or delete an Argo CD Application, ApplicationSet or AppProject, or
   a Flux Kustomization, HelmRelease or source. The controller applies such an object with its own
-  identity, so the agent can change a protected object through it. Read from the roles and
+  identity, so if one runs and may change a protected object, the agent can do so through it. Read from the roles and
   bindings, by name and namespace, for the kinds whose CustomResourceDefinition is installed. The
   output has what the check can and cannot find (`gitops.limits`): it does not know whether a
-  compiled rule already denies the write, whether the controller is trusted or watches the
+  compiled rule already denies the write, whether a controller runs, is trusted or watches the
   namespace, and it does not see rights from an authorizer other than RBAC, writes to the
   repository, a controller's own API, or other controllers of this sort. With an inventory saved
   by an earlier version `gitops.checked` is false. The collector now also lists

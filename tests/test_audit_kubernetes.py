@@ -319,6 +319,8 @@ def test_a_right_to_write_a_gitops_object_is_a_problem(monkeypatch, tmp_path, cr
     assert f["identity"] == "serviceaccount/agents:coder" and r.problems
     assert f"{ak.GITOPS_KINDS[crd]} in delivery" in f["detail"]
     assert "with its own identity" in f["why"]
+    assert "if such a controller runs" in f["detail"]  # the audit does not look for one
+    assert "whether a controller runs" in r.gitops["limits"]
 
 
 @pytest.mark.parametrize("rules, said", [

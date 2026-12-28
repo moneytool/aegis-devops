@@ -107,7 +107,12 @@ import yaml
 from aegis_core.gitsource import GIT_PREFIX, SourceNotChecked, SourceRejected
 from aegis_core.gitsource import REASON_MESSAGES as GIT_REASON_MESSAGES
 from aegis_core.intent import InfrastructureIntent, canonical_key
-from aegis_core.parser import _KUBECTL_BUILTIN_NAMES, kubernetes_pattern, normalize_typed
+from aegis_core.parser import (
+    _KUBECTL_BUILTIN_NAMES,
+    kubernetes_pattern,
+    normalize_typed,
+    split_kubernetes_pattern,
+)
 from aegis_core.provenance import (
     CachingSourceFetcher,
     SourceFetcher,
@@ -884,9 +889,15 @@ def _may_be_unresolved_target(pattern: str, intent: InfrastructureIntent) -> boo
     """Whether a rule on ``pattern`` that does not match ``intent`` may still be about
     what it reaches when the tool runs."""
     target = intent.params.get("resolved_at_runtime")
+    patterns = [pattern]
     if intent.provider == "kubernetes":
-        pattern = kubernetes_pattern(pattern)
-    return ((isinstance(target, dict) and _may_be_runtime_target(pattern, target))
+        patterns = [kubernetes_pattern(pattern)]
+        if _names_another_group(pattern):
+            # `service.serving.knative.dev` is a custom kind, which a command may give by a
+            # short name; without its group it would count as the core Service, which may not
+            patterns.append(pattern)
+    return ((isinstance(target, dict) and any(_may_be_runtime_target(p, target)
+                                              for p in patterns))
             or _may_be_possible_resource(pattern, intent))
 
 
@@ -973,6 +984,15 @@ def _kind_is_cluster_scoped(resource: str) -> bool:
     kind = resource.partition("/")[0]
     entry = REGISTRY.get(kind)
     return entry is not None and entry[2] is False
+
+
+def _names_another_group(pattern: str) -> bool:
+    """Whether a kubernetes pattern gives the name of a built-in kind with the API group of
+    another one."""
+    from aegis_core.compile.kubernetes import builtin_group  # local: it imports this module
+
+    kind, _word, group, _rest = split_kubernetes_pattern(pattern)
+    return group is not None and kind in _KUBECTL_BUILTIN_NAMES and not builtin_group(kind, group)
 
 
 def namespace_unresolved(intent: InfrastructureIntent) -> bool:
