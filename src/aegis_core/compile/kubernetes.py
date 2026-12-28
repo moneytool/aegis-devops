@@ -241,12 +241,13 @@ NOT_ENFORCED_BY_THIS_LAYER = (
     "that starts one can be stopped. A namespace DELETE is denied by a delete rule on every kind "
     "and name (*/*; scoped to a namespace, it denies deleting that namespace) and by a rule on "
     "the Namespace object. A delete rule on some kinds or names, with or without a namespace "
-    "scope, does not deny it; its record says so under \"not covered\", with the other deletions "
-    "Kubernetes makes when an object the rule does not cover is deleted.",
+    "scope, does not deny it; its record says so under \"not covered\", with the other "
+    "deletions this compiler knows Kubernetes to make when another object is deleted.",
     "Objects also go, change or appear without a request on them in ways no record lists: an "
     "agent that may update an object can give it an owner that does not exist, and garbage "
     "collection then deletes it; scaling down a workload, a NoExecute taint, a ttl or a new pod "
-    "template replaces or deletes pods; an operator does the same for what it owns.",
+    "template replaces or deletes pods; an operator does the same for what it owns; "
+    "and Kubernetes may delete more with another object than this compiler knows.",
     "A controller applies what an object tells it to, with its own identity. An agent that may "
     "write the objects of a GitOps controller (Argo CD Applications, Flux Kustomizations and "
     "HelmReleases, their sources) can change a protected object through it. aegis audit-identity "
