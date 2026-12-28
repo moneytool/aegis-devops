@@ -39,6 +39,7 @@ from aegis_core.compile.unresolved import (
 from aegis_core.identity import IdentityModel
 from aegis_core.parser import (
     _KUBECTL_CATEGORIES,
+    is_manifest_pattern,
     kubernetes_pattern,
     split_kubernetes_pattern,
 )
@@ -869,7 +870,7 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
     if rule.not_enforced:
         rule.status = "not-enforced"
         return rule
-    if c.resource_pattern.startswith("manifest/"):
+    if is_manifest_pattern(c.resource_pattern, c.provider):
         rule.status = "not-enforced"
         rule.not_enforced.append("manifest files are a client-side notion; write rules on the "
                                  "kinds they contain")

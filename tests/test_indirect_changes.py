@@ -209,6 +209,23 @@ def test_a_built_in_name_in_another_group_is_a_custom_kind(tmp_path, command, ve
         assert _verdict(_rule("r", pattern, ["delete"]), "delete ksvc web") == "ALLOW"
 
 
+def test_a_manifest_rule_is_one_in_any_case(tmp_path):
+    want = _cov(_compile(tmp_path, _rule("r", "manifest/a.yaml", ["delete"])), "r")
+    r = _compile(tmp_path, _rule("r", "Manifest/a.yaml", ["delete"]))
+    got = _cov(r, "r")
+    assert got.pop("notes") == ["'Manifest/a.yaml' is read as 'manifest/a.yaml'"]
+    assert got == want and got["status"] == "not-enforced" and "policy" not in got
+    for pattern in ("manifest/a.yaml", "Manifest/a.yaml"):
+        rule = _rule("r", pattern, ["delete"])
+        assert _verdict(rule, "delete -f a.yaml") == "BLOCK"
+        assert _verdict(rule, "delete -f b.yaml") == "ALLOW"
+    # with an API group it is a custom kind of that name
+    custom = _compile(tmp_path, _rule("r", "manifest.example.com/a", ["delete"]))
+    assert _cov(custom, "r")["enforced"][0]["requests"] == ["DELETE manifests"]
+    rule = _rule("r", "manifest.example.com/a", ["delete"])
+    assert _verdict(rule, "delete -f b.yaml") == "ESCALATE"
+
+
 def test_the_general_sentence_asks_for_every_way_to_write_a_gitops_object(tmp_path):
     layer = _compile(tmp_path).coverage["not_enforced_by_this_layer"]
     (said,) = [t for t in layer if "GitOps controller" in t]

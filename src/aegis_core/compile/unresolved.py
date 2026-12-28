@@ -28,6 +28,7 @@ from functools import lru_cache
 from typing import Any
 
 from aegis_core.intent import InfrastructureIntent, canonical_key
+from aegis_core.parser import is_manifest_pattern
 from aegis_core.store import (
     _SCOPE_KEY_ALIASES,
     ANY_ACTION,
@@ -122,7 +123,7 @@ def _asks(c: Constraint, intent: InfrastructureIntent, given: set[str]) -> set[s
         return {f"{key}-unresolved" for key in unknown} or None
     notes = set()
     if (intent.params.get("manifest_not_inspected") is True
-            and not c.resource_pattern.startswith("manifest/")):
+            and not is_manifest_pattern(c.resource_pattern, c.provider)):
         notes.add(MANIFEST)
     if _may_be_unresolved_target(c.resource_pattern, intent):
         notes.add(TARGET)

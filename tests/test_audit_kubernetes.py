@@ -169,8 +169,8 @@ def test_cli_audit_from_a_saved_inventory(tmp_path, monkeypatch, capsys):
             {"apiGroups": ["argoproj.io"], "resources": ["*"], "verbs": ["create"]}]}]}))
     assert main([*argv, "--pretty"]) == 1
     out = capsys.readouterr().out
-    assert ("PROBLEM serviceaccount/agents:narrow can write objects that tell a GitOps "
-            "controller what to apply") in out
+    assert ("PROBLEM serviceaccount/agents:narrow has the RBAC right to write objects that "
+            "tell a GitOps controller what to apply") in out
     assert "create Argo CD Application in staging" in out and "NOT CHECKED" not in out
 
 
@@ -319,7 +319,9 @@ def test_a_right_to_write_a_gitops_object_is_a_problem(monkeypatch, tmp_path, cr
     assert f["identity"] == "serviceaccount/agents:coder" and r.problems
     assert f"{ak.GITOPS_KINDS[crd]} in delivery" in f["detail"]
     assert "with its own identity" in f["why"]
-    assert "if such a controller runs" in f["detail"]  # the audit does not look for one
+    # the audit looks neither for a rule that denies the write nor for a running controller
+    assert "possible route" in f["detail"] and "if no policy denies the write" in f["detail"]
+    assert "can change" not in f["detail"]
     assert "whether a controller runs" in r.gitops["limits"]
 
 

@@ -109,6 +109,7 @@ from aegis_core.gitsource import REASON_MESSAGES as GIT_REASON_MESSAGES
 from aegis_core.intent import InfrastructureIntent, canonical_key
 from aegis_core.parser import (
     _KUBECTL_BUILTIN_NAMES,
+    is_manifest_pattern,
     kubernetes_pattern,
     normalize_typed,
     split_kubernetes_pattern,
@@ -907,7 +908,7 @@ def _may_be_about_target(pattern: str, intent: InfrastructureIntent) -> bool:
     if resource_matches(pattern, intent):
         return True
     if intent.params.get("manifest_not_inspected") is True:
-        return not pattern.startswith("manifest/")
+        return not is_manifest_pattern(pattern, intent.provider)
     return _may_be_unresolved_target(pattern, intent)
 
 
@@ -1614,7 +1615,7 @@ class ConstraintStore:
         return [
             c
             for c in self._candidates(intent)
-            if not c.resource_pattern.startswith("manifest/")
+            if not is_manifest_pattern(c.resource_pattern, c.provider)
             and not resource_matches(c.resource_pattern, intent)
             and self._applies_apart_from_resource(c, intent, now)
         ]

@@ -328,6 +328,17 @@ def kubernetes_pattern(pattern: str) -> str:
     kind, _word, _group, rest = split_kubernetes_pattern(pattern)
     return kind + rest
 
+
+def is_manifest_pattern(pattern: str, provider: str) -> bool:
+    """Whether a rule's pattern is about manifest files (``manifest/<file>``) and not about
+    objects. The word is read in any case in a kubernetes rule, as a kind is; with an API
+    group it is a custom kind."""
+    if provider != "kubernetes":
+        return pattern.startswith("manifest/")
+    kind, _word, group, rest = split_kubernetes_pattern(pattern)
+    return kind == "manifest" and group is None and rest.startswith("/")
+
+
 _KUBECTL_FLAGS_FILE = Path(__file__).parent / "data" / "kubectl_flags.json"
 
 

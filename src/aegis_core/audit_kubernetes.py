@@ -65,9 +65,9 @@ GITOPS_KINDS: dict[str, str] = {
 }
 GITOPS_CHECK = "steer-gitops-controller"
 _GITOPS_VERBS = ("create", "update", "patch", "delete", "deletecollection")
-_GITOPS_DETAIL = ("can write objects that tell a GitOps controller what to apply; if such a "
-                  "controller runs and may change a protected object, this identity can change or "
-                  "delete it through the controller")
+_GITOPS_DETAIL = ("has the RBAC right to write objects that tell a GitOps controller what to "
+                  "apply, a possible route to a protected object: it is open if no policy denies "
+                  "the write and such a controller runs and may change that object")
 _GITOPS_WHY = ("admission sees the write to this object, not the agent behind what the controller "
                "then does with its own identity, which the policies do not restrict when it is "
                "trusted; remove the right, or block the writes with a rule on the kind")
