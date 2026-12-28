@@ -705,7 +705,7 @@ def _kinds_for(pattern: str) -> tuple[list[tuple[str, str, bool, frozenset[str],
     if kind_glob in REGISTRY:
         g, r, ns, f = REGISTRY[kind_glob]
         if given in (None, g, _OTHER_GROUPS.get(kind_glob, g)):
-            return [(kind_glob, g, r, ns, f)], None, None, name
+            return [(kind_glob, given or g, r, ns, f)], None, None, name
     if given is None:
         given, label = "*", kind_glob
         where, over = "in any API group", (
@@ -757,11 +757,11 @@ def _uncovered_deletions(rule: _Rule, name: str, cascade: bool) -> None:
     for e in entries:
         kind = e["kind"]
         if kind == "*":
-            # every owner with a covered name is denied, unless it is outside the namespace
-            by = () if every_name and not rule.namespaces else ("customresourcedefinition",)
-            text = ("a CustomResourceDefinition takes every object of its kind along"
-                    if every_name else "a CustomResourceDefinition takes every object of its kind "
-                    "along, and an owner with another name what it owns")
+            # an owner with a covered name is denied, unless it is outside the namespace
+            by = ("customresourcedefinition",
+                  *dict.fromkeys(k for owners in _GOES_WITH.values() for k in owners))
+            text = ("a CustomResourceDefinition takes every object of its kind along, and "
+                    "Kubernetes deletes what belongs to one of the others")
         elif kind in REGISTRY:
             by = _GOES_WITH.get(kind, ())
             text = f"Kubernetes deletes a {kind} that belongs to one of these"

@@ -95,7 +95,8 @@ def test_the_general_sentence_matches_the_three_sorts_of_rule(tmp_path):
     ("persistentvolume/*", {}, ["DELETE persistentvolumeclaims"]),
     ("secret/*", {}, ["DELETE serviceaccounts"]),
     ("widget/*", {}, ["DELETE customresourcedefinitions"]),
-    ("*/*", {"namespace": "prod"}, ["DELETE customresourcedefinitions"]),
+    ("*/*", {"namespace": "prod"}, ["DELETE customresourcedefinitions", "DELETE nodes"]),
+    ("*/web", {}, ["DELETE customresourcedefinitions", "DELETE deployments", "DELETE nodes"]),
 ])
 def test_objects_that_go_with_another_deleted_object_are_reported(
         tmp_path, pattern, scope, gone_with):
@@ -110,6 +111,9 @@ def test_a_cascade_the_rule_itself_denies_is_not_reported(tmp_path):
     cov = _cov(_compile(tmp_path, _rule("r", "persistentvolume*/*", ["delete"])), "r")
     pv = next(e for e in cov["enforced"] if e["kind"] == "persistentvolume")
     assert "DELETE persistentvolumeclaims" not in pv.get("except", [])
+    scoped = _cov(_compile(tmp_path, _rule("r", "*/*", ["delete"], scope={"namespace": "a"})), "r")
+    assert scoped["enforced"][0]["except"] == [  # the owners in the namespace are denied
+        "DELETE customresourcedefinitions", "DELETE nodes"]
     every = _cov(_compile(tmp_path, _rule("r", "*/*", ["delete"])), "r")
     assert "not_covered" not in every
     # another name of the claim's kind may still go
@@ -144,6 +148,7 @@ def test_every_spelling_of_a_built_in_kind_is_the_kind(tmp_path, kind, spelling)
     ("deploy.v1.apps/*", "apps", "deployments"),
     ("Pods.v1./*", "", "pods"),
     ("ing.networking.k8s.io/*", "networking.k8s.io", "ingresses"),
+    ("events.events.k8s.io/*", "events.k8s.io", "events"),
     ("widget.example.com/*", "example.com", "widgets"),
     ("widgets.v1beta1.example.com/*", "example.com", "widgets"),
     ("service.serving.knative.dev/*", "serving.knative.dev", "services"),

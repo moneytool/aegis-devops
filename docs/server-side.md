@@ -243,7 +243,7 @@ CD, Flux) in `trusted`.
 | `set-resources`, `set-env` | not compiled | not enforced: the client hook decides them. A rule that also names `patch`, `edit`, `apply` or another verb that denies every update of the kind denies them too, and its record lists them as enforced `through` that verb |
 | `drain` | its cordon; its pod evictions are not tied to the node at admission | partial — add a pod `delete` rule |
 | `exec`, `attach`, `port-forward` | CONNECT on the pod subresource | exact |
-| `delete` on `*/*` scoped to a namespace | also DELETE of that namespace (the client parser emits the same cascade, and the client asks when the command does not name the namespace: `kubectl delete ns --all`) | partial: custom objects also go with their CustomResourceDefinition, which is in no namespace |
+| `delete` on `*/*` scoped to a namespace | also DELETE of that namespace (the client parser emits the same cascade, and the client asks when the command does not name the namespace: `kubectl delete ns --all`) | partial: custom objects also go with their CustomResourceDefinition and pods with their node, which are in no namespace |
 | `delete` on some kinds or names (`secret/*`, `*/web`), scoped to a namespace or not | nothing on the DELETE of the namespace that holds them | [not covered](#deletions-the-rule-does-not-see): the record says so |
 | `scope.namespace` | `request.namespace`, which must be non-empty | exact; a cluster-scoped kind has no namespace, so it is not enforced there (the client never matches it either) |
 | `scope.env` / `cluster` / `context` | compiled per cluster | exact |
