@@ -38,6 +38,7 @@ from aegis_core.compile.unresolved import (
 )
 from aegis_core.identity import IdentityModel
 from aegis_core.parser import (
+    _KUBECTL_BUILTIN_KINDS,
     _KUBECTL_CATEGORIES,
     is_manifest_pattern,
     kubernetes_pattern,
@@ -170,9 +171,15 @@ def plural_names(kind: str) -> list[str]:
 _OTHER_GROUPS = {"event": "events.k8s.io"}
 
 
+def builtin_groups(kind: str) -> tuple[str, ...]:
+    """The named API groups (not the core one) the API server serves the built-in ``kind`` in."""
+    groups = (REGISTRY[kind][0], _OTHER_GROUPS.get(kind)) if kind in REGISTRY else ()
+    return tuple(g for g in groups if g)
+
+
 def builtin_group(kind: str, group: str) -> bool:
     """Whether the API server serves the built-in ``kind`` in ``group``."""
-    return kind in REGISTRY and group in (REGISTRY[kind][0], _OTHER_GROUPS.get(kind))
+    return kind in REGISTRY and group in (REGISTRY[kind][0], *builtin_groups(kind))
 
 
 # Kind -> the kinds whose deletion also removes objects of it: a controller of the control plane,
@@ -727,7 +734,9 @@ def _kinds_for(pattern: str) -> tuple[list[tuple[str, str, bool, frozenset[str],
         return [("*", "*", "*", True, frozenset())], None, None, name
     if set("*?[") & set(kind_glob):
         hits = [(k, g, r, ns, f) for k, (g, r, ns, f) in sorted(REGISTRY.items())
-                if fnmatch.fnmatchcase(k, kind_glob)]
+                if fnmatch.fnmatchcase(k, kind_glob) or any(
+                    fnmatch.fnmatchcase(f"{word}.{group}", kind_glob)
+                    for group in builtin_groups(k) for word in (k, *_KUBECTL_BUILTIN_KINDS[k]))]
         return hits, None, (
             f"kind pattern {kind_glob!r} is compiled for the known kinds it matches "
             f"({', '.join(h[0] for h in hits) or 'none'}); others are client-side only"), name
@@ -743,8 +752,8 @@ def _kinds_for(pattern: str) -> tuple[list[tuple[str, str, bool, frozenset[str],
     else:
         label = f"{word}.{given}"
         where, over = f"in the API group {given!r}", (
-            f"{label}: the client hook does not keep the API group of a command, so it applies "
-            f"this rule to every kind it reads as {kind_glob!r}")
+            f"{label}: the client hook also applies this rule to {kind_glob!r} with no API group "
+            "or with another one")
     plurals = plural_names(word)
     return [(label, given, plural, True, frozenset()) for plural in plurals], over, (
         f"{label}: compiled as resource {' and '.join(map(repr, plurals))} {where}, which nothing "

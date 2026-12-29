@@ -307,9 +307,7 @@ def test_a_command_with_no_namespace_is_never_allowed_where_one_in_it_is_not(pat
         for target in (f"{word} a", f"{word}/a", *([f"{word} --all"] * (action == "delete"))):
             command = f"{action} {target}" + (" -p {}" if action == "patch" else "")
             named, bare = (_or_refused(rule, command + ns) for ns in (" -n prod", ""))
-            # -n does not choose what the deletion of unnamed namespaces reaches
-            if not command.startswith("delete namespace") or "--all" not in command:
-                assert _or_refused(rule, command + " -n dev") in ("ALLOW", "refused"), command
+            assert _or_refused(rule, command + " -n dev") in ("ALLOW", "refused"), command
             if core:
                 assert bare == "ALLOW", command  # it has no namespace: the rule is not about it
             elif named != "ALLOW":
@@ -335,10 +333,116 @@ def test_the_group_of_a_command_is_kept_where_it_names_another_kind():
     pruned = groups("apply --prune -l a=b -f x --prune-allowlist=example.com/v1/Node "
                     "--prune-allowlist=core/v1/Node")
     assert pruned[1:] == [("node/*", "example.com"), ("node/*", None)]
-    # the group of the kind itself, and of a kind in no table, says nothing new
-    for command in ("delete deployments.apps a", "delete nodes.v1. a", "delete widget.x.io a",
-                    "delete events.events.k8s.io a", "get --raw /api/v1/nodes/a"):
-        assert groups(command)[0][1] is None
+    assert groups("delete widget.x.io a") == [("widget/a", "x.io")]
+    # the group of the built-in kind itself says nothing new, and other words have no group
+    for command in ("delete deployments.apps a", "delete nodes.v1. a", "run web.v2 --image=i",
+                    "delete events.events.k8s.io a", "get --raw /api/v1/nodes/a",
+                    "explain deployment.spec.replicas"):
+        assert {g for _, g in groups(command)} == {None}, command
+    (_, imp) = from_kubectl_multi("kubectl delete nodes.example.com a --as bob".split())
+    assert imp.resource == "user/bob" and "api_group" not in imp.metadata
+    assert imp.resource_aliases() == ["user/bob"]
+
+
+# Rules that may be about a kind of the group example.com, whatever a command calls it, and
+# rules that are not. The client has no table of the names of custom kinds.
+COVERING = ["*", "node*", "*.example.com", "node*.example.com", "n*.example.com", "*.example.*",
+            "?*.example.com", "*.v1.example.com", "node.example.com", "Node.example.com",
+            "nodes.v1.example.com", "clusternode.example.com", "clusternode", "all.example.com",
+            "manifest.example.com", "namespace.example.com", "widget.example.com"]
+OTHER = ["pod", "pods.v1.", "clusternode.other.io", "deployments.apps"]
+WORDS = ["node.example.com", "nodes.example.com", "no.example.com", "NODES.example.com",
+         "nodes.v1.example.com", "all.example.com", "manifests.example.com",
+         "manifest.example.com", "namespace.example.com", "ns.example.com",
+         "clusterroles.example.com", "svc.example.com", "widget.example.com", "wdg.example.com",
+         "nodes.exam", "wdg.example"]  # kubectl takes the start of a group too
+VERBS = {"delete": "", "patch": " -p {}", "edit": "", "scale": " --replicas=1",
+         "annotate": " k=v", "label": " k=v", "get": "", "describe": ""}
+
+
+@pytest.mark.parametrize("action", VERBS)
+def test_a_custom_kind_is_met_by_every_rule_that_may_be_about_it(action):
+    """By any name and by several in one command: blocked or asked, never allowed, unless it is
+    in another namespace. A rule on another group or on a built-in kind lets it through."""
+    for head in COVERING + OTHER:
+        for name in ("*", "a", "a*"):
+            rule = _rule("r", f"{head}/{name}", [action], scope={"namespace": "prod"})
+            for word in WORDS:
+                for target in (f"{word} a", f"{word}/a", f"node/a {word}/a", f"configmap/b "
+                               f"{word}/a pod/c"):
+                    # with a pod beside it, a rule on pods meets the pod
+                    command = f"{action} {target}{VERBS[action]}"
+                    said = [_verdict(rule, command + ns)
+                            for ns in ("", " -n prod", " --all-namespaces")]
+                    if head in COVERING:
+                        assert "ALLOW" not in said, (rule.resource_pattern, command, said)
+                        assert said[0] == "ESCALATE" and said[2] == "ESCALATE"
+                    elif "pod/c" not in target:
+                        assert said == ["ALLOW"] * 3, (rule.resource_pattern, command, said)
+                    if head in COVERING or "pod/c" not in target:
+                        assert _verdict(rule, command + " -n dev") == "ALLOW", command
+            # another object of the kind (describe also takes the word as the start of a name)
+            if name == "a" and action != "describe":
+                assert _verdict(rule, f"{action} nodes.example.com b{VERBS[action]}") == "ALLOW"
+
+
+@pytest.mark.parametrize("head", COVERING)
+def test_files_raw_paths_and_prune_meet_the_same_rules(head):
+    for action, command in (
+            ("apply", "apply -f x.yaml"), ("replace", "replace -f x.yaml"),
+            ("replace", "replace --raw /apis/example.com/v1/nodes/a -f x.yaml"),
+            ("replace", "replace --raw /apis/example.com/v1/namespaces/prod/nodes/a -f x.yaml"),
+            ("delete", "delete --raw /apis/example.com/v1/nodes/a"),
+            ("delete", "delete --raw /apis/example.com/v1/namespaces/prod/alls/a"),
+            ("delete", "delete nodes.example.com --all"),
+            ("delete", "delete nodes.example.com -l a=b -n prod"),
+            ("delete", "apply --prune -l a=b -f x.yaml --prune-allowlist=example.com/v1/Node")):
+        rule = _rule("r", f"{head}/a", [action], scope={"namespace": "prod"})
+        assert _verdict(rule, command) != "ALLOW", (head, command)
+
+
+@pytest.mark.parametrize("pattern, command, verdict", [
+    ("node*.example.com/*", "delete nodes.example.com a -n prod", "BLOCK"),
+    ("*.example.com/*", "delete widget.example.com a -n prod", "BLOCK"),
+    ("clusternode.example.com/a", "delete nodes.example.com a -n prod", "ESCALATE"),
+    # a resource called All is no category and one called Namespace holds nothing
+    ("all.example.com/a", "delete all.example.com a -n prod", "BLOCK"),
+    ("pod/*", "delete all.example.com --all -n prod", "ALLOW"),
+    ("pod/*", "delete all --all -n prod", "BLOCK"),
+    ("*/*", "delete namespace.example.com prod -n dev", "ALLOW"),
+    ("*/*", "delete ns.example.com --all -n dev", "ALLOW"),
+    ("*/*", "delete namespace prod", "BLOCK"),
+    # the group of a built-in kind, which a command need not give
+    ("*.apps/*", "delete deploy a -n prod", "BLOCK"),
+    ("deploy*.apps/a", "delete deployment.apps a", "ESCALATE"),
+    ("*.apps/*", "delete pod a -n prod", "ALLOW"),
+    # kubectl takes the start of a group too
+    ("*.apps/*", "delete deploy.app a -n prod", "ESCALATE"),
+    ("deployment/*", "delete deploy.app a -n prod", "BLOCK"),
+    ("application.argoproj.io/*", "delete apps.argo a -n prod", "ESCALATE"),
+    ("application.argoproj.io/*", "delete apps.argoproj.io.x a -n prod", "ALLOW"),
+    ("application.argoproj.io/*", "delete certificates.cert-manager.io a -n prod", "ALLOW"),
+])
+def test_a_group_in_a_command_or_a_wildcard_rule(pattern, command, verdict):
+    assert _verdict(_rule("r", pattern, ["delete"], scope={"namespace": "prod"}),
+                    command) == verdict
+
+
+def test_a_wildcard_with_a_group_compiles_the_built_in_kinds_of_the_group(tmp_path):
+    cov = _cov(_compile(tmp_path, _rule("r", "*.apps/*", ["delete"])), "r")
+    assert {e["kind"] for e in cov["enforced"]} == {
+        "controllerrevision", "daemonset", "deployment", "replicaset", "statefulset"}
+    assert cov["status"] == "partial" and "client-side only" in cov["not_enforced"][0]
+    none = _cov(_compile(tmp_path, _rule("r", "*.example.com/*", ["delete"])), "r")
+    assert none["status"] == "not-enforced" and "(none)" in none["not_enforced"][0]
+
+
+def test_a_rate_limit_on_a_wildcard_group_counts():
+    ledger = DecisionLedger()
+    ledger.record(from_kubectl_multi("kubectl delete nodes.example.com a".split())[0], "ALLOW", NOW)
+    since = NOW - dt.timedelta(hours=1)
+    assert ledger.count(since=since, resource_pattern="node*.example.com/*") == 1
+    assert ledger.count(since=since, resource_pattern="*.other.io/*") == 0
 
 
 def test_the_context_fills_the_namespace_of_a_kind_named_like_a_cluster_scoped_one(tmp_path):

@@ -98,6 +98,7 @@ import re
 from collections import Counter, OrderedDict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -108,6 +109,7 @@ from aegis_core.gitsource import GIT_PREFIX, SourceNotChecked, SourceRejected
 from aegis_core.gitsource import REASON_MESSAGES as GIT_REASON_MESSAGES
 from aegis_core.intent import InfrastructureIntent, canonical_key
 from aegis_core.parser import (
+    _KUBECTL_BUILTIN_KINDS,
     _KUBECTL_BUILTIN_NAMES,
     is_manifest_pattern,
     kubernetes_pattern,
@@ -747,9 +749,46 @@ def resource_matches(pattern: str, intent: InfrastructureIntent) -> bool:
         # Azure resource names and GitHub owner/repo are compared without case
         return any(fnmatch.fnmatchcase(alias.casefold(), pattern.casefold())
                    for alias in intent.resource_aliases())
-    patterns = (kubernetes_patterns(pattern, intent.params) if intent.provider == "kubernetes"
-                else {pattern})
-    return any(fnmatch.fnmatch(alias, p) for alias in intent.resource_aliases() for p in patterns)
+    aliases, patterns = intent.resource_aliases(), {pattern}
+    if intent.provider == "kubernetes":
+        patterns = kubernetes_patterns(pattern, intent.params)
+        if _has_wildcard_group(pattern) and "api_group" not in intent.metadata:
+            aliases += _with_builtin_group(intent.resource)
+    return any(fnmatch.fnmatch(alias, p) for alias in aliases for p in patterns)
+
+
+def _has_wildcard_group(pattern: str) -> bool:
+    """Whether the kind of a kubernetes pattern has both a wildcard and a dot, so that it is
+    about kinds with their API group (``*.apps/*``)."""
+    head = pattern.partition("/")[0]
+    return "." in head and bool(_GLOB_CHARS & set(head))
+
+
+@lru_cache(maxsize=4096)
+def _with_builtin_group(resource: str) -> list[str]:
+    """``resource`` with its kind in every spelling that has the API group of a built-in kind:
+    ``deployment.apps/web``, ``deployments.apps/web``, ``deploy.apps/web``."""
+    from aegis_core.compile.kubernetes import builtin_groups  # local: it imports this module
+
+    kind, slash, name = resource.partition("/")
+    words = (kind, *_KUBECTL_BUILTIN_KINDS.get(kind, ()))
+    return [f"{word}.{group}{slash}{name}" for group in builtin_groups(kind) for word in words]
+
+
+def _may_name_the_group(pattern: str, group: str) -> bool:
+    """Whether a kubernetes rule on ``pattern`` may be about some custom kind of the API group
+    ``group``, whatever the kind is called: no table here has its singular, plural and short
+    names, so a command may use another one than the rule. A rule that gives a group is about
+    that group only, one with a wildcard in the kind may be about any, and one on a built-in
+    kind by its bare name is about none. ``group`` is as the command gives it, and kubectl
+    also takes the start of a group (``applications.argo``)."""
+    head = pattern.partition("/")[0]
+    kind, _word, given, _rest = split_kubernetes_pattern(pattern)
+    if given:
+        return given.startswith(group)
+    if _GLOB_CHARS & set(head):
+        return True
+    return kind not in _KUBECTL_BUILTIN_NAMES and kind != "manifest"
 
 
 def _pattern_may_start_with(pattern: str, prefix: str) -> bool:
@@ -891,7 +930,10 @@ def _may_be_unresolved_target(pattern: str, intent: InfrastructureIntent) -> boo
     what it reaches when the tool runs."""
     target = intent.params.get("resolved_at_runtime")
     patterns = [pattern]
-    if intent.provider == "kubernetes":
+    group = intent.metadata.get("api_group")
+    if intent.provider == "kubernetes" and group:
+        patterns = [pattern] if _may_name_the_group(pattern, group) else []
+    elif intent.provider == "kubernetes":
         patterns = [kubernetes_pattern(pattern)]
         if _names_another_group(pattern):
             # `service.serving.knative.dev` is a custom kind, which a command may give by a
@@ -1000,7 +1042,7 @@ def _names_another_group(pattern: str) -> bool:
 
 def is_cluster_scoped(intent: InfrastructureIntent) -> bool:
     """Whether what a kubernetes command names is known to have no namespace: a built-in
-    cluster-scoped kind, and not one the command gives another API group
+    cluster-scoped kind, and not a custom one the command gives with its API group
     (``nodes.example.com``, ``metadata["api_group"]``), whose scope no table here has."""
     return _kind_is_cluster_scoped(intent.resource) and "api_group" not in intent.metadata
 

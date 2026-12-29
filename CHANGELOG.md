@@ -57,9 +57,19 @@ behaviour.
   `delete` on `*/*` scoped to `namespace: prod`, `kubectl delete nodes.example.com a -n prod` was
   blocked and the same command without `-n` was allowed, although kubectl then uses the namespace of
   the kubeconfig context, which may be `prod`. **It now escalates** with `namespace-unresolved: <id>`,
-  for every rule that may cover it, `--raw` paths and `--prune-allowlist` included. The API group is
-  in `metadata.api_group` of such an intent, and `--resolve-current-context` fills its namespace.
-  Commands on the core kinds (`kubectl delete node a`) keep their verdict.
+  and so do `--raw` paths and `--prune-allowlist`. Commands on the core kinds (`kubectl delete node
+  a`) keep their verdict.
+- A kubectl command that gives an API group which is not that of a built-in kind of the name
+  (`nodes.example.com`) is read as naming a custom resource. The group is in `metadata.api_group` and
+  the full spelling in `metadata.resource_aliases`, and `--resolve-current-context` fills the
+  namespace. Rules with a wildcard and a group (`node*.example.com/*`, `*.apps/*`) matched nothing;
+  they now apply on the client, and those that cover built-in kinds compile. **A rule with the
+  command's group under another kind name, or on a custom kind without a group, now escalates**
+  (`target-unresolved: <id>`), since no table has the plural and short names of custom kinds. A
+  short name given without its group still cannot be told from a kind, and escalates as before.
+  `kubectl delete all.example.com a` was refused as a category and `kubectl delete
+  namespace.example.com prod` was judged as deleting everything in `prod`; both are now read as the
+  custom object.
 - The Kubernetes coverage report called `delete` enforced without saying that deleting the namespace
   removes the same objects and is not denied. Only a `delete` rule on `*/*`, scoped to the namespace or
   not, or on the Namespace denies that; the general sentence in the report said it of every
