@@ -657,6 +657,6 @@ def test_the_record_changes_no_compiled_policy(tmp_path):
         _aws_rule("b", "ec2/instance/*", ["delete", "stop"]),
         _aws_rule("c", "kms/key-deletion/k", ["schedule"], effect="ESCALATE"))
     assert _digest(kube.policies) == (
-        "4ab592b12217ef4accca987b89060095149dc8eb80491d098310278c7bf7e6bb")
+        "ae295ed53975a59765a9cb96ce255580272796102d163d14af6c8eb11744fe21")
     assert _digest(aws.policies) == (
         "e88ea7d1fda1abf2744af3eafb098335c4e7c838c9a5ad393d6e17bf973a68f8")

@@ -27,6 +27,10 @@ behaviour.
 - `coverage.json` and `coverage.md` say plainly when a rule has no server-side policy: such a rule
   has a `no_server_policy` sentence, and the top of `coverage.md` names the not-enforced ones. Before, its
   `client_unresolved` list was just empty, which read as if the client had no questions.
+- The refusal of an `ESCALATE` rule compiled for Kubernetes says that a person can approve the change
+  and that a trusted identity has to make it. It read like the refusal of a `BLOCK` rule, and in a
+  test one agent took it as final. `aegis compile kubernetes --check` reports `policies.yaml` as
+  different until the output is compiled again. What is denied does not change.
 - `coverage.json` has a `dry_run` sentence and `coverage.md` a "Dry runs" section. A server-side dry
   run (`--dry-run=server`, `dryRun=All`, `aws ec2 --dry-run`) is denied where the real request is,
   while the client allows every dry run. The report did not mention it.
@@ -82,6 +86,21 @@ behaviour.
   is too, and the report says that a CustomResourceDefinition with another plural is not matched.
   **A cluster-scoped kind among them (`runtimeclass`, `csidriver`, ...) now counts as one on the
   client too: a rule scoped to a namespace never covers it, so the client no longer asks.**
+- Two sentences of the Kubernetes coverage report were wrong on a real cluster (1.36.1). It said that an
+  object created with `generateName` has no name at admission: the API server fills the name in
+  first, and a name-specific rule matches it. And it did not say that a rule on every kind scoped to
+  a namespace also denies a change to that Namespace object, whose namespace admission takes to be
+  its own name. Only the report changes.
+- `coverage.md` starts with how to read a record: what "not enforced" means for the request, that the
+  listed forms of a question are not exact strings, and that a dry run is not asked about. The
+  record of a rule on `apply` no longer says that `kubectl scale` is not matched when another action
+  of the rule covers it. Only text changes; `--check` reports the coverage files as different until
+  the output is compiled again.
+- The Kubernetes coverage report called an action not enforced when the rule's other actions deny every
+  request it sends: `set-env` beside `patch`, or `scale` and `set-image` beside `edit` in a rule on
+  every kind. The action is now in `enforced`, with the actions that deny it in a new `through`
+  list, and `client_unresolved` covers it. **Such a rule is no longer `partial` for that reason
+  alone.** No compiled policy changes.
 - The Kubernetes coverage report said rules on review kinds (`tokenreview`, `subjectaccessreview`,
   `localsubjectaccessreview`, `selfsubjectaccessreview`, `selfsubjectrulesreview`,
   `selfsubjectreview`) and on `mutatingadmissionpolicy` and its binding were enforced. The API

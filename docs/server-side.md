@@ -234,13 +234,13 @@ CD, Flux) in `trusted`.
 | Rule | At admission | Coverage |
 |---|---|---|
 | `delete` | DELETE; for pods also the eviction a `kubectl drain` sends. The name comes from `request.name`, else the object's — a `delete --all` is admitted per item with an empty `request.name` | exact |
-| `create`, `run` | CREATE (an object created with `generateName` has no name yet, so a name-specific rule does not match it) | exact |
+| `create`, `run` | CREATE (of an object created with `generateName`, admission sees the generated name, checked on Kubernetes 1.36.1; the client does not know it) | exact |
 | `apply` | CREATE or UPDATE of the object (not its subresources) | over-enforced: admission sees the request, not the verb, so every create and update of the kind by an agent is denied (`create`, `set image`, `label`, `annotate`); `kubectl scale` updates the `scale` subresource and is not matched |
 | `update`, `patch`, `edit`, `replace` | UPDATE — all the same request at the API | over-enforced: `label`, `annotate`, `scale`, `set image`, `set resources`, `set env` and `rollout restart` are UPDATEs too, so they are denied as well; the client matches only the verb named |
 | `scale` | the `scale` subresource, or an UPDATE that changes `spec.replicas` | exact |
 | `set-image`, `rollout-restart`, `cordon`, `taint`, `label`, `annotate` | an UPDATE whose old and new objects differ in that field (images: containers and init containers) | exact |
 | `rollout-undo` | an UPDATE that changes the pod template (metadata included) | over-enforced: admission cannot tell an undo from any other template change, so a restart, `set image`, `set resources`, `set env` or `apply` of a changed template is denied too |
-| `set-resources`, `set-env` | not compiled | not enforced: the client hook decides them; a rule on `patch` or `update` of the kind covers them at admission |
+| `set-resources`, `set-env` | not compiled | not enforced: the client hook decides them. A rule that also names `patch`, `edit`, `apply` or another verb that denies every update of the kind denies them too, and its record lists them as enforced `through` that verb |
 | `drain` | its cordon; its pod evictions are not tied to the node at admission | partial — add a pod `delete` rule |
 | `exec`, `attach`, `port-forward` | CONNECT on the pod subresource | exact |
 | `delete` on `*/*` scoped to a namespace | also DELETE of that namespace (the client parser emits the same cascade, and the client asks when the command does not name the namespace: `kubectl delete ns --all`) | exact |
@@ -250,8 +250,15 @@ CD, Flux) in `trusted`.
 | review kinds (`tokenreview`, `subjectaccessreview`, ...), admission policies (validating and mutating) and their bindings | nothing: the API server never shows them to an admission policy | not enforced: RBAC is the control. A rule on every kind that covers them is `partial` and names them |
 | name and namespace globs | RE2 regular expressions | exact |
 | a kind that is not built in (a CRD) | its likely plural, in any API group (a word ending in `s` also as it is). A CRD chooses its own plural: if it is another one, the policy does not match it, so check the resource names in `coverage.md` | over-enforced |
-| `ESCALATE` | Deny (admission cannot ask) | over-enforced; `--escalate omit` leaves it client-only |
+| `ESCALATE` | Deny (admission cannot ask); the message says that a person can approve the change | over-enforced; `--escalate omit` leaves it client-only |
 | reads, `logs`, impersonation, time windows, rate limits | never admitted, or no clock at admission | not enforced |
+
+**An approval at the client does not reach the server.** When a person approves a command the hook
+asked about, the agent still sends it with its own identity, and a policy that covers the object
+refuses it: admission sees an identity and a request, and nothing it could trust to say that a person
+agreed. An approved change has to be made by a trusted or break-glass identity. The refusal by an
+`ESCALATE` rule says so (`... blocks this request without a person's approval. Ask your operator,
+...`), so an agent does not take it as final. The refusal by a `BLOCK` rule does not.
 
 **Client parity is reported separately.** The coverage status says whether a rule's meaning reaches
 the cluster, not whether both layers refuse the same commands. The client hook decides on the

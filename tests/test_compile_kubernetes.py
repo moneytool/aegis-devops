@@ -749,3 +749,92 @@ def test_set_env_and_set_resources_rules_are_client_only(tmp_path, verb):
     assert cov["status"] == "not-enforced"
     patch = _cov(_compile(tmp_path, _rule("p", "deployment/*", ["patch"])), "p")
     assert verb in patch["client_parity"]["widened_verbs"]
+
+
+def test_refusal_of_an_escalate_rule_says_a_person_can_approve(tmp_path):
+    result = _compile(tmp_path, _rule("ask", "deployment/*", ["scale"], effect="ESCALATE"),
+                      _rule("no", "statefulset/*", ["scale"]))
+    said = {d["metadata"]["name"]: d["spec"]["validations"][0]["messageExpression"]
+            for d in yaml.safe_load_all(result.files["policies.yaml"])
+            if d["kind"] == "ValidatingAdmissionPolicy"
+            and d["metadata"]["name"] != "aegis-guardrails"}
+    assert said["aegis-ask"].startswith(
+        '"aegis: rule ask blocks this request without a person\'s approval. Ask your operator, '
+        'who can approve it and run it as a trusted identity: " + request.operation')
+    assert said["aegis-no"].startswith('"aegis: rule no blocks this request: "')
+    assert "approv" not in said["aegis-no"]
+
+
+def _said(result, rule_id):
+    r = _cov(result, rule_id)
+    return ({(e["kind"], e["action"]): e for e in r["enforced"]}, r.get("not_enforced", []), r)
+
+
+@pytest.mark.parametrize("pattern, verbs, verb, requests, through", [
+    ("deployment/*", ["patch", "set-env"], "set-env", ["UPDATE deployments"], ["patch"]),
+    ("deployment/*", ["apply", "set-resources"], "set-resources", ["UPDATE deployments"],
+     ["apply"]),
+    ("*/*", ["edit", "scale"], "scale", ["UPDATE */scale"], ["edit"]),
+    ("*/*", ["apply", "patch", "set-image"], "set-image", ["UPDATE *"], ["apply", "patch"]),
+])
+def test_a_verb_the_rules_other_verbs_deny_is_not_called_unenforced(
+        tmp_path, pattern, verbs, verb, requests, through):
+    result = _compile(tmp_path, _rule("r", pattern, verbs))
+    enforced, missing, _ = _said(result, "r")
+    e = enforced[(pattern.split("/")[0], verb)]
+    assert e["requests"] == requests and e["through"] == through
+    assert not [t for t in missing if verb in t or "scale" in t or "containers" in t]
+    said = f"denied because this rule also names {', '.join(through)}"
+    assert said in result.files["coverage.md"]
+    alone = _compile(tmp_path, _rule("r", pattern, [v for v in verbs if v != verb]))
+    assert _expr(result, "r") == _expr(alone, "r")  # only the report changes
+
+
+@pytest.mark.parametrize("pattern, verbs, text", [
+    # a condition: only updates that change the image are denied
+    ("deployment/*", ["set-env", "set-image"], "action 'set-env' has no admission equivalent"),
+    # apply has no clause on the scale subresource, which kubectl scale updates
+    ("*/*", ["apply", "scale"], "* has no scale subresource"),
+    ("*/*", ["delete", "set-image"], "* has no containers"),
+    ("*/*", ["exec", "patch"], "exec applies to pods"),
+    ("*/*", ["drain", "patch"], "drain applies to nodes"),
+    # these create an object with another name than the one the rule names
+    ("service/web", ["create", "expose"], "creates a Service named after the target"),
+    ("pod/web", ["attach", "create", "debug", "delete", "patch"], "action 'debug' has no"),
+    # the verb sends nothing to this kind
+    ("configmap/*", ["patch", "set-image"], "configmap has no containers"),
+])
+def test_a_verb_they_do_not_deny_stays_unenforced(tmp_path, pattern, verbs, text):
+    _, missing, r = _said(_compile(tmp_path, _rule("r", pattern, verbs)), "r")
+    assert any(text in t for t in missing) and r["status"] == "partial"
+
+
+def test_the_report_says_how_to_read_a_record(tmp_path):
+    md = _compile(tmp_path, _rule("r", "deployment/*", ["patch"])).files["coverage.md"]
+    assert md.index("## How to read a record") < md.index("## Rules")
+    assert "the server accepts it unless RBAC" in md and "not exact strings" in md
+
+
+@pytest.mark.parametrize("verbs, matched", [
+    (["apply"], False), (["apply", "delete"], False), (["apply", "edit"], True),
+    (["apply", "scale"], True)])
+def test_apply_says_that_scale_is_not_matched_only_when_it_is_not(tmp_path, verbs, matched):
+    over = _cov(_compile(tmp_path, _rule("r", "deployment/*", verbs)), "r")["over_enforced"]
+    said = next(t for t in over if t.startswith("deployment apply:"))
+    assert ("which this rule does not match" in said) is not matched
+
+
+def test_the_report_says_that_a_scoped_rule_reaches_the_namespace_object(tmp_path):
+    text = "admission sees a Namespace object as inside itself"
+    for pattern, verbs, scope, said in (
+            ("*/*", ["patch"], {"namespace": "prod"}, True),
+            ("*/*", ["label"], {"namespace": "prod"}, True),
+            ("*/*", ["delete"], {"namespace": "prod"}, False),
+            ("*/*", ["patch"], {}, False),
+            ("*/web", ["patch"], {"namespace": "prod"}, False),
+            ("deployment/*", ["patch"], {"namespace": "prod"}, False)):
+        cov = _cov(_compile(tmp_path, _rule("r", pattern, verbs, scope=scope)), "r")
+        hits = [t for t in cov.get("over_enforced", []) if text in t]
+        assert bool(hits) is said
+        # it promises no more than the clauses: a label rule does not deny an annotation
+        assert not said or f"denies for {verbs[0]} it also" in hits[0]

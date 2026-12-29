@@ -35,6 +35,7 @@ from aegis_core.compile.unresolved import (
     aws_unresolved,
     coverage_lines,
     no_policy_lines,
+    reading_lines,
 )
 from aegis_core.identity import IdentityModel
 from aegis_core.store import ANY_ACTION, Constraint, VerifiedSnapshot, scope_value_matches
@@ -740,6 +741,7 @@ def _coverage_md(cov: dict[str, Any]) -> str:
     lines += ["| status | rules |", "|---|---|"]
     lines += [f"| {k} | {v} |" for k, v in cov["summary"].items()]
     lines += no_policy_lines(cov["rules"])
+    lines += reading_lines("IAM", "`--region us-east-1`, `--output json`")
     lines += ["", "## Rules", ""]
     for r in cov["rules"]:
         if r["status"] == "not-applicable":

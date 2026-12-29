@@ -34,6 +34,7 @@ from aegis_core.compile.unresolved import (
     coverage_lines,
     kubernetes_unresolved,
     no_policy_lines,
+    reading_lines,
 )
 from aegis_core.identity import IdentityModel
 from aegis_core.store import ANY_ACTION, Constraint, VerifiedSnapshot, scope_value_matches
@@ -545,6 +546,23 @@ def _client_verbs(cl: Clause, owner: str, kind: str, flags: frozenset[str]) -> s
             if any(_sends_into(r, cl, owner, kind, flags) for r in requests)}
 
 
+def _denied_with(verb: str, kind: str, flags: frozenset[str],
+                 clauses: list[tuple[str, Clause]]) -> tuple[list[_Request], list[str]] | None:
+    """For a verb with no clause of its own: the requests it sends to ``kind`` and the rule's
+    other verbs whose clauses deny every one of them, or None. Only clauses without a condition
+    count: they deny the request whatever it changes. Only verbs that do nothing but update the
+    object they name are considered: `expose` and `debug --copy-to` create an object with
+    another name, which the rule's name may not match."""
+    requests = [r for r in KUBECTL_REQUESTS.get(verb, ())
+                if kind == "*" or r.kinds is None or r.kinds(kind, flags)]
+    owners = [{owner for owner, cl in clauses if cl.condition is None
+               and cl.operation == r.operation and cl.subresource in ("*", r.subresource)}
+              for r in requests]
+    if not requests or not all(owners) or any(r.operation != "UPDATE" for r in requests):
+        return None
+    return requests, sorted(set().union(*owners))
+
+
 # kubectl verbs the client parser also reads as creating another object (parser.py
 # _kubectl_created_objects): the object's kind.
 _CLIENT_CREATES = {"expose": "service", "autoscale": "horizontalpodautoscaler"}
@@ -729,11 +747,18 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
             rule.not_enforced.append(
                 f"the kinds the API server never shows to an admission policy "
                 f"({', '.join(hidden)}); RBAC is the control for them")
+        compiled: list[tuple[str, Clause]] = []
+        without: list[tuple[str, str | None]] = []
+        # whether another verb of the rule covers the scale subresource, so that `apply` does
+        # not say that nothing does
+        scales = any(cl.operation == "UPDATE" and cl.subresource in ("*", "scale")
+                     for verb in verbs for cl in clauses_for(verb, kind, flags)[0])
         for verb in verbs:
             clauses, why = clauses_for(verb, kind, flags)
             if not clauses:
-                rule.not_enforced.append(f"{kind}: {why}")
+                without.append((verb, why))
                 continue
+            compiled += [(verb, cl) for cl in clauses]
             parts, requests = [], []
             for cl in clauses:
                 cg, cr = group, resource
@@ -773,8 +798,8 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
                 rule.over.append(f"{kind} apply: admission sees the CREATE or UPDATE an apply "
                                  f"sends, not the client verb, so every create and update of a "
                                  f"{kind} by an agent is denied (create, set image, label, "
-                                 "annotate); kubectl scale updates the scale subresource, "
-                                 "which this rule does not match")
+                                 "annotate)" + ("" if scales else "; kubectl scale updates the "
+                                 "scale subresource, which this rule does not match"))
             elif verb in _UPDATE_VERBS:
                 rule.over.append(f"{kind} {verb}: label, annotate, scale, set image and rollout "
                                  "restart are all UPDATEs at admission, so an agent's "
@@ -783,6 +808,16 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
                 rule.not_enforced.append("node: a drain's pod evictions are not tied to the "
                                          "node at admission (only its cordon is); a pod delete "
                                          "rule covers evictions")
+        for verb, why in without:
+            # `set env` has no clause here, but a rule that also names `patch` denies every
+            # update, and so what `set env` sends: calling it not enforced was a false warning
+            if (hit := _denied_with(verb, kind, flags, compiled)) is None:
+                rule.not_enforced.append(f"{kind}: {why}")
+                continue
+            requests, owners = hit
+            rule.enforced.append({"kind": kind, "action": verb, "through": owners, "requests": [
+                f"{r.operation} {resource}" + (f"/{r.subresource}" if r.subresource else "")
+                for r in requests]})
 
     # the namespace cascade: `kubectl delete ns x` is also a delete of */* in x,
     # so a namespace-scoped rule covering */* deletes also denies deleting x
@@ -806,13 +841,22 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
         if name != "*":
             body = f"({_NAME}).matches({_cel(glob_to_re2(name))}) && ({body})"
             if any(r.startswith("CREATE") for e in rule.enforced for r in e["requests"]):
-                rule.notes.append("an object created with generateName has no name at "
-                                  "admission, so a name-specific create rule does not match it")
+                rule.notes.append("the API server fills in generateName before admission, so this "
+                                  "policy matches the generated name (checked on Kubernetes "
+                                  "1.36.1); the client hook does not know that name")
         if rule.namespaces:
             ns = " || ".join(f"variables.ns.matches({_cel(glob_to_re2(n))})"
                              for n in rule.namespaces)
             # a cluster-scoped request has namespace '', which `*` would match
             body = f"variables.ns != '' && ({ns}) && ({body})"
+            changing = sorted({e["action"] for e in rule.enforced if e["kind"] == "*"
+                               and any(r.startswith("UPDATE") for r in e["requests"])})
+            if changing and name == "*":
+                # seen on kind: request.namespace of a Namespace object is its own name
+                rule.over.append("*: admission sees a Namespace object as inside itself, so "
+                                 f"what this policy denies for {', '.join(changing)} it also "
+                                 "denies on the Namespace the rule is scoped to; the client "
+                                 "does not match that object")
         match.append(f"({body})")
     if cascade:
         match.append(cascade)
@@ -923,6 +967,11 @@ def compile_kubernetes(
                 raise CompileError(f"two rules compile to policy {rule.policy}")
             policies[rule.policy] = c.id
             message = f"aegis: rule {c.id} blocks this request"
+            if c.effect == "ESCALATE":
+                # admission cannot ask, and an approval at the client hook does not reach it:
+                # without this an agent reads the refusal as final
+                message += (" without a person's approval. Ask your operator, who can approve it "
+                            "and run it as a trusted identity")
             add(rule.policy, {
                 "matchConstraints": {"resourceRules": rule.resource_rules},
                 "validations": [{"expression": rule.expression,
@@ -976,6 +1025,7 @@ def _coverage_md(cov: dict[str, Any]) -> str:
     lines += ["| status | rules |", "|---|---|"]
     lines += [f"| {k} | {v} |" for k, v in cov["summary"].items()]
     lines += no_policy_lines(cov["rules"])
+    lines += reading_lines("RBAC", "`-n work`, `--server-side`, `--force`")
     lines += ["", "## Rules", ""]
     for r in cov["rules"]:
         if r["status"] == "not-applicable":
@@ -983,7 +1033,10 @@ def _coverage_md(cov: dict[str, Any]) -> str:
         lines.append(f"### `{r['id']}`: {r['status']}"
                      + (f" (policy `{r['policy']}`)" if r.get("policy") else ""))
         for e in r.get("enforced", []):
-            lines.append(f"- enforced: {e['kind']} {e['action']} ({', '.join(e['requests'])})")
+            through = (f"; denied because this rule also names {', '.join(e['through'])}"
+                       if "through" in e else "")
+            lines.append(f"- enforced: {e['kind']} {e['action']} ({', '.join(e['requests'])}"
+                         f"{through})")
         for key, label in (("not_enforced", "not enforced"), ("over_enforced", "over-enforced"),
                            ("notes", "note")):
             lines += [f"- {label}: {item}" for item in r.get(key, [])]
