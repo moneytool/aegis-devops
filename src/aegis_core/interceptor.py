@@ -191,13 +191,16 @@ class AegisInterceptor:
         intent itself (:meth:`_decide`) and on each other reading of it
         (:func:`aegis_core.readings.readings`). So a reading can only add a concern.
 
-        ``now`` is as in :meth:`_decide`. Only the intent itself is recorded in the ledger, and
-        only when the final verdict is ALLOW."""
+        The first evaluation is complete before the second starts, and is the only one that has
+        the ledger. So every later intent, of this command or another, finds the ledger as it
+        would be without the readings, and what holds for one intent holds for a whole batch.
+
+        ``now`` is as in :meth:`_decide`."""
         now = now or datetime.now(UTC)
+        main = self._decide(intent, now)
         added = self._decide_readings(intent, now)
         if added is None or not _strictness(added):
-            return self._decide(intent, now)
-        main = self._unrecorded()._decide(intent, now)
+            return main
         strictest = added if _strictness(added) > _strictness(main) else main
         if _strictness(added) == _strictness(main):  # both reasons hold
             main.notes += [note for note in added.notes if note not in main.notes]
@@ -206,18 +209,17 @@ class AegisInterceptor:
 
     def _decide_readings(self, intent: InfrastructureIntent, now: datetime) -> Decision | None:
         """The strictest decision on the other readings of ``intent``; None when it has none
-        that a rule covers."""
+        that a rule covers. It has no ledger, not even to read: loading one can rewrite it
+        (it drops old records). A rate limit is thus decided on the intent itself only."""
         candidates = getattr(self.store, "_candidates", None)
         others = readings(intent, candidates(intent)) if candidates is not None else []
-        decide = self._unrecorded()._decide if others else None
-        decisions = [d for other in others if (d := decide(other, now)).covered]
+        if not others:
+            return None
+        second = AegisInterceptor(self.store, None, fail_closed=self.fail_closed,
+                                  on_untrusted_match=self.on_untrusted_match,
+                                  escalate_scripts=self.escalate_scripts)
+        decisions = [d for other in others if (d := second._decide(other, now)).covered]
         return max(decisions, key=_strictness, default=None)
-
-    def _unrecorded(self) -> "AegisInterceptor":
-        """This interceptor without the recording of what it allows."""
-        return _Unrecorded(self.store, self.ledger, fail_closed=self.fail_closed,
-                           on_untrusted_match=self.on_untrusted_match,
-                           escalate_scripts=self.escalate_scripts)
 
     def _decide(self, intent: InfrastructureIntent, now: datetime | None = None) -> Decision:
         """Evaluates an intent as it is and returns a Decision.
@@ -462,8 +464,3 @@ class AegisInterceptor:
             return
         with self._ledger_txn():
             self.ledger.record(intent, decision.verdict, now)
-
-
-class _Unrecorded(AegisInterceptor):
-    def _record(self, intent: InfrastructureIntent, decision: Decision, now: datetime) -> None:
-        """Nothing: this decision is only compared with another."""

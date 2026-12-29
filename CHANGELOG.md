@@ -69,16 +69,17 @@ behaviour.
   `target-unresolved: <id>` under a rule on any custom kind that covers the name, since no table has the
   names of custom kinds.
 - Both come from a second evaluation of the command beside the one it had. The verdict is the stricter
-  of the two, so no single decision is looser than before these two changes: a kubectl command that
-  was blocked, asked or refused is still not allowed. The policy compiled for a rule has every resource it had.
+  of the two, and only the first evaluation has the decision ledger, which it leaves as before. So no
+  decision is looser than before these two changes, on one object, a command with several, or several
+  commands on a line, rate limits included. The policy compiled for a rule has every resource it had.
 - Known limits. Unless one says otherwise, they are as they were before the two changes:
   - `kubectl delete all.example.com a` is refused as a category, and with `--all` it is judged as deleting
     every kind of the category. `kubectl delete namespace.example.com prod` is judged as deleting
     everything in `prod`. A rule on `manifest.example.com/*` asks about `kubectl delete -f FILE`.
   - A rate limit on a rule whose kind has a wildcard and a dot counts nothing, so it is never used
     up, and plan constraints do not use the second evaluation.
-  - "Not looser" holds for each decision by itself. This one is new: a command that now asks is not recorded as
-    allowed, so a rate limit it shares with later commands can fill more slowly than before.
+  - This one is new: a command that asks only because of the second evaluation is recorded in the ledger as
+    allowed, as it was, and so counts in a rate limit also when nobody runs it.
   - A wildcard without a dot (`d*`, `leas?s`) is compared with the singular kind only, and a kind with a wildcard
     in upper case matches nothing.
   - A short name of a custom kind without its group cannot be told from a kind. The server-side

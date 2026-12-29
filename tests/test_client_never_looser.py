@@ -275,19 +275,6 @@ def test_when_both_evaluations_ask_the_decision_gives_both_reasons():
         "manifest-not-inspected", "target-unresolved"}
 
 
-def test_only_the_intent_itself_is_recorded_and_only_when_allowed():
-    from aegis_core.ledger import DecisionLedger
-
-    store = ConstraintStore(authority_map={"admin": {"deletion"}})
-    store.add_constraint(_rule_on("*.apps/*", "delete"))
-    gate = AegisInterceptor(store, ledger=DecisionLedger())
-    for command, recorded in (("delete deploy a -n prod", 0), ("delete deploy a -n dev", 1),
-                              ("delete nodes.example.com a -n dev", 2)):
-        gate.intercept(_parse(command)[0], NOW)
-        assert len(gate.ledger.records) == recorded, command
-    assert [r.intent.resource for r in gate.ledger.records] == ["deployment/a", "node/a"]
-
-
 if __name__ == "__main__":
     lines = [_digest(), *(f"{r} {v}" for verb in CORPUS for r, v in verdicts(verb))]
     FIXTURE.write_bytes(gzip.compress("\n".join(lines).encode(), 9, mtime=0))
