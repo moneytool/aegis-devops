@@ -386,10 +386,12 @@ def resolve_current_context(
             fill("namespace", flux_default_namespace(intent, environ, home, explicit))
         # The context's namespace is only a default: objects in a manifest
         # Aegis did not read may name their own, so it is not filled there
-        # (review of #38) and the namespace stays unresolved.
+        # (review of #38) and the namespace stays unresolved. So does one the parser
+        # marked: the namespace a deletion of unnamed namespaces reaches.
         if (provider in ("kubernetes", "helm") and "namespace" not in md
                 and "namespace" not in intent.params and not md.get("all_namespaces")
                 and intent.params.get("manifest_not_inspected") is not True
+                and "namespace" not in (intent.params.get("unresolved_scope") or ())
                 and isinstance(md.get("context"), str)):
             from aegis_core.store import _kind_is_cluster_scoped  # local: avoids a cycle
 
