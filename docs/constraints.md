@@ -71,7 +71,14 @@ plan_constraints:
 A kubectl target is normalised to `<singular kind>/<name>` before matching, so write
 `resource_pattern` in that form: `pod/api-0`, `node/*`, `storageclass/fast`,
 `clusterrolebinding/*`. Plural and short kind names (`pods`, `po`, `sc`, `storageclasses`,
-`crd`, `netpol`, …) are all mapped to the singular. Some verbs name their target implicitly:
+`crd`, `netpol`, …) are all mapped to the singular, in the command and in the rule: a rule on
+`pvc/*`, `PersistentVolumeClaim/*` or `deployments.apps/*` is one on the kind. (The API group is
+dropped, as it is from a command, so `service.serving.knative.dev/*` also meets `service/web` on
+the client; the server-side policy keeps the group.) The short name of a custom kind is in no
+table: write that kind's singular name. A command that gives the name of a built-in kind with
+another API group (`kubectl delete nodes.example.com a`) has the group in `metadata.api_group`, and
+whether that kind has a namespace is not known: without `-n`, a rule scoped to a namespace
+escalates with `namespace-unresolved: <id>`, where one about the core Node does not apply. Some verbs name their target implicitly:
 
 - `exec`, `logs`, `attach` and `port-forward` act on a **pod** by default: `kubectl exec api-0`
   is `pod/api-0`. Given another kind, they run on a pod kubectl finds behind it, so `kubectl exec
@@ -135,7 +142,8 @@ namespaces), the `*/*` is in an unknown namespace, and the rule escalates with
 `namespace-unresolved: <id>`. `-n` does not choose the namespaces deleted, and neither does the
 kubeconfig context. The same holds for `kubectl -n staging delete -f x.yaml` (and `-k`): kubectl
 ignores `-n` for a Namespace in the file, so the file may delete `prod`. A rule on one kind
-(`pod/*`) is not about the namespace itself and stays out of all of these.
+(`pod/*`) is not about the namespace itself and stays out of all of these, so it does not stop the
+deletion of a namespace with pods in it: add a rule on `namespace/prod` for that.
 
 The same holds where other tools pick their targets when they run: `argocd app sync -l` or
 `--project` and `argocd app delete -l` (`app/*`, beside any app named), `flux suspend|resume

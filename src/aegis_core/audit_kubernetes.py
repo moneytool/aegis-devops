@@ -13,7 +13,9 @@ operator's credentials) or a saved copy; :func:`audit` is pure.
   group or user no binding grants anything (break-glass without access).
 * ``findings``: escape permissions an identity the policies restrict still
   holds. Admission cannot see impersonation or protect admission objects, so
-  RBAC is the only control there.
+  RBAC is the only control there. ``steer-gitops-controller`` is one of another
+  sort: the right to write an object that a GitOps controller applies with its own
+  identity. It is read from the RBAC objects, not asked (:func:`gitops_grants`).
 """
 
 from __future__ import annotations
@@ -46,6 +48,38 @@ ESCAPE_CHECKS: tuple[tuple[str, str], ...] = (
     ("bind-roles", "can bind any cluster role, cluster-admin included"),
     ("write-clusterrolebindings", "can create or change cluster role bindings"),
 )
+# The objects that tell a GitOps controller what to apply, by the name of their
+# CustomResourceDefinition.
+GITOPS_KINDS: dict[str, str] = {
+    "applications.argoproj.io": "Argo CD Application",
+    "applicationsets.argoproj.io": "Argo CD ApplicationSet",
+    "appprojects.argoproj.io": "Argo CD AppProject",
+    "kustomizations.kustomize.toolkit.fluxcd.io": "Flux Kustomization",
+    "helmreleases.helm.toolkit.fluxcd.io": "Flux HelmRelease",
+    "gitrepositories.source.toolkit.fluxcd.io": "Flux GitRepository",
+    "ocirepositories.source.toolkit.fluxcd.io": "Flux OCIRepository",
+    "buckets.source.toolkit.fluxcd.io": "Flux Bucket",
+    "helmrepositories.source.toolkit.fluxcd.io": "Flux HelmRepository",
+    "helmcharts.source.toolkit.fluxcd.io": "Flux HelmChart",
+    "externalartifacts.source.toolkit.fluxcd.io": "Flux ExternalArtifact",
+}
+GITOPS_CHECK = "steer-gitops-controller"
+_GITOPS_VERBS = ("create", "update", "patch", "delete", "deletecollection")
+_GITOPS_DETAIL = ("has the RBAC right to write objects that tell a GitOps controller what to "
+                  "apply, a possible route to a protected object: it is open if no policy denies "
+                  "the write and such a controller runs and may change that object")
+_GITOPS_WHY = ("admission sees the write to this object, not the agent behind what the controller "
+               "then does with its own identity, which the policies do not restrict when it is "
+               "trusted; remove the right, or block the writes with a rule on the kind")
+GITOPS_LIMITS = (
+    "Found: a right to write (create, update, patch, delete) the Argo CD and Flux kinds "
+    "listed here, when their CustomResourceDefinition is installed, from the RBAC roles and "
+    "bindings, by name and by namespace. Not found: whether a compiled rule already denies "
+    "the write, whether a controller runs, watches that namespace, may change a protected "
+    "object or is trusted, rights from an authorizer other than RBAC or from a group the "
+    "inventory does not show for a user, a write to the git, OCI or Helm repository a "
+    "controller reads, to the ConfigMaps and Secrets that configure it or through its own API "
+    "or UI, and other controllers that apply what an object says.")
 _ADM = "admissionregistration.k8s.io"
 _RBAC = "rbac.authorization.k8s.io"
 _SA_PREFIX = "system:serviceaccount:"
@@ -181,6 +215,7 @@ def collect_inventory(context: str | None, model: IdentityModel) -> dict[str, An
         for i in doc.get("items", []):
             bindings.append({"kind": kind, "namespace": i["metadata"].get("namespace", ""),
                              "name": i["metadata"]["name"], "role": i["roleRef"]["name"],
+                             "role_kind": i["roleRef"].get("kind", "ClusterRole"),
                              "subjects": i.get("subjects") or []})
     pods = json.loads(_kubectl(context, "get", "pods", "-A", "-o", "json"))
     pod_sas: dict[str, int] = {}
@@ -189,7 +224,7 @@ def collect_inventory(context: str | None, model: IdentityModel) -> dict[str, An
         pod_sas[key] = pod_sas.get(key, 0) + 1
 
     inventory = {"serviceaccounts": sas, "bindings": bindings, "pod_serviceaccounts": pod_sas,
-                 "access": {}}
+                 "access": {}, **_collect_gitops(context)}
     restricted = [i for i in _identities(sas, bindings) if _restricted(model, i)]
     probes = _probes(model, [s["namespace"] for s in sas])
 
@@ -211,6 +246,23 @@ def collect_inventory(context: str | None, model: IdentityModel) -> dict[str, An
     return inventory
 
 
+def _collect_gitops(context: str | None) -> dict[str, Any]:
+    """The GitOps kinds the cluster has, and the rules of its roles that may be about them."""
+    names = _kubectl(context, "get", "customresourcedefinitions", "-o", "name").split()
+    installed = {n.rpartition("/")[2] for n in names}
+    kinds = [k for k in GITOPS_KINDS if k in installed]
+    roles = []
+    for kind in ("clusterroles", "roles") if kinds else ():
+        doc = json.loads(_kubectl(context, "get", kind, "-A", "-o", "json"))
+        for i in doc.get("items", []):
+            rules = [r for r in i.get("rules") or [] if any(_grants(r, k) for k in kinds)]
+            if rules:
+                roles.append({"kind": "ClusterRole" if kind == "clusterroles" else "Role",
+                              "namespace": i["metadata"].get("namespace", ""),
+                              "name": i["metadata"]["name"], "rules": rules})
+    return {"gitops_kinds": kinds, "gitops_roles": roles}
+
+
 # --- analysis ---------------------------------------------------------------------------------
 
 
@@ -224,6 +276,48 @@ def _restricted(model: IdentityModel, ident: dict[str, Any]) -> bool:
     return model.is_agent("kubernetes", presented)
 
 
+def _grants(rule: dict[str, Any], crd: str) -> list[str]:
+    """The write verbs an RBAC rule grants on the kind of ``crd`` (``resource.group``)."""
+    resource, _, group = crd.partition(".")
+    if not ({"*", group} & set(rule.get("apiGroups") or [])
+            and {"*", resource} & set(rule.get("resources") or [])):
+        return []
+    verbs = rule.get("verbs") or []
+    return [v for v in _GITOPS_VERBS if v in verbs or "*" in verbs]
+
+
+def _is_subject(ident: dict[str, Any], subject: dict[str, Any], namespace: str) -> bool:
+    kind, name = subject.get("kind"), subject.get("name")
+    if kind == "Group":
+        return name in ident["groups"]
+    if kind == "ServiceAccount":
+        name = f"{_SA_PREFIX}{subject.get('namespace', namespace)}:{name}"
+    return ident["kind"] != "group" and name == ident["username"]
+
+
+def gitops_grants(inventory: dict[str, Any], ident: dict[str, Any]) -> list[str]:
+    """What the RBAC objects let ``ident`` write among the GitOps kinds, as sentences."""
+    roles = {(r["kind"], r["namespace"], r["name"]): r["rules"]
+             for r in inventory.get("gitops_roles", [])}
+    out: dict[str, None] = {}
+    for b in inventory.get("bindings", []):
+        ns = b.get("namespace", "")
+        if not any(_is_subject(ident, s, ns) for s in b.get("subjects") or []):
+            continue
+        kind = b.get("role_kind", "ClusterRole")
+        for rule in roles.get((kind, ns if kind == "Role" else "", b["role"]), []):
+            for crd in inventory.get("gitops_kinds", []):
+                verbs = _grants(rule, crd)
+                names = rule.get("resourceNames") or []
+                if names:  # a create or a collection has no name for RBAC to compare
+                    verbs = [v for v in verbs if v not in ("create", "deletecollection")]
+                if verbs:
+                    named = f" named {', '.join(names)}" if names else ""
+                    where = f"in {ns}" if b["kind"] == "rolebindings" else "in every namespace"
+                    out[f"{'/'.join(verbs)} {GITOPS_KINDS[crd]}{named} {where}"] = None
+    return list(out)
+
+
 @dataclass
 class KubernetesAuditResult:
     context: str
@@ -234,6 +328,7 @@ class KubernetesAuditResult:
     control_plane: int = 0
     missing: list[dict[str, str]] = field(default_factory=list)
     findings: list[dict[str, Any]] = field(default_factory=list)
+    gitops: dict[str, Any] = field(default_factory=dict)
 
     @property
     def problems(self) -> bool:
@@ -243,7 +338,7 @@ class KubernetesAuditResult:
         return {"context": self.context, "mode": self.mode, "enforcement": self.enforcement,
                 "would_restrict": self.would_restrict, "exempt": self.exempt,
                 "control_plane": self.control_plane, "missing": self.missing,
-                "findings": self.findings}
+                "findings": self.findings, "gitops": self.gitops}
 
 
 def audit(inventory: dict[str, Any], model: IdentityModel, context: str = "") -> \
@@ -252,6 +347,9 @@ def audit(inventory: dict[str, Any], model: IdentityModel, context: str = "") ->
     sas, bindings = inventory.get("serviceaccounts", []), inventory.get("bindings", [])
     pod_sas = inventory.get("pod_serviceaccounts", {})
     access = inventory.get("access", {})
+    # an inventory saved by an earlier version has neither list: not checked is not clean
+    result.gitops = {"checked": "gitops_kinds" in inventory and "gitops_roles" in inventory,
+                     "kinds": inventory.get("gitops_kinds", []), "limits": GITOPS_LIMITS}
     bound: dict[tuple[str, str], list[str]] = {}
     for b in bindings:
         for s in b.get("subjects") or []:
@@ -289,6 +387,11 @@ def audit(inventory: dict[str, Any], model: IdentityModel, context: str = "") ->
                         "severity": "high", "detail": detail,
                         "why": "an identity the compiled policies restrict; admission cannot "
                                "see or stop this, so RBAC must not grant it"})
+            if grants := gitops_grants(inventory, ident):
+                result.findings.append({
+                    "identity": f"{ident['kind']}/{ident['id']}", "kind": GITOPS_CHECK,
+                    "severity": "high", "detail": f"{_GITOPS_DETAIL} ({'; '.join(grants)})",
+                    "why": _GITOPS_WHY})
         else:
             result.exempt.append(row)
 

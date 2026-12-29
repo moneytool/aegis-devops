@@ -1744,7 +1744,12 @@ def _run_audit_aws(args: argparse.Namespace) -> int:
 
 def _run_audit_kubernetes(args: argparse.Namespace) -> int:
     """``aegis audit-identity kubernetes``: read-only; exit 1 on a problem."""
-    from aegis_core.audit_kubernetes import InventoryError, audit, collect_inventory
+    from aegis_core.audit_kubernetes import (
+        GITOPS_CHECK,
+        InventoryError,
+        audit,
+        collect_inventory,
+    )
 
     model, warnings = _load_identity(args)
     try:
@@ -1779,11 +1784,22 @@ def _run_audit_kubernetes(args: argparse.Namespace) -> int:
         for m in result.missing:
             print(f"  MISSING {m['listed_as']}: {m['identity']} ({m['detail']})")
         by_identity: dict[str, list[str]] = {}
+        gitops = [f for f in result.findings if f["kind"] == GITOPS_CHECK]
         for f in result.findings:
-            by_identity.setdefault(f["identity"], []).append(f["kind"])
+            if f["kind"] != GITOPS_CHECK:
+                by_identity.setdefault(f["identity"], []).append(f["kind"])
         for identity, kinds in by_identity.items():
             print(f"  PROBLEM {identity} can: {', '.join(kinds)} (admission cannot see or stop "
                   "these; RBAC must not grant them to an identity the policies restrict)")
+        for f in gitops:
+            print(f"  PROBLEM {f['identity']} {f['detail']}: {f['why']}")
+        if not result.gitops["checked"]:
+            print("  GitOps objects NOT CHECKED: the inventory was saved by an earlier version; "
+                  "collect it again")
+        else:
+            print("  GitOps kinds in this cluster: "
+                  f"{', '.join(result.gitops['kinds']) or 'none of those looked for'}")
+        print(f"  GitOps check: {result.gitops['limits']}")
     for w in warnings:
         print(f"  warning: {w}")
     return 1 if result.problems else 0

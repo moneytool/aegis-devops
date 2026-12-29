@@ -107,7 +107,14 @@ import yaml
 from aegis_core.gitsource import GIT_PREFIX, SourceNotChecked, SourceRejected
 from aegis_core.gitsource import REASON_MESSAGES as GIT_REASON_MESSAGES
 from aegis_core.intent import InfrastructureIntent, canonical_key
-from aegis_core.parser import _KUBECTL_BUILTIN_NAMES, normalize_typed
+from aegis_core.parser import (
+    _KUBECTL_BUILTIN_NAMES,
+    is_manifest_pattern,
+    kubernetes_pattern,
+    kubernetes_patterns,
+    normalize_typed,
+    split_kubernetes_pattern,
+)
 from aegis_core.provenance import (
     CachingSourceFetcher,
     SourceFetcher,
@@ -437,15 +444,16 @@ def validate_constraint_dict(
     if data.get("scope") is not None and not isinstance(data["scope"], dict):
         return "scope must be a mapping"
     resource_pattern = data["resource_pattern"]
-    if resource_pattern != resource_pattern.lower() and warnings is not None:
+    # the kind of a kubernetes rule is read in any case (kubernetes_pattern); its name is not
+    compared = (kubernetes_pattern(resource_pattern) if data["provider"] == "kubernetes"
+                else resource_pattern)
+    if compared != compared.lower() and warnings is not None:
         # REVIEW-4 extras / adversarial 'evade-case-variant': the parser
         # normalises a kubectl resource *kind* to lower-case (parser.py
-        # `_split_resource_token`), so an intent built via the CLI never
-        # carries an upper-case kind. But `resource_matches` uses a
-        # case-sensitive fnmatch, so a constraint author who writes
-        # `resource_pattern: "Deployment/*"` writes a rule that then never
-        # fires against any CLI-derived intent (which is always
-        # lower-case) -- a self-inflicted authoring mistake, not an
+        # `_split_resource_token`), and `resource_matches` reads the kind of a
+        # kubernetes rule the same way, but names are compared with a
+        # case-sensitive fnmatch, so `deployment/Web` never fires against
+        # `deployment/web` -- a self-inflicted authoring mistake, not an
         # attacker-controlled evasion, but worth a load-time nudge.
         warnings.append(f"resource_pattern is matched case-sensitively: {resource_pattern!r}")
     reason = _validate_time_window(data.get("time_window"), default_tz, tzdata_available)
@@ -730,13 +738,18 @@ def _time_window_matches(
 def resource_matches(pattern: str, intent: InfrastructureIntent) -> bool:
     """``fnmatch`` of ``pattern`` against every alias of the intent's
     resource (:meth:`InfrastructureIntent.resource_aliases`), so
-    ``aws_db_instance.*`` matches ``module.app.aws_db_instance.main``."""
+    ``aws_db_instance.*`` matches ``module.app.aws_db_instance.main``. The kind of a
+    kubernetes pattern may be a plural, a short name or group-qualified
+    (:func:`aegis_core.parser.kubernetes_pattern`); the pattern as written still counts, for
+    an intent that was not made by the parser."""
     if intent.provider == "azure" or (intent.provider == "github"
                                       and intent.resource.startswith("repo/")):
         # Azure resource names and GitHub owner/repo are compared without case
         return any(fnmatch.fnmatchcase(alias.casefold(), pattern.casefold())
                    for alias in intent.resource_aliases())
-    return any(fnmatch.fnmatch(alias, pattern) for alias in intent.resource_aliases())
+    patterns = (kubernetes_patterns(pattern, intent.params) if intent.provider == "kubernetes"
+                else {pattern})
+    return any(fnmatch.fnmatch(alias, p) for alias in intent.resource_aliases() for p in patterns)
 
 
 def _pattern_may_start_with(pattern: str, prefix: str) -> bool:
@@ -877,7 +890,16 @@ def _may_be_unresolved_target(pattern: str, intent: InfrastructureIntent) -> boo
     """Whether a rule on ``pattern`` that does not match ``intent`` may still be about
     what it reaches when the tool runs."""
     target = intent.params.get("resolved_at_runtime")
-    return ((isinstance(target, dict) and _may_be_runtime_target(pattern, target))
+    patterns = [pattern]
+    if intent.provider == "kubernetes":
+        patterns = [kubernetes_pattern(pattern)]
+        if _names_another_group(pattern):
+            # `service.serving.knative.dev` is a custom kind, which a command may give by a
+            # short name; without its group it would count as the core Service, which may not
+            # (and `manifest.example.com` as a file)
+            patterns.append(pattern)
+    return ((isinstance(target, dict) and any(_may_be_runtime_target(p, target)
+                                              for p in patterns))
             or _may_be_possible_resource(pattern, intent))
 
 
@@ -887,7 +909,7 @@ def _may_be_about_target(pattern: str, intent: InfrastructureIntent) -> bool:
     if resource_matches(pattern, intent):
         return True
     if intent.params.get("manifest_not_inspected") is True:
-        return not pattern.startswith("manifest/")
+        return not is_manifest_pattern(pattern, intent.provider)
     return _may_be_unresolved_target(pattern, intent)
 
 
@@ -966,6 +988,23 @@ def _kind_is_cluster_scoped(resource: str) -> bool:
     return entry is not None and entry[2] is False
 
 
+def _names_another_group(pattern: str) -> bool:
+    """Whether a kubernetes pattern gives the name of a built-in kind, or the word for a
+    manifest file, with the API group of another kind."""
+    from aegis_core.compile.kubernetes import builtin_group  # local: it imports this module
+
+    kind, _word, group, _rest = split_kubernetes_pattern(pattern)
+    return group is not None and (kind == "manifest" or (
+        kind in _KUBECTL_BUILTIN_NAMES and not builtin_group(kind, group)))
+
+
+def is_cluster_scoped(intent: InfrastructureIntent) -> bool:
+    """Whether what a kubernetes command names is known to have no namespace: a built-in
+    cluster-scoped kind, and not one the command gives another API group
+    (``nodes.example.com``, ``metadata["api_group"]``), whose scope no table here has."""
+    return _kind_is_cluster_scoped(intent.resource) and "api_group" not in intent.metadata
+
+
 def namespace_unresolved(intent: InfrastructureIntent) -> bool:
     """Whether a Kubernetes/Helm intent's namespace is unknown: none was
     given (``kubectl`` would use the kubeconfig context's, which the argv
@@ -973,7 +1012,7 @@ def namespace_unresolved(intent: InfrastructureIntent) -> bool:
     cluster-scoped kind, which has no namespace."""
     if intent.provider not in _NAMESPACED_PROVIDERS:
         return False
-    if _kind_is_cluster_scoped(intent.resource):
+    if is_cluster_scoped(intent):
         return False
     if intent.metadata.get("all_namespaces"):
         return True
@@ -1585,7 +1624,7 @@ class ConstraintStore:
         return [
             c
             for c in self._candidates(intent)
-            if not c.resource_pattern.startswith("manifest/")
+            if not is_manifest_pattern(c.resource_pattern, c.provider)
             and not resource_matches(c.resource_pattern, intent)
             and self._applies_apart_from_resource(c, intent, now)
         ]

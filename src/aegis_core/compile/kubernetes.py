@@ -37,6 +37,12 @@ from aegis_core.compile.unresolved import (
     reading_lines,
 )
 from aegis_core.identity import IdentityModel
+from aegis_core.parser import (
+    _KUBECTL_CATEGORIES,
+    is_manifest_pattern,
+    kubernetes_pattern,
+    split_kubernetes_pattern,
+)
 from aegis_core.store import ANY_ACTION, Constraint, VerifiedSnapshot, scope_value_matches
 
 API_VERSION = "admissionregistration.k8s.io/v1"
@@ -160,6 +166,55 @@ def plural_names(kind: str) -> list[str]:
     return [*names, kind] if kind.endswith("s") else names
 
 
+# The API groups that serve a built-in kind beside the one in REGISTRY.
+_OTHER_GROUPS = {"event": "events.k8s.io"}
+
+
+def builtin_group(kind: str, group: str) -> bool:
+    """Whether the API server serves the built-in ``kind`` in ``group``."""
+    return kind in REGISTRY and group in (REGISTRY[kind][0], _OTHER_GROUPS.get(kind))
+
+
+# Kind -> the kinds whose deletion also removes objects of it: a controller of the control plane,
+# which no policy restricts, deletes them when the other object is gone. Only what Kubernetes
+# itself does, one step at a time (_owners follows them); any object can be given an
+# owner (see NOT_ENFORCED_BY_THIS_LAYER).
+_GOES_WITH: dict[str, tuple[str, ...]] = {
+    "pod": ("deployment", "replicaset", "statefulset", "daemonset", "job", "cronjob",
+            "replicationcontroller", "node"),
+    "replicaset": ("deployment",),
+    "job": ("cronjob",),
+    "controllerrevision": ("statefulset", "daemonset"),
+    "persistentvolume": ("persistentvolumeclaim",),  # reclaim policy Delete
+    # a claim template with whenDeleted: Delete; a pod's ephemeral volume
+    "persistentvolumeclaim": ("statefulset", "pod"),
+    "resourceclaim": ("pod",),
+    "endpoints": ("service",),
+    "endpointslice": ("service", "endpoints"),
+    "ipaddress": ("service",),  # its cluster IP
+    "secret": ("serviceaccount",),  # its token Secrets
+    "podcertificaterequest": ("pod",),
+    "volumeattachment": ("pod",),  # detached when the last pod is gone
+    "apiservice": ("customresourcedefinition",),
+    "csinode": ("node",),
+    "lease": ("node",),
+    "resourceslice": ("node",),
+}
+
+
+def _owners(kind: str) -> list[str]:
+    """Every kind whose deletion can end in the deletion of a ``kind``, through others too: a
+    Deployment's pods take their ephemeral claims along, and a claim its volume."""
+    found: list[str] = []
+    todo = list(_GOES_WITH.get(kind, ()))
+    while todo:
+        owner = todo.pop(0)
+        if owner not in found:
+            found.append(owner)
+            todo += _GOES_WITH.get(owner, ())
+    return found
+
+
 # Updates: every client spelling of "change this object" is an UPDATE at the API.
 _UPDATE_VERBS = frozenset({"update", "patch", "edit", "replace"})
 # Never admitted (reads) or not a write to the named object.
@@ -189,8 +244,22 @@ NOT_ENFORCED_BY_THIS_LAYER = (
     "admission policies either: RBAC on 'create' is the control.",
     "The control plane (system:* users other than ServiceAccounts, system:nodes and kube-system "
     "ServiceAccounts) is always exempt in deny-by-default; cascades it performs -- the "
-    "namespace controller emptying a namespace, garbage collection -- pass. Rules stop the "
-    "initiating request (a namespace DELETE is compiled from namespace-scoped delete rules).",
+    "namespace controller emptying a namespace, garbage collection -- pass, so only the request "
+    "that starts one can be stopped. A namespace DELETE is denied by a delete rule on every kind "
+    "and name (*/*; scoped to a namespace, it denies deleting that namespace) and by a rule on "
+    "the Namespace object. A delete rule on some kinds or names, with or without a namespace "
+    "scope, does not deny it; its record says so under \"not covered\", with the other "
+    "deletions this compiler knows Kubernetes to make when another object is deleted.",
+    "Objects also go, change or appear without a request on them in ways no record lists: an "
+    "agent that may update an object can give it an owner that does not exist, and garbage "
+    "collection then deletes it; scaling down a workload, a NoExecute taint, a ttl or a new pod "
+    "template replaces or deletes pods; an operator does the same for what it owns; "
+    "and Kubernetes may delete more with another object than this compiler knows.",
+    "A controller applies what an object tells it to, with its own identity. An agent that may "
+    "write the objects of a GitOps controller (Argo CD Applications, Flux Kustomizations and "
+    "HelmReleases, their sources) can change a protected object through it. aegis audit-identity "
+    "kubernetes lists the identities whose RBAC allows that. A rule denies such a write only if it "
+    "covers the kind and the way it is written (apply, create, edit, patch, replace, delete).",
     "exec into a pod that runs as another ServiceAccount: CONNECT carries no pod spec.",
     "Reads (get, logs) are never admitted.",
 )
@@ -203,6 +272,16 @@ DRY_RUN = (
     "as that request and denies it where it denies the real one. The client hook allows a dry "
     "run whatever a rule says, so the two layers differ on it. kubectl --dry-run=client sends "
     "no write, and no policy sees it.")
+
+
+# How to read a "not covered" line, beside the shared sentences of unresolved.READING.
+NOT_COVERED = (
+    "- **not covered**: another request that also removes what the rule protects. The policy "
+    "denies a deletion of the object itself, by name or in a collection, and does not look at "
+    "this other request. The client hook does not refuse it under this rule either (but for a rule "
+    "on every kind in a namespace it does when the command gives that namespace with a needless "
+    "-n). Another rule may cover it. A rule is `exact` only when no such request is known; the end "
+    "of this file has what no record lists.")
 
 
 def _cel(value: str) -> str:
@@ -577,6 +656,7 @@ class _Rule:
     namespaces: list[str] | None = None
     enforced: list[dict[str, Any]] = field(default_factory=list)
     not_enforced: list[str] = field(default_factory=list)
+    not_covered: list[str] = field(default_factory=list)
     over: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     policy: str | None = None
@@ -615,7 +695,7 @@ class _Rule:
 
         kind = _CLIENT_CREATES.get(verb)
         return (kind is not None and "create" in self.c.actions
-                and fnmatch.fnmatch(f"{kind}/x", self.c.resource_pattern))
+                and fnmatch.fnmatch(f"{kind}/x", kubernetes_pattern(self.c.resource_pattern)))
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"id": self.c.id, "effect": self.c.effect, "status": self.status}
@@ -624,7 +704,8 @@ class _Rule:
         if self.enforced:
             d["enforced"] = self.enforced
             d["policy"] = self.policy
-        for key, value in (("not_enforced", self.not_enforced), ("over_enforced", self.over),
+        for key, value in (("not_enforced", self.not_enforced),
+                           ("not_covered", self.not_covered), ("over_enforced", self.over),
                            ("notes", self.notes)):
             if value:
                 d[key] = value
@@ -636,30 +717,97 @@ class _Rule:
 
 
 def _kinds_for(pattern: str) -> tuple[list[tuple[str, str, bool, frozenset[str], str]],
-                                      str | None, str]:
-    """``(kinds, over-note, name glob)`` for a resource pattern: each kind as
-    ``(kind, group, resource, namespaced, flags)``; kind ``*`` is every
-    resource."""
-    kind_glob, _, name = pattern.partition("/")
-    name = name or "*"
+                                      str | None, str | None, str]:
+    """``(kinds, over-note, not-enforced-note, name glob)`` for a resource pattern: each kind as
+    ``(kind, group, resource, namespaced, flags)``; kind ``*`` is every resource. A kind given
+    with an API group that is not its built-in one is another kind, labelled ``kind.group``."""
+    kind_glob, word, given, rest = split_kubernetes_pattern(pattern)
+    name = rest[1:] or "*"
     if kind_glob == "*":
-        return [("*", "*", "*", True, frozenset())], None, name
+        return [("*", "*", "*", True, frozenset())], None, None, name
     if set("*?[") & set(kind_glob):
         hits = [(k, g, r, ns, f) for k, (g, r, ns, f) in sorted(REGISTRY.items())
                 if fnmatch.fnmatchcase(k, kind_glob)]
-        return hits, (f"kind pattern {kind_glob!r} is compiled for the known kinds it matches "
-                      f"({', '.join(h[0] for h in hits) or 'none'}); others are client-side "
-                      "only"), name
+        return hits, None, (
+            f"kind pattern {kind_glob!r} is compiled for the known kinds it matches "
+            f"({', '.join(h[0] for h in hits) or 'none'}); others are client-side only"), name
     if kind_glob in REGISTRY:
         g, r, ns, f = REGISTRY[kind_glob]
-        return [(kind_glob, g, r, ns, f)], None, name
-    plurals = plural_names(kind_glob)
-    return [(kind_glob, "*", plural, True, frozenset()) for plural in plurals], (
-        f"{kind_glob!r} is not a built-in kind this compiler knows: compiled as resource "
-        f"{' and '.join(map(repr, plurals))} in any API group, which may also match another "
-        "group's resource of that name; if its CustomResourceDefinition has another plural, "
-        "or if it is cluster-scoped and the rule names a namespace, this policy does not match it"
-        ), name
+        if given is None or builtin_group(kind_glob, given):
+            return [(kind_glob, given or g, r, ns, f)], None, None, name
+    if given is None:
+        given, label = "*", kind_glob
+        where, over = "in any API group", (
+            f"{kind_glob!r} is not a built-in kind this compiler knows: it is compiled in any API "
+            "group, which may also match another group's resource of that name")
+    else:
+        label = f"{word}.{given}"
+        where, over = f"in the API group {given!r}", (
+            f"{label}: the client hook does not keep the API group of a command, so it applies "
+            f"this rule to every kind it reads as {kind_glob!r}")
+    plurals = plural_names(word)
+    return [(label, given, plural, True, frozenset()) for plural in plurals], over, (
+        f"{label}: compiled as resource {' and '.join(map(repr, plurals))} {where}, which nothing "
+        "here checks against a cluster. If its CustomResourceDefinition has another plural, if "
+        "the rule gives a short name, or if the kind is cluster-scoped and the rule names a "
+        "namespace, this policy does not match it. Compare with `kubectl api-resources`"), name
+
+
+def _uncovered_deletions(rule: _Rule, name: str, cascade: bool) -> None:
+    """Records the deletions that remove what a delete rule protects while its policy does not look
+    at them: a namespace's, and an owner's (_GOES_WITH). The client lets them through too."""
+    entries = [e for e in rule.enforced
+               if e["action"] in ("delete", ANY_ACTION) and not e.get("cascade")]
+    known = {kind: (resource, namespaced) for kind, _g, resource, namespaced, _f in rule.kinds}
+    every_name = not name.strip("*")
+    denied = {e["kind"] for e in entries} if every_name else set()
+
+    def looks_at(kind: str) -> bool:
+        """Whether the policy denies every deletion of ``kind`` that can take a protected
+        object along (an owner with a namespace is in the namespace of what it owns)."""
+        return bool(denied & {kind, "*"}) and not (rule.namespaces and not REGISTRY[kind][2])
+
+    def add(entry: dict[str, Any], resource: str) -> None:
+        listed = entry.setdefault("except", [])
+        if f"DELETE {resource}" not in listed:
+            listed.append(f"DELETE {resource}")
+
+    # a volume is in no namespace, but the claim it goes with is in one
+    inside = [e for e in entries if known[e["kind"]][1]
+              or any(REGISTRY[k][2] for k in _owners(e["kind"]))]
+    if inside and not cascade and not looks_at("namespace"):
+        kinds = ", ".join(dict.fromkeys(
+            "object" if e["kind"] == "*" else e["kind"] for e in inside))
+        where = " or ".join(f"namespace/{n}" for n in rule.namespaces or ["*"])
+        rule.not_covered.append(
+            f"{kinds}: DELETE namespaces. Deleting a namespace removes everything in it and what "
+            "goes with that, and neither this policy nor the client hook refuses that under this "
+            f"rule. A `delete` rule on {where} without a namespace scope does")
+        for e in inside:
+            add(e, "namespaces")
+    for e in entries:
+        kind = e["kind"]
+        if kind == "*":
+            # an owner with a covered name is denied, unless it is outside the namespace
+            by = tuple(dict.fromkeys(("customresourcedefinition", *(
+                k for owners in _GOES_WITH.values() for k in owners))))
+            text = ("a CustomResourceDefinition takes every object of its kind along, and "
+                    "Kubernetes deletes what goes with one of the others")
+        elif kind in REGISTRY:
+            by = tuple(_owners(kind))
+            text = f"Kubernetes deletes a {kind} that goes with one of these"
+        else:
+            by = ("customresourcedefinition",)
+            text = "a CustomResourceDefinition takes every object of its kind along"
+        by = [k for k in by if not looks_at(k)]
+        if not by:
+            continue
+        requests = ", ".join(f"DELETE {REGISTRY[k][1]}" for k in by)
+        rule.not_covered.append(
+            f"{'object' if kind == '*' else kind}: {requests}. {text[0].upper()}{text[1:]}, and "
+            "neither this policy nor the client hook refuses that under this rule")
+        for k in by:
+            add(e, REGISTRY[k][1])
 
 
 def _scope(rule: _Rule, target: KubernetesTarget) -> None:
@@ -702,6 +850,9 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
         rule.status, rule.reason = "not-applicable", (
             f"provider {c.provider}: not compiled by the kubernetes target")
         return rule
+    as_read = kubernetes_pattern(c.resource_pattern)
+    if as_read != c.resource_pattern:
+        rule.notes.append(f"{c.resource_pattern!r} is read as {as_read!r}")
     _scope(rule, target)
     if rule.reason:
         rule.status = "not-applicable"
@@ -719,16 +870,26 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
     if rule.not_enforced:
         rule.status = "not-enforced"
         return rule
-    if c.resource_pattern.startswith("manifest/"):
+    if is_manifest_pattern(c.resource_pattern, c.provider):
         rule.status = "not-enforced"
         rule.not_enforced.append("manifest files are a client-side notion; write rules on the "
                                  "kinds they contain")
         return rule
 
-    kinds, kind_note, name = _kinds_for(c.resource_pattern)
+    category, _word, group, _rest = split_kubernetes_pattern(c.resource_pattern)
+    if category in _KUBECTL_CATEGORIES and group is None:  # all.example.com is a kind called All
+        rule.status = "not-enforced"
+        rule.not_enforced.append(
+            f"{category!r} is a kubectl category, which no request names; write rules on its kinds "
+            f"({', '.join(_KUBECTL_CATEGORIES[category])})")
+        return rule
+
+    kinds, over, missing, name = _kinds_for(c.resource_pattern)
     rule.kinds = kinds
-    if kind_note:
-        (rule.not_enforced if "client-side" in kind_note else rule.over).append(kind_note)
+    if over:
+        rule.over.append(over)
+    if missing:
+        rule.not_enforced.append(missing)
     verbs = sorted(c.actions)
     disjuncts: list[str] = []
     rules_by_group: dict[tuple[str, str], set[str]] = {}
@@ -785,6 +946,8 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
                 rule.client_verbs |= _client_verbs(cl, verb, kind, flags)
             disjuncts.append("(" + " || ".join(parts) + ")")
             rule.enforced.append({"kind": kind, "action": verb, "requests": requests})
+            if kind != "*" and kind not in REGISTRY:
+                rule.enforced[-1]["resource_unconfirmed"] = True
             if verb == "rollout-undo":
                 # admission sees the resulting template UPDATE, not the kubectl
                 # verb that caused it (review of #20)
@@ -835,6 +998,7 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
     if not disjuncts and cascade is None:
         rule.status = "not-enforced"
         return rule
+    _uncovered_deletions(rule, name, cascade is not None)
     match = []
     if disjuncts:
         body = " || ".join(disjuncts)
@@ -864,7 +1028,7 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
     rule.resource_rules = [
         {"apiGroups": [g], "apiVersions": ["*"], "operations": sorted(ops), "resources": [r]}
         for (g, r), ops in sorted(rules_by_group.items())]
-    if rule.not_enforced:
+    if rule.not_enforced or rule.not_covered:
         rule.status = "partial"
     elif rule.over:
         rule.status = "over-enforced"
@@ -873,6 +1037,7 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
     # a kind compiled under two resource names repeats what is said about it
     rule.over = list(dict.fromkeys(rule.over))
     rule.not_enforced = list(dict.fromkeys(rule.not_enforced))
+    rule.not_covered = list(dict.fromkeys(rule.not_covered))
     return rule
 
 
@@ -1026,6 +1191,7 @@ def _coverage_md(cov: dict[str, Any]) -> str:
     lines += [f"| {k} | {v} |" for k, v in cov["summary"].items()]
     lines += no_policy_lines(cov["rules"])
     lines += reading_lines("RBAC", "`-n work`, `--server-side`, `--force`")
+    lines.append(NOT_COVERED)
     lines += ["", "## Rules", ""]
     for r in cov["rules"]:
         if r["status"] == "not-applicable":
@@ -1035,9 +1201,13 @@ def _coverage_md(cov: dict[str, Any]) -> str:
         for e in r.get("enforced", []):
             through = (f"; denied because this rule also names {', '.join(e['through'])}"
                        if "through" in e else "")
+            guess = "; resource name not confirmed" if e.get("resource_unconfirmed") else ""
+            gone = (f"; except when the object goes with {', '.join(e['except'])}"
+                    if "except" in e else "")
             lines.append(f"- enforced: {e['kind']} {e['action']} ({', '.join(e['requests'])}"
-                         f"{through})")
-        for key, label in (("not_enforced", "not enforced"), ("over_enforced", "over-enforced"),
+                         f"{through}{guess}{gone})")
+        for key, label in (("not_enforced", "not enforced"), ("not_covered", "not covered"),
+                           ("over_enforced", "over-enforced"),
                            ("notes", "note")):
             lines += [f"- {label}: {item}" for item in r.get(key, [])]
         widened = r["client_parity"]["widened_verbs"]

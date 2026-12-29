@@ -344,8 +344,8 @@ is discarded and gets no vote by default (and, under `--on-untrusted-match escal
 contributes ESCALATE but never BLOCK), that each argv-evasion shape now hits the rule its
 author would expect, and that the matcher behaves correctly under the evasion attempts.
 `evade-case-variant` used to be an `xfail`; it is now a passing test, because the parser
-lower-cases resource kinds and an upper-case `resource_pattern` warns at load — the
-matcher itself is still case-sensitive on names.
+lower-cases resource kinds, the kind of a Kubernetes rule is read in any case, and an upper-case
+name in `resource_pattern` warns at load — the matcher itself is still case-sensitive on names.
 
 ```bash
 venv/bin/python -m pytest tests/test_adversarial.py -v

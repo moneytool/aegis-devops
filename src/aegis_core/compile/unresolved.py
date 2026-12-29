@@ -28,13 +28,14 @@ from functools import lru_cache
 from typing import Any
 
 from aegis_core.intent import InfrastructureIntent, canonical_key
+from aegis_core.parser import is_manifest_pattern
 from aegis_core.store import (
     _SCOPE_KEY_ALIASES,
     ANY_ACTION,
     Constraint,
-    _kind_is_cluster_scoped,
     _may_be_unresolved_target,
     _unresolved_scope_keys,
+    is_cluster_scoped,
     resource_matches,
     scope_matches,
 )
@@ -122,7 +123,7 @@ def _asks(c: Constraint, intent: InfrastructureIntent, given: set[str]) -> set[s
         return {f"{key}-unresolved" for key in unknown} or None
     notes = set()
     if (intent.params.get("manifest_not_inspected") is True
-            and not c.resource_pattern.startswith("manifest/")):
+            and not is_manifest_pattern(c.resource_pattern, c.provider)):
         notes.add(MANIFEST)
     if _may_be_unresolved_target(c.resource_pattern, intent):
         notes.add(TARGET)
@@ -163,7 +164,8 @@ def coverage_lines(rule: dict[str, Any]) -> list[str]:
 # Said once in ``coverage.md``, before the rules: what its records leave a reader to guess.
 READING = (
     "**not enforced**: this policy lets the request through, and the server accepts it unless "
-    "{access} or another policy refuses it. The client hook still refuses it or asks.",
+    "{access} or another policy refuses it. The client hook refuses it or asks only where "
+    "the rule applies to the command, and lets it through elsewhere.",
     "**client unresolved**: the client asks a person because it cannot tell what the command "
     "reaches. The listed forms are not exact strings: upper-case words stand for any value, and a "
     "command with more flags ({flags}) or with its flags in another "
@@ -321,8 +323,9 @@ def _read(argv: tuple[str, ...],
 def _raw_path(kind: str) -> str:
     from aegis_core.compile.kubernetes import REGISTRY, plural_names  # local: a cycle
 
+    word, _dot, given = kind.partition(".")  # a kind given with its API group
     group, resource, namespaced, _flags = REGISTRY.get(
-        kind, ("example.com", plural_names(kind)[0], True, frozenset()))
+        kind, (given or "example.com", plural_names(word)[0], True, frozenset()))
     root = f"/apis/{group}/v1" if group else "/api/v1"
     return f"{root}{'/namespaces/ns' if namespaced else ''}/{resource}"
 
@@ -424,7 +427,7 @@ def _client_notes(c: Constraint, argv: tuple[str, ...],
     for intent in _read(argv, where):
         if intent.provider != "kubernetes" or not {intent.action, ANY_ACTION} & c.actions:
             continue
-        if "namespace" in c.scope and _kind_is_cluster_scoped(intent.resource):
+        if "namespace" in c.scope and is_cluster_scoped(intent):
             continue  # it has no namespace, so the rule never matches it
         found = _asks(c, intent, given)
         if found is None:
@@ -492,11 +495,14 @@ def _kubernetes_record(
             # `widgets` may be the plural or short name of any custom kind: tried as the
             # plural, on a name the rule matches
             name = _probe_names("", c.resource_pattern)[-1]
+            word = rule_kind.partition(".")[0]
+            # a built-in name in another API group: its own plural is read as the built-in kind
+            other = _PROBE if _is_builtin(word) else plural_names(word)[0]
             for verb, rest in _OTHER_NAME.items():
                 if rule_action not in (verb, ANY_ACTION) or verb not in _KUBECTL_CUSTOM_KIND_VERBS:
                     continue
                 for attempt in _kubectl_tries(f"{verb} KIND NAME{rest}", c.scope, given):
-                    tried = _fill(attempt, plural_names(rule_kind)[0], "", name)
+                    tried = _fill(attempt, other, "", name)
                     if (TARGET, verb) in _client_notes(c, tried):
                         record.add(TARGET, {rule_action}, [
                             f"kubectl {verb} with another name of {rule_kind} (its plural or "

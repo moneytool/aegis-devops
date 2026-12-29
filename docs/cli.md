@@ -318,6 +318,17 @@ copy saved with `--save-inventory`):
   RoleBinding grants it in one namespace). Note that the built-in `edit` and `admin` roles
   include impersonating ServiceAccounts in their namespace. A review that fails (no right to
   run it) is an error, never a "no".
+- **GitOps objects** (`steer-gitops-controller`, a problem): an identity the policies restrict that
+  RBAC lets create, update, patch or delete an Argo CD Application, ApplicationSet or AppProject, or
+  a Flux Kustomization, HelmRelease or source. The controller applies such an object with its own
+  identity. That is a possible route to a protected object, open if no policy denies the write
+  and such a controller runs and may change that object. Read from the roles and bindings, by name
+  and namespace, for the kinds whose CustomResourceDefinition is installed. The output has what the check can and cannot find (`gitops.limits`): it does not know whether a
+  compiled rule already denies the write, whether a controller runs, is trusted or watches the
+  namespace, and it does not see rights from an authorizer other than RBAC, writes to the
+  repository, a controller's own API, or other controllers of this sort. With an inventory saved
+  by an earlier version `gitops.checked` is false. The collector now also lists
+  CustomResourceDefinitions and, if there is a GitOps kind, roles and cluster roles.
 
 ## Compound commands
 

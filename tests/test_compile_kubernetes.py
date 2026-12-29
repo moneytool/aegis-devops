@@ -138,7 +138,7 @@ def test_delete_rules_read_the_name_and_cover_evictions(tmp_path):
     assert 'variables.sub == "eviction"' in expr
     rules = _policy(r, "p")["spec"]["matchConstraints"]["resourceRules"]
     assert {tuple(x["resources"]) for x in rules} == {("pods",), ("pods/eviction",)}
-    assert _cov(r, "p")["status"] == "exact"
+    assert _cov(r, "p")["status"] == "partial"  # pods also go with their namespace or owner
 
 
 @pytest.mark.parametrize("verb, kind, needle", [
@@ -224,9 +224,11 @@ def test_a_rule_on_every_kind_names_the_kinds_no_policy_sees(tmp_path, verb, sco
 
 
 @pytest.mark.parametrize("verb, scope", [("delete", {"namespace": "prod"}), ("run", {})])
-def test_a_rule_on_every_kind_that_covers_none_of_them_stays_exact(tmp_path, verb, scope):
+def test_a_rule_on_every_kind_that_covers_none_of_them_names_none(tmp_path, verb, scope):
     cov = _cov(_compile(tmp_path, _rule("all", "*/*", [verb], scope=scope)), "all")
-    assert cov["status"] == "exact" and "not_enforced" not in cov
+    # custom objects in the namespace go with their CustomResourceDefinition, which has none
+    assert cov["status"] == ("partial" if verb == "delete" else "exact")
+    assert "not_enforced" not in cov and ("not_covered" in cov) is (verb == "delete")
 
 
 @pytest.mark.parametrize("kind", ["validatingwebhookconfiguration",
@@ -243,10 +245,10 @@ def test_webhook_configurations_are_enforced(tmp_path, kind):
     assert kind not in str(_cov(_compile(tmp_path, _rule("a", "*/*", ["*"])), "a"))
 
 
-def test_unknown_kinds_are_over_enforced_across_groups(tmp_path):
+def test_unknown_kinds_are_compiled_across_groups(tmp_path):
     r = _compile(tmp_path, _rule("cert", "certificate/*", ["delete"]))
     cov = _cov(r, "cert")
-    assert cov["status"] == "over-enforced" and "any API group" in cov["over_enforced"][0]
+    assert cov["status"] == "partial" and "any API group" in cov["over_enforced"][0]
     rules = _policy(r, "cert")["spec"]["matchConstraints"]["resourceRules"]
     assert rules == [{"apiGroups": ["*"], "apiVersions": ["*"], "operations": ["DELETE"],
                       "resources": ["certificates"]}]
@@ -276,8 +278,8 @@ def test_a_custom_kind_is_compiled_under_its_likely_plurals(tmp_path, kind, reso
     r = _compile(tmp_path, _rule("r", f"{kind}/*", ["delete"]))
     rules = _policy(r, "r")["spec"]["matchConstraints"]["resourceRules"]
     assert sorted(x["resources"][0] for x in rules) == sorted(resources)
-    (over,) = _cov(r, "r")["over_enforced"]
-    assert "has another plural" in over
+    (missing,) = _cov(r, "r")["not_enforced"]
+    assert "has another plural" in missing
 
 
 def test_a_rule_that_compiles_to_nothing_says_so(tmp_path):
@@ -314,7 +316,7 @@ def test_env_cluster_and_other_scopes(tmp_path):
     assert _cov(_compile(tmp_path, prod, env=None), "p")["status"] == "over-enforced"
     other = _rule("o", "node/*", ["delete"], scope={"context": "staging"})
     assert _cov(_compile(tmp_path, other), "o")["status"] == "not-applicable"
-    wide = _rule("w", "pod/*", ["delete"], scope={"all": True})
+    wide = _rule("w", "node/*", ["delete"], scope={"all": True})
     assert _cov(_compile(tmp_path, wide), "w")["status"] == "over-enforced"
 
 
@@ -558,11 +560,11 @@ def test_every_kubectl_command_is_placed():
     ("node/*", "cordon", "exact", ["apply", "drain", "edit", "patch", "replace"]),
     ("node/*", "uncordon", "exact", _WRITERS),
     ("node/*", "taint", "exact", _WRITERS),
-    ("deployment/*", "delete", "exact", ["apply", "replace"]),
-    ("pod/*", "delete", "exact", ["apply", "create", "debug", "drain", "replace", "run"]),
+    ("deployment/*", "delete", "partial", ["apply", "replace"]),
+    ("pod/*", "delete", "partial", ["apply", "create", "debug", "drain", "replace", "run"]),
     ("pod/*", "create", "exact", ["apply", "debug", "replace", "run"]),
     ("service/*", "create", "exact", ["apply", "replace", "run"]),
-    ("service/*", "delete", "exact", ["apply", "replace", "run"]),
+    ("service/*", "delete", "partial", ["apply", "replace", "run"]),
     ("horizontalpodautoscaler/*", "create", "exact", ["apply", "replace"]),
     ("role/*", "create", "exact", ["apply", "auth", "replace"]),
     ("pod/*", "exec", "exact", ["cp", "create"]),
@@ -738,7 +740,7 @@ def test_client_parity_is_in_the_report_for_review(tmp_path):
             "when they send a request it covers") in report
     assert report.count("client parity") == 1
     cov = json.loads(r.files["coverage.json"])
-    assert {x["id"]: x["status"] for x in cov["rules"]} == {"same": "exact", "wide": "exact"}
+    assert {x["id"]: x["status"] for x in cov["rules"]} == {"same": "partial", "wide": "exact"}
 
 
 @pytest.mark.parametrize("verb", ["set-env", "set-resources"])
