@@ -7,6 +7,7 @@ import json
 import pytest
 from test_compile_kubernetes import _compile, _cov, _expr, _policy, _rule
 
+from aegis_core.compile.kubernetes import REGISTRY
 from aegis_core.interceptor import AegisInterceptor
 from aegis_core.ledger import DecisionLedger
 from aegis_core.parser import _KUBECTL_BUILTIN_KINDS, from_kubectl_multi
@@ -441,6 +442,15 @@ def test_files_raw_paths_and_prune_meet_the_same_rules(head):
     ("*.v1beta2.apps/*", "delete deploy a -n prod", "BLOCK"),
     ("*.v1./*", "delete po a -n prod", "BLOCK"),
     ("*.v1./*", "delete deploy a -n prod", "ALLOW"),
+    ("*.v13./*", "delete pods.v1. a -n prod", "BLOCK"),
+    ("*.v13.apps/*", "delete deployments.v1.apps a -n prod", "BLOCK"),
+    ("*.v1beta13.apps/*", "delete deployments.v1.apps a -n prod", "BLOCK"),
+    ("*.v13.apps/*", "delete ingress a -n prod", "ALLOW"),
+    ("*.v13.networking/*", "delete ing a -n prod", "BLOCK"),
+    ("*.v13.example.com/*", "delete nodes.v2alpha1.example.com a -n prod", "BLOCK"),
+    # no version, so part of a group no built-in kind has
+    ("*.v1alpha.apps/*", "delete deploy a -n prod", "ALLOW"),
+    ("*.version1.apps/*", "delete deploy a -n prod", "ALLOW"),
     ("deployments.v?.apps/a", "delete deploy --all -n prod", "ESCALATE"),
     ("deployment/*", "delete deploy.app a -n prod", "BLOCK"),
     ("application.argoproj.io/*", "delete apps.argo a -n prod", "ESCALATE"),
@@ -456,9 +466,16 @@ ABOUT_IT = [f"{head}/{name}" for name in ("a", "*") for head in (
     "deployment", "deploy", "Deployments", "deployment.apps", "deployments.v1.apps",
     "deployments.app", "*", "d*", "*.apps", "*.v1.apps", "*.v?.apps", "*.*.apps", "deploy*.apps",
     "deploy*.v1.apps", "deployments.*", "deployments.*.apps", "deploy.v1.*", "*.app*",
-    "[d]eployments.apps", "d*.v1beta1.a*")]
+    "[d]eployments.apps", "d*.v1beta1.a*",
+    # any version, whatever the command gives: it is not compared
+    "deployments.v100.apps", "*.v13.apps", "*.v100.apps", "*.v1beta13.apps", "*.v2alpha1.apps",
+    "*.v*.apps", "*.v1*.apps", "*.v[0-9][0-9].apps", "*.v?beta*.apps", "deploy*.v0.apps",
+    # the start of the group, a version alone, and a kind with a wildcard in upper case
+    "*.app", "*.v13.a", "*.v13", "deployments.v13", "Deploy*", "*.V13.APPS")]
 REACHING_IT = ["deployment", "deploy", "DEPLOYMENTS", "deployments.apps", "deployment.v1.apps",
-               "deploy.v1beta1.apps", "deployments.app", "deploy.app", "deployments.v1.app"]
+               "deploy.v1beta1.apps", "deployments.app", "deploy.app", "deployments.v1.app",
+               "deployments.v13.apps", "deploy.v100.apps", "deployments.v1beta13.apps",
+               "deployments.v2alpha1.apps", "deployments.v1"]
 
 
 @pytest.mark.parametrize("action", [v for v in VERBS if v != "describe"])
@@ -483,6 +500,70 @@ def test_the_policy_denies_what_the_client_does_for_every_such_rule(tmp_path, pa
     resources = {(x["apiGroups"][0], x["resources"][0])
                  for x in _policy(r, "r")["spec"]["matchConstraints"]["resourceRules"]}
     assert {("apps", "deployments"), ("*", "*")} & resources
+
+
+def test_the_reader_and_the_expression_agree_on_what_a_version_is():
+    """One drops the version of a kind with no wildcard, the other reads along a wildcard."""
+    import itertools
+
+    from aegis_core.parser import API_VERSION
+    from aegis_core.store import _GlobReader
+
+    pieces = ["v", "1", "0", "100", "alpha", "beta", "alph", "a", "."]
+    texts = {"".join(p) for n in range(6) for p in itertools.product(pieces, repeat=n)}
+    versions = [text for text in texts if API_VERSION.fullmatch(text)]
+    assert len(versions) > 100
+    for text in texts:
+        reader = _GlobReader(text)
+        assert reader.done(reader.read_version(reader.start)) is (text in versions), text
+
+
+@pytest.mark.parametrize("kind", ["deployment", "pod", "ingress", "event", "clusterrole"])
+@pytest.mark.parametrize("version", ["v1", "v13", "v100", "v1beta13", "v2alpha1"])
+def test_a_wildcard_rule_and_the_same_rule_without_one_agree(tmp_path, kind, version):
+    """`[d]eployments.v13.apps/*` is `deployments.v13.apps/*`, on the client and compiled."""
+    group, plural, *_ = REGISTRY[kind]
+    for word in (kind, plural):
+        plain, wild = (f"{w}.{version}.{group}/*" for w in (word, f"[{word[0]}]{word[1:]}"))
+        a, b = (_compile(tmp_path, _rule("r", p, ["delete"])) for p in (plain, wild))
+        assert _policy(a, "r")["spec"] == _policy(b, "r")["spec"]
+        for command in (f"delete {kind} a", f"delete {plural}.v1.{group} a",
+                        f"delete {plural}.v7beta3.{group} --all"):
+            assert _verdict(_rule("r", plain, ["delete"]), command) == "BLOCK"
+            assert _verdict(_rule("r", wild, ["delete"]), command) == "BLOCK"
+
+
+def test_client_and_compiler_agree_on_generated_wildcard_rules():
+    """For wildcards put anywhere in the full spelling of any built-in kind, version included."""
+    import random
+
+    from aegis_core.compile.kubernetes import _kinds_for, builtin_groups
+
+    rnd = random.Random(20261228)
+    versions = ["v1", "v13", "v100", "v1beta13", "v2alpha1", "v0"]
+    blocked = 0
+    for _ in range(1500):
+        kind = rnd.choice(sorted(REGISTRY))
+        group = rnd.choice(builtin_groups(kind))
+        spellings = (kind, *_KUBECTL_BUILTIN_KINDS[kind])
+        head = list(f"{rnd.choice(spellings)}.{rnd.choice(versions)}.{group}")
+        for _ in range(rnd.randint(1, 3)):
+            at = rnd.randrange(len(head))
+            head[at:at + rnd.randint(1, 5)] = [rnd.choice(["*", "?", "[a-z]"])]
+        head = "".join(head)
+        if "." not in head:
+            continue
+        compiled = {hit[0] for hit in _kinds_for(f"{head}/*")[0]}
+        for other in (kind, rnd.choice(sorted(REGISTRY))):
+            word = rnd.choice((other, *_KUBECTL_BUILTIN_KINDS[other]))
+            command = f"delete {word}.{rnd.choice(versions)}.{rnd.choice(builtin_groups(other))} a"
+            said = _verdict(_rule("r", f"{head}/*", ["delete"]), command)
+            assert (said == "BLOCK") is bool(compiled & {other, "*"}), (head, command, said)
+            if said == "BLOCK":
+                blocked += 1
+                assert _verdict(_rule("r", f"{head}/a", ["delete"]),
+                                command.removesuffix(" a") + " --all") != "ALLOW", (head, command)
+    assert blocked > 300
 
 
 def test_a_wildcard_with_a_group_compiles_the_built_in_kinds_of_the_group(tmp_path):

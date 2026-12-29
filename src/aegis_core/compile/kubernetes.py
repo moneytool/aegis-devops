@@ -47,7 +47,7 @@ from aegis_core.store import (
     ANY_ACTION,
     Constraint,
     VerifiedSnapshot,
-    full_kind_names,
+    full_kind_matches,
     scope_value_matches,
 )
 
@@ -735,13 +735,15 @@ def _kinds_for(pattern: str) -> tuple[list[tuple[str, str, bool, frozenset[str],
     ``(kind, group, resource, namespaced, flags)``; kind ``*`` is every resource. A kind given
     with an API group that is not its built-in one is another kind, labelled ``kind.group``."""
     kind_glob, word, given, rest = split_kubernetes_pattern(pattern)
+    given = given or None  # a version alone (`deployments.v1`) says nothing of the group
     name = rest[1:] or "*"
     if kind_glob == "*":
         return [("*", "*", "*", True, frozenset())], None, None, name
     if set("*?[") & set(kind_glob):
+        globs = {kind_glob, pattern.partition("/")[0]}  # in lower case, and as written
         hits = [(k, g, r, ns, f) for k, (g, r, ns, f) in sorted(REGISTRY.items())
-                if fnmatch.fnmatchcase(k, kind_glob)
-                or ("." in kind_glob and fnmatch.filter(full_kind_names(k), kind_glob))]
+                if any(fnmatch.fnmatchcase(k, glob) or ("." in glob and full_kind_matches(glob, k))
+                       for glob in globs)]
         return hits, None, (
             f"kind pattern {kind_glob!r} is compiled for the known kinds it matches "
             f"({', '.join(h[0] for h in hits) or 'none'}); others are client-side only"), name
@@ -761,7 +763,7 @@ def _kinds_for(pattern: str) -> tuple[list[tuple[str, str, bool, frozenset[str],
             "or with another one")
     plurals = plural_names(word)
     # kubectl takes the start of a group, so `deployments.app` may be the built-in kind as well
-    builtin = [(kind_glob, *REGISTRY[kind_glob])] if given not in ("", "*") and any(
+    builtin = [(kind_glob, *REGISTRY[kind_glob])] if given != "*" and any(
         g.startswith(given) for g in builtin_groups(kind_glob)) else []
     return [*builtin, *((label, given, plural, True, frozenset()) for plural in plurals)], over, (
         f"{label}: compiled as resource {' and '.join(map(repr, plurals))} {where}, which nothing "
@@ -894,7 +896,7 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
         return rule
 
     category, _word, group, _rest = split_kubernetes_pattern(c.resource_pattern)
-    if category in _KUBECTL_CATEGORIES and group is None:  # all.example.com is a kind called All
+    if category in _KUBECTL_CATEGORIES and not group:  # all.example.com is a kind called All
         rule.status = "not-enforced"
         rule.not_enforced.append(
             f"{category!r} is a kubectl category, which no request names; write rules on its kinds "

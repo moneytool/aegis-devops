@@ -25,7 +25,9 @@ HEADS = [
     "all.example.com", "manifest.example.com", "widget.example.com", "widget.other.io",
     "service.serving.knative.dev", "application.argoproj.io",
     "n*", "d*", "node*.example.com", "*.example.com", "*.v1.example.com", "*.apps", "*.v1.apps",
-    "deploy*.apps", "deployments.*", "*.v1.", "*.other.io"]
+    "deploy*.apps", "deployments.*", "*.v1.", "*.other.io",
+    "deployments.v100.apps", "*.v13.apps", "*.v1beta13.apps", "*.v*.apps", "*.*.apps",
+    "*.v2alpha1.example.com", "*.v13.", "*.v13", "Deploy*", "*.networking"]
 WORDS = [
     "deployment", "deploy", "Deployments", "deployments.apps", "deploy.v1.apps", "deployments.app",
     "deploy.v1.app", "deployment.example.com", "pod", "pods.v1.", "po.example.com",
@@ -34,13 +36,16 @@ WORDS = [
     "clusterroles.rbac.authorization.k8s.io", "namespace", "ns", "namespace.example.com",
     "pvc", "svc", "services.serving.knative.dev", "all", "all.example.com", "manifest",
     "manifest.example.com", "widget", "widgets", "wdg", "widget.example.com",
-    "widgets.other.io", "applications.argo", "applications.argoproj.io"]
+    "widgets.other.io", "applications.argo", "applications.argoproj.io",
+    "deployments.v13.apps", "deploy.v100.apps", "deployments.v1beta13.apps", "pods.v13.",
+    "nodes.v2alpha1.example.com", "ing.networking", "deployments.v1alpha.apps"]
 FEW = ["deployment", "deployments.app", "deploy.v1.apps", "node", "nodes.example.com", "nodes.exam",
-       "namespace.example.com", "all.example.com", "widget.example.com", "wdg", "pod"]
+       "namespace.example.com", "all.example.com", "widget.example.com", "wdg", "pod",
+       "deployments.v13.apps"]
 FORMS = ["{w} a", "node/a {w}/a", "{w} --all", "{w} -l x=y", "configmap,{w} --all"]
 SPACES = ["", " -n prod", " -n dev", " --all-namespaces"]
 VERBS = {"delete": "", "patch": " -p {{}}", "edit": "", "scale": " --replicas=1",
-         "annotate": " k=v", "label": " k=v", "get": ""}
+         "annotate": " k=v", "label": " k=v", "get": "", "replace": None, "apply": None}
 OTHERS = [
     "delete ns prod", "delete ns --all", "delete ns.example.com prod -n dev",
     "delete namespace.example.com prod", "delete all.example.com prod", "delete -f x.yaml",
@@ -53,7 +58,26 @@ OTHERS = [
     "--prune-allowlist=example.com/v1/Node --prune-allowlist=apps/v1/Deployment"]
 
 
+# replace and apply name no object: a file or a path does.
+FILES = {
+    "replace": ["-f x.yaml", "-f a", "-k dir", "--force -f x.yaml", "-f x.yaml -f a", "-f -",
+                "--raw /apis/apps/v1/namespaces/prod/deployments/a -f x.yaml",
+                "--raw /apis/apps/v13/namespaces/prod/deployments/a -f x.yaml",
+                "--raw /apis/apps/v1/namespaces/dev/deployments/a -f x.yaml",
+                "--raw /apis/example.com/v2alpha1/nodes/a -f x.yaml",
+                "--raw /apis/example.com/v1/namespaces/prod/nodes/a -f x.yaml",
+                "--raw /apis/example.com/v1/namespaces/prod/alls/a -f x.yaml",
+                "--raw /api/v1/nodes/a -f x.yaml",
+                "--raw /api/v1/namespaces/prod/pods/a -f x.yaml"],
+    "apply": ["-f x.yaml", "-f a", "-k dir", "--server-side -f x.yaml", "-f x.yaml -f a", "-f -",
+              "--force -f x.yaml", "-f x.yaml -l a=b", "--prune -l a=b -f x.yaml",
+              *(f"{sub} {word}{sep}a" for sub in ("edit-last-applied", "view-last-applied")
+                for word in FEW for sep in (" ", "/")), "set-last-applied -f x.yaml"]}
+
+
 def _commands(verb):
+    if verb in FILES:
+        return [f"{verb} {rest}{space}" for rest in FILES[verb] for space in SPACES]
     words = WORDS if verb == "delete" else FEW
     commands = [f"{verb} {form.format(w=word)}{VERBS[verb].format()}{space}"
                 for word in words for form in FORMS for space in SPACES]

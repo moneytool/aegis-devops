@@ -68,7 +68,9 @@ behaviour.
   to kubectl.
 - A rule with a wildcard and an API group or version in its kind (`*.apps/*`, `*.v1.apps/*`,
   `deployments.*/*`) matched nothing. It now applies on the client, and compiles for the built-in
-  kinds it covers. The version is not compared.
+  kinds it covers. A version (`v1`, `v13`, `v2beta1`) is not compared, in a rule or in a command: the
+  rule `*.v13.apps/*` covers `deployments.v1.apps`. A word that is not a version (`v1alpha`) counts as part
+  of the group. A kind with a wildcard is also read in lower case.
 - `kubectl delete all.example.com a` was refused as a category, and `kubectl delete
   namespace.example.com prod` was judged as deleting everything in `prod`. Both now always escalate
   (`unknown-target`).

@@ -84,8 +84,9 @@ wildcard in the kind that may cover the object by name escalates (`target-unreso
 when the command has no `-n`, so does one scoped to a namespace (`namespace-unresolved: <id>`).
 A resource called All (`all.example.com`), and the deletion of one called Namespace, always
 escalate (`unknown-target`). A
-wildcard may stand for the kind, the version and the group (`*.example.com/*`, `*.v1.apps/*`); the
-version is not compared. A wildcard without a dot (`d*`) is about the singular kind. Some verbs name their target implicitly:
+wildcard may stand for the kind, the version and the group (`*.example.com/*`, `*.v1.apps/*`). A
+version (`v1`, `v13`, `v2beta1`) is not compared, in a rule or in a command, so `*.v13.apps/*` covers
+`deployments.v1.apps`; any other word there is part of the group. A wildcard without a dot (`d*`) is about the singular kind. Some verbs name their target implicitly:
 
 - `exec`, `logs`, `attach` and `port-forward` act on a **pod** by default: `kubectl exec api-0`
   is `pod/api-0`. Given another kind, they run on a pod kubectl finds behind it, so `kubectl exec

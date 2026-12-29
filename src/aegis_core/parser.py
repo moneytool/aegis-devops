@@ -301,7 +301,10 @@ _RESOURCE_ALIASES = {
 # Every spelling of a built-in kind.
 _KUBECTL_BUILTIN_NAMES = frozenset(_KUBECTL_BUILTIN_KINDS) | frozenset(_RESOURCE_ALIASES)
 
-_API_VERSION = re.compile(r"v\d+(?:(?:alpha|beta)\d+)?(?:\.|$)")
+# The version in NAME.VERSION.GROUP, as Kubernetes names versions. It is dropped, never compared:
+# here where the kind has no wildcard, and by store.full_kind_matches where it has one.
+API_VERSION = re.compile(r"v[0-9]+(?:(?:alpha|beta)[0-9]+)?")
+_LEADING_VERSION = re.compile(rf"{API_VERSION.pattern}(?:\.|\Z)")
 
 
 @lru_cache(maxsize=4096)
@@ -310,15 +313,15 @@ def split_kubernetes_pattern(pattern: str) -> tuple[str, str, str | None, str]:
     be written in any way kubectl takes it: singular, plural, short name, any case, with its
     API group (``deployments.apps``, ``deployments.v1.apps``). ``kind`` is the normal form an
     intent has, ``word`` the lower-cased word as written, ``group`` None when none is given,
-    and ``rest`` is from the slash on. A kind with a wildcard, and ``manifest``, stay as they
-    are."""
+    and ``rest`` is from the slash on. A kind with a wildcard is lower-cased only, and
+    ``manifest`` stays as it is."""
     head, slash, name = pattern.partition("/")
     rest = slash + name
     if set("*?[") & set(head) or head == "manifest":
-        return head, head, None, rest
+        return head.lower(), head.lower(), None, rest
     word, dot, group = head.lower().partition(".")
     if dot:
-        group = _API_VERSION.sub("", group, count=1) if _API_VERSION.match(group) else group
+        group = _LEADING_VERSION.sub("", group, count=1) if _LEADING_VERSION.match(group) else group
     return _RESOURCE_ALIASES.get(word, word), word, group if dot else None, rest
 
 
@@ -1685,9 +1688,9 @@ def _parse_flags(
 
 # The verbs whose words are TYPE NAME or TYPE/NAME: only there is a dot in the first an API
 # group (`kubectl run web.v2` names a pod, `explain pod.spec` a field). create and replace
-# are for a --raw path.
+# are for a --raw path, apply for edit-last-applied TYPE/NAME.
 _KUBECTL_TYPE_VERBS = _KUBECTL_CUSTOM_KIND_VERBS | {
-    "create", "expose", "replace", "rollout", "set", "taint"}
+    "apply", "create", "expose", "replace", "rollout", "set", "taint"}
 
 
 def _make_intents(
@@ -1708,9 +1711,9 @@ def _make_intents(
         )
         for r in resources
     ]
-    for intent in intents:
+    for intent, resource in zip(intents, resources, strict=True):
         kind = intent.resource.partition("/")[0]
-        if "api_group" in intent.metadata and (
+        if _group_of(resource) and action not in ("run", "debug") and (
                 kind in _KUBECTL_CATEGORIES or (kind == "namespace" and action == "delete")):
             # a resource called All or Namespace: neither the category nor what holds other
             # objects, but the word is too close to one that reaches far to let it pass
