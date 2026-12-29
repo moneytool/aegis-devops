@@ -145,7 +145,8 @@ def _value(expected: Any) -> str | None:
 # Said of every rule that has no policy in the output, whatever the reason: its
 # ``client_unresolved`` list is empty too, and that must not read as "no questions".
 NO_SERVER_POLICY = (
-    "this rule produced no server-side policy: nothing in this output enforces it. The client "
+    "this rule produced no server-side policy: nothing in this output enforces it, so the server "
+    "lets the request through unless something else refuses it. The client "
     "hook still applies it where the hook runs, and may ask about commands it cannot resolve; "
     "client_unresolved is empty because nothing was compiled, not because there are none")
 
@@ -157,6 +158,24 @@ def coverage_lines(rule: dict[str, Any]) -> list[str]:
     return [f"- client unresolved (`{e['note']}`), action {', '.join(e['actions'])}: the client "
             f"asks, and this policy still decides, on {'; '.join(e['forms'])}"
             for e in rule["client_unresolved"]]
+
+
+# Said once in ``coverage.md``, before the rules: what its records leave a reader to guess.
+READING = (
+    "**not enforced**: this policy lets the request through, and the server accepts it unless "
+    "{access} or another policy refuses it. The client hook still refuses it or asks.",
+    "**client unresolved**: the client asks a person because it cannot tell what the command "
+    "reaches. The listed forms are not exact strings: upper-case words stand for any value, and a "
+    "command with more flags ({flags}) or with its flags in another "
+    "place has the same form. A dry run is allowed without a question.",
+    "**ESCALATE**: where the client can tell what a command reaches and the rule covers it, the "
+    "client asks a person as well. That is the rule's own question and is not listed.",
+)
+
+
+def reading_lines(access: str, flags: str) -> list[str]:
+    return ["", "## How to read a record", "",
+            *(f"- {line.format(access=access, flags=flags)}" for line in READING)]
 
 
 # --- kubernetes -------------------------------------------------------------------------------

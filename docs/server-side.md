@@ -234,13 +234,13 @@ CD, Flux) in `trusted`.
 | Rule | At admission | Coverage |
 |---|---|---|
 | `delete` | DELETE; for pods also the eviction a `kubectl drain` sends. The name comes from `request.name`, else the object's — a `delete --all` is admitted per item with an empty `request.name` | exact |
-| `create`, `run` | CREATE (an object created with `generateName` has no name yet, so a name-specific rule does not match it) | exact |
+| `create`, `run` | CREATE (of an object created with `generateName`, admission sees the generated name, checked on Kubernetes 1.36.1; the client does not know it) | exact |
 | `apply` | CREATE or UPDATE of the object (not its subresources) | over-enforced: admission sees the request, not the verb, so every create and update of the kind by an agent is denied (`create`, `set image`, `label`, `annotate`); `kubectl scale` updates the `scale` subresource and is not matched |
 | `update`, `patch`, `edit`, `replace` | UPDATE — all the same request at the API | over-enforced: `label`, `annotate`, `scale`, `set image`, `set resources`, `set env` and `rollout restart` are UPDATEs too, so they are denied as well; the client matches only the verb named |
 | `scale` | the `scale` subresource, or an UPDATE that changes `spec.replicas` | exact |
 | `set-image`, `rollout-restart`, `cordon`, `taint`, `label`, `annotate` | an UPDATE whose old and new objects differ in that field (images: containers and init containers) | exact |
 | `rollout-undo` | an UPDATE that changes the pod template (metadata included) | over-enforced: admission cannot tell an undo from any other template change, so a restart, `set image`, `set resources`, `set env` or `apply` of a changed template is denied too |
-| `set-resources`, `set-env` | not compiled | not enforced: the client hook decides them; a rule on `patch` or `update` of the kind covers them at admission |
+| `set-resources`, `set-env` | not compiled | not enforced: the client hook decides them. A rule that also names `patch`, `edit`, `apply` or another verb that denies every update of the kind denies them too, and its record lists them as enforced `through` that verb |
 | `drain` | its cordon; its pod evictions are not tied to the node at admission | partial — add a pod `delete` rule |
 | `exec`, `attach`, `port-forward` | CONNECT on the pod subresource | exact |
 | `delete` on `*/*` scoped to a namespace | also DELETE of that namespace (the client parser emits the same cascade, and the client asks when the command does not name the namespace: `kubectl delete ns --all`) | exact |
