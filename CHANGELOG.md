@@ -70,7 +70,7 @@ behaviour.
   names of custom kinds.
 - Both come from a second evaluation of the command beside the one it had. The verdict is the stricter
   of the two, so no single decision is looser than before these two changes: a kubectl command that
-  was blocked, asked or refused is not allowed for them. The policy compiled for a rule has every resource it had.
+  was blocked, asked or refused is still not allowed. The policy compiled for a rule has every resource it had.
 - Known limits. Unless one says otherwise, they are as they were before the two changes:
   - `kubectl delete all.example.com a` is refused as a category, and with `--all` it is judged as deleting
     every kind of the category. `kubectl delete namespace.example.com prod` is judged as deleting
