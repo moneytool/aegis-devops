@@ -1383,9 +1383,10 @@ def _split_leading_globals(
 class _Resource(str):
     """A ``kind/name`` a command names. ``group`` is the API group it gave when that is not the
     group of a built-in kind of the name (``nodes.example.com``), else None. Such a word is
-    always a custom resource no table here knows: not the built-in kind, not a category, not a
-    Namespace. ``spellings`` is it in full, as a rule may write it. Both go to the intent's
-    metadata (:func:`_make_intents`)."""
+    read as a custom resource no table here knows: its scope is unknown and it is no category
+    and no Namespace. kubectl also takes the start of a group (``deployments.app``), so it may
+    still be the built-in kind, and rules on that kind apply too. ``spellings`` is it in full,
+    as a rule may write it. Both go to the intent's metadata (:func:`_make_intents`)."""
 
     group: str | None = None
     spellings: tuple[str, ...] = ()
@@ -1696,7 +1697,7 @@ def _make_intents(
     metadata: dict[str, Any],
 ) -> list[InfrastructureIntent]:
     typed = action.partition("-")[0] in _KUBECTL_TYPE_VERBS
-    return [
+    intents = [
         InfrastructureIntent(
             resource=str(r),
             action=action,
@@ -1707,6 +1708,14 @@ def _make_intents(
         )
         for r in resources
     ]
+    for intent in intents:
+        kind = intent.resource.partition("/")[0]
+        if "api_group" in intent.metadata and (
+                kind in _KUBECTL_CATEGORIES or (kind == "namespace" and action == "delete")):
+            # a resource called All or Namespace: neither the category nor what holds other
+            # objects, but the word is too close to one that reaches far to let it pass
+            intent.params["unknown_target"] = True
+    return intents
 
 
 def _mark_open_targets(

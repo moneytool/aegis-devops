@@ -59,17 +59,25 @@ behaviour.
   the kubeconfig context, which may be `prod`. **It now escalates** with `namespace-unresolved: <id>`,
   and so do `--raw` paths and `--prune-allowlist`. Commands on the core kinds (`kubectl delete node
   a`) keep their verdict.
-- A kubectl command that gives an API group which is not that of a built-in kind of the name
-  (`nodes.example.com`) is read as naming a custom resource. The group is in `metadata.api_group` and
-  the full spelling in `metadata.resource_aliases`, and `--resolve-current-context` fills the
-  namespace. Rules with a wildcard and a group (`node*.example.com/*`, `*.apps/*`) matched nothing;
-  they now apply on the client, and those that cover built-in kinds compile. **A rule with the
-  command's group under another kind name, or on a custom kind without a group, now escalates**
-  (`target-unresolved: <id>`), since no table has the plural and short names of custom kinds. A
-  short name given without its group still cannot be told from a kind, and escalates as before.
-  `kubectl delete all.example.com a` was refused as a category and `kubectl delete
-  namespace.example.com prod` was judged as deleting everything in `prod`; both are now read as the
-  custom object.
+- More kubectl commands on custom resources ask. When a command gives an API group that is not the one of
+  a built-in kind of that name (`nodes.example.com`), the group is in `metadata.api_group` and the
+  full spelling in `metadata.resource_aliases`. **A rule on a custom kind, or with a wildcard in the
+  kind, that may cover the object by name now escalates** (`target-unresolved: <id>`), also when it
+  gives another group: no table has the names of custom kinds, and kubectl takes the start of a
+  group. Rules on the built-in kind of the name still apply, as `deployments.app` is `deployments.apps`
+  to kubectl.
+- A rule with a wildcard and an API group or version in its kind (`*.apps/*`, `*.v1.apps/*`,
+  `deployments.*/*`) matched nothing. It now applies on the client, and compiles for the built-in
+  kinds it covers. The version is not compared.
+- `kubectl delete all.example.com a` was refused as a category, and `kubectl delete
+  namespace.example.com prod` was judged as deleting everything in `prod`. Both now always escalate
+  (`unknown-target`).
+- Out of scope: Aegis does not know which custom kinds a cluster has. So a harmless command on one may
+  ask (`kubectl get nodes.metrics.k8s.io` under a rule on every kind in a namespace, with no `-n`), as
+  may a cluster-scoped built-in kind with its group cut short (`clusterroles.rbac`). A rule on a
+  built-in kind is not applied to a custom kind of another name. A wildcard without a dot (`d*`) is
+  compared with the singular kind only. The server-side policy for a custom kind uses a guessed
+  plural.
 - The Kubernetes coverage report called `delete` enforced without saying that deleting the namespace
   removes the same objects and is not denied. Only a `delete` rule on `*/*`, scoped to the namespace or
   not, or on the Namespace denies that; the general sentence in the report said it of every

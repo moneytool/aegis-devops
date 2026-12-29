@@ -752,43 +752,65 @@ def resource_matches(pattern: str, intent: InfrastructureIntent) -> bool:
     aliases, patterns = intent.resource_aliases(), {pattern}
     if intent.provider == "kubernetes":
         patterns = kubernetes_patterns(pattern, intent.params)
-        if _has_wildcard_group(pattern) and "api_group" not in intent.metadata:
-            aliases += _with_builtin_group(intent.resource)
+        if _has_wildcard_group(pattern) and _full_name_matches(
+                pattern, intent.resource, *_group_and_words(intent)):
+            return True
     return any(fnmatch.fnmatch(alias, p) for alias in aliases for p in patterns)
 
 
 def _has_wildcard_group(pattern: str) -> bool:
     """Whether the kind of a kubernetes pattern has both a wildcard and a dot, so that it is
-    about kinds with their API group (``*.apps/*``)."""
+    about kinds with their API group or version (``*.apps/*``, ``*.v1.apps/*``)."""
     head = pattern.partition("/")[0]
     return "." in head and bool(_GLOB_CHARS & set(head))
 
 
-@lru_cache(maxsize=4096)
-def _with_builtin_group(resource: str) -> list[str]:
-    """``resource`` with its kind in every spelling that has the API group of a built-in kind:
-    ``deployment.apps/web``, ``deployments.apps/web``, ``deploy.apps/web``."""
+# The versions an API may have. A rule's version is not compared: a policy sees an object in one
+# version whatever the client used. So a wildcard pattern matches if it does with any of these.
+_API_VERSIONS = tuple(f"v{n}{rest}" for n in range(1, 13)
+                      for rest in ("", *(f"{stage}{m}" for stage in ("alpha", "beta")
+                                         for m in range(1, 13))))
+
+
+@lru_cache(maxsize=1024)
+def full_kind_names(kind: str, group: str | None = None, words: tuple[str, ...] = ()) -> list[str]:
+    """Every full spelling of a kind, with its API group and with or without a version:
+    ``deployments.apps``, ``deploy.v1.apps``, ``pods.v1.``. ``group`` is the one a command gave
+    for a custom kind, called ``words`` there. kubectl also takes the start of a group, so
+    ``deployments.app`` may be the built-in kind as well and has its spellings too."""
     from aegis_core.compile.kubernetes import builtin_groups  # local: it imports this module
 
+    known = [(word, g) for g in builtin_groups(kind) if group is None or g.startswith(group)
+             for word in (kind, *_KUBECTL_BUILTIN_KINDS[kind])]
+    given = [(word, group) for word in dict.fromkeys((kind, *words))] if group else []
+    return [name for word, g in (*known, *given) for name in (
+        *([f"{word}.{g}"] if g else []), *(f"{word}.{version}.{g}" for version in _API_VERSIONS))]
+
+
+def _group_and_words(intent: InfrastructureIntent) -> tuple[str | None, tuple[str, ...]]:
+    """The API group a command gave for a custom kind and what it called the kind."""
+    group = intent.metadata.get("api_group")
+    if not group:
+        return None, ()
+    return group, tuple(a.partition(".")[0] for a in intent.resource_aliases()[1:])
+
+
+@lru_cache(maxsize=4096)
+def _full_name_matches(pattern: str, resource: str, group: str | None,
+                       words: tuple[str, ...]) -> bool:
+    """Whether ``pattern`` matches ``resource`` with its kind in some full spelling."""
     kind, slash, name = resource.partition("/")
-    words = (kind, *_KUBECTL_BUILTIN_KINDS.get(kind, ()))
-    return [f"{word}.{group}{slash}{name}" for group in builtin_groups(kind) for word in words]
+    return bool(fnmatch.filter(
+        [f"{full}{slash}{name}" for full in full_kind_names(kind, group, words)], pattern))
 
 
-def _may_name_the_group(pattern: str, group: str) -> bool:
-    """Whether a kubernetes rule on ``pattern`` may be about some custom kind of the API group
-    ``group``, whatever the kind is called: no table here has its singular, plural and short
-    names, so a command may use another one than the rule. A rule that gives a group is about
-    that group only, one with a wildcard in the kind may be about any, and one on a built-in
-    kind by its bare name is about none. ``group`` is as the command gives it, and kubectl
-    also takes the start of a group (``applications.argo``)."""
-    head = pattern.partition("/")[0]
-    kind, _word, given, _rest = split_kubernetes_pattern(pattern)
-    if given:
-        return given.startswith(group)
-    if _GLOB_CHARS & set(head):
-        return True
-    return kind not in _KUBECTL_BUILTIN_NAMES and kind != "manifest"
+@lru_cache(maxsize=4096)
+def _full_name_may_start(pattern: str, kind: str, prefix: str, group: str | None,
+                         words: tuple[str, ...]) -> bool:
+    """Whether ``pattern`` can match an object of ``kind`` in some full spelling whose name
+    starts with ``prefix``."""
+    return any(_pattern_may_start_with(pattern, f"{full}/{prefix}")
+               for full in full_kind_names(kind, group, words))
 
 
 def _pattern_may_start_with(pattern: str, prefix: str) -> bool:
@@ -930,16 +952,19 @@ def _may_be_unresolved_target(pattern: str, intent: InfrastructureIntent) -> boo
     what it reaches when the tool runs."""
     target = intent.params.get("resolved_at_runtime")
     patterns = [pattern]
-    group = intent.metadata.get("api_group")
-    if intent.provider == "kubernetes" and group:
-        patterns = [pattern] if _may_name_the_group(pattern, group) else []
-    elif intent.provider == "kubernetes":
+    if intent.provider == "kubernetes":
         patterns = [kubernetes_pattern(pattern)]
         if _names_another_group(pattern):
             # `service.serving.knative.dev` is a custom kind, which a command may give by a
             # short name; without its group it would count as the core Service, which may not
             # (and `manifest.example.com` as a file)
             patterns.append(pattern)
+        if (isinstance(target, dict) and target.get("name") is None
+                and _has_wildcard_group(pattern) and any(
+                    _full_name_may_start(pattern, kind, target.get("name_prefix", ""),
+                                         *_group_and_words(intent))
+                    for kind in target.get("kinds", ()))):
+            return True
     return ((isinstance(target, dict) and any(_may_be_runtime_target(p, target)
                                               for p in patterns))
             or _may_be_possible_resource(pattern, intent))

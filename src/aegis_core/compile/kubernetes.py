@@ -38,13 +38,18 @@ from aegis_core.compile.unresolved import (
 )
 from aegis_core.identity import IdentityModel
 from aegis_core.parser import (
-    _KUBECTL_BUILTIN_KINDS,
     _KUBECTL_CATEGORIES,
     is_manifest_pattern,
     kubernetes_pattern,
     split_kubernetes_pattern,
 )
-from aegis_core.store import ANY_ACTION, Constraint, VerifiedSnapshot, scope_value_matches
+from aegis_core.store import (
+    ANY_ACTION,
+    Constraint,
+    VerifiedSnapshot,
+    full_kind_names,
+    scope_value_matches,
+)
 
 API_VERSION = "admissionregistration.k8s.io/v1"
 
@@ -172,14 +177,15 @@ _OTHER_GROUPS = {"event": "events.k8s.io"}
 
 
 def builtin_groups(kind: str) -> tuple[str, ...]:
-    """The named API groups (not the core one) the API server serves the built-in ``kind`` in."""
-    groups = (REGISTRY[kind][0], _OTHER_GROUPS.get(kind)) if kind in REGISTRY else ()
-    return tuple(g for g in groups if g)
+    """The API groups the API server serves the built-in ``kind`` in; ``""`` is the core one."""
+    if kind not in REGISTRY:
+        return ()
+    return (REGISTRY[kind][0], *([_OTHER_GROUPS[kind]] if kind in _OTHER_GROUPS else []))
 
 
 def builtin_group(kind: str, group: str) -> bool:
     """Whether the API server serves the built-in ``kind`` in ``group``."""
-    return kind in REGISTRY and group in (REGISTRY[kind][0], *builtin_groups(kind))
+    return group in builtin_groups(kind)
 
 
 # Kind -> the kinds whose deletion also removes objects of it: a controller of the control plane,
@@ -734,9 +740,8 @@ def _kinds_for(pattern: str) -> tuple[list[tuple[str, str, bool, frozenset[str],
         return [("*", "*", "*", True, frozenset())], None, None, name
     if set("*?[") & set(kind_glob):
         hits = [(k, g, r, ns, f) for k, (g, r, ns, f) in sorted(REGISTRY.items())
-                if fnmatch.fnmatchcase(k, kind_glob) or any(
-                    fnmatch.fnmatchcase(f"{word}.{group}", kind_glob)
-                    for group in builtin_groups(k) for word in (k, *_KUBECTL_BUILTIN_KINDS[k]))]
+                if fnmatch.fnmatchcase(k, kind_glob)
+                or ("." in kind_glob and fnmatch.filter(full_kind_names(k), kind_glob))]
         return hits, None, (
             f"kind pattern {kind_glob!r} is compiled for the known kinds it matches "
             f"({', '.join(h[0] for h in hits) or 'none'}); others are client-side only"), name
@@ -755,7 +760,10 @@ def _kinds_for(pattern: str) -> tuple[list[tuple[str, str, bool, frozenset[str],
             f"{label}: the client hook also applies this rule to {kind_glob!r} with no API group "
             "or with another one")
     plurals = plural_names(word)
-    return [(label, given, plural, True, frozenset()) for plural in plurals], over, (
+    # kubectl takes the start of a group, so `deployments.app` may be the built-in kind as well
+    builtin = [(kind_glob, *REGISTRY[kind_glob])] if given not in ("", "*") and any(
+        g.startswith(given) for g in builtin_groups(kind_glob)) else []
+    return [*builtin, *((label, given, plural, True, frozenset()) for plural in plurals)], over, (
         f"{label}: compiled as resource {' and '.join(map(repr, plurals))} {where}, which nothing "
         "here checks against a cluster. If its CustomResourceDefinition has another plural, if "
         "the rule gives a short name, or if the kind is cluster-scoped and the rule names a "

@@ -297,6 +297,13 @@ def _or_refused(rule, command):
         return "refused"  # the parser refuses the command (a category with a name)
 
 
+def _always_asked(command):
+    """A resource called All, and the deletion of one called Namespace: too close to words that
+    reach far to pass under any rule."""
+    return "all.example.com" in command or ("delete" in command and any(
+        w in command for w in ("namespace.example.com", "ns.example.com")))
+
+
 @pytest.mark.parametrize("pattern", PATTERNS)
 @pytest.mark.parametrize("action", ["delete", "patch"])
 def test_a_command_with_no_namespace_is_never_allowed_where_one_in_it_is_not(pattern, action):
@@ -307,11 +314,13 @@ def test_a_command_with_no_namespace_is_never_allowed_where_one_in_it_is_not(pat
         for target in (f"{word} a", f"{word}/a", *([f"{word} --all"] * (action == "delete"))):
             command = f"{action} {target}" + (" -p {}" if action == "patch" else "")
             named, bare = (_or_refused(rule, command + ns) for ns in (" -n prod", ""))
-            assert _or_refused(rule, command + " -n dev") in ("ALLOW", "refused"), command
+            assert _or_refused(rule, command + " -n dev") in (
+                ("ESCALATE", "BLOCK") if _always_asked(command) else ("ALLOW", "refused")), command
             if core:
                 assert bare == "ALLOW", command  # it has no namespace: the rule is not about it
             elif named != "ALLOW":
-                assert bare in ("ESCALATE", "refused"), command
+                assert bare in ("ESCALATE", "refused") or word == "all.example.com", command
+                assert bare != "ALLOW", command
                 seen += 1
     assert seen
 
@@ -349,8 +358,10 @@ def test_the_group_of_a_command_is_kept_where_it_names_another_kind():
 COVERING = ["*", "node*", "*.example.com", "node*.example.com", "n*.example.com", "*.example.*",
             "?*.example.com", "*.v1.example.com", "node.example.com", "Node.example.com",
             "nodes.v1.example.com", "clusternode.example.com", "clusternode", "all.example.com",
-            "manifest.example.com", "namespace.example.com", "widget.example.com"]
-OTHER = ["pod", "pods.v1.", "clusternode.other.io", "deployments.apps"]
+            "manifest.example.com", "namespace.example.com", "widget.example.com",
+            # another group: not told apart, since kubectl takes the start of one too
+            "clusternode.other.io", "*.other.io"]
+OTHER = ["pod", "pods.v1.", "deployments.apps", "deployment"]
 WORDS = ["node.example.com", "nodes.example.com", "no.example.com", "NODES.example.com",
          "nodes.v1.example.com", "all.example.com", "manifests.example.com",
          "manifest.example.com", "namespace.example.com", "ns.example.com",
@@ -363,7 +374,7 @@ VERBS = {"delete": "", "patch": " -p {}", "edit": "", "scale": " --replicas=1",
 @pytest.mark.parametrize("action", VERBS)
 def test_a_custom_kind_is_met_by_every_rule_that_may_be_about_it(action):
     """By any name and by several in one command: blocked or asked, never allowed, unless it is
-    in another namespace. A rule on another group or on a built-in kind lets it through."""
+    in another namespace. A rule on another built-in kind lets it through."""
     for head in COVERING + OTHER:
         for name in ("*", "a", "a*"):
             rule = _rule("r", f"{head}/{name}", [action], scope={"namespace": "prod"})
@@ -377,9 +388,11 @@ def test_a_custom_kind_is_met_by_every_rule_that_may_be_about_it(action):
                     if head in COVERING:
                         assert "ALLOW" not in said, (rule.resource_pattern, command, said)
                         assert said[0] == "ESCALATE" and said[2] == "ESCALATE"
+                    elif _always_asked(command):
+                        assert "ALLOW" not in said, (rule.resource_pattern, command, said)
                     elif "pod/c" not in target:
                         assert said == ["ALLOW"] * 3, (rule.resource_pattern, command, said)
-                    if head in COVERING or "pod/c" not in target:
+                    if (head in COVERING or "pod/c" not in target) and not _always_asked(command):
                         assert _verdict(rule, command + " -n dev") == "ALLOW", command
             # another object of the kind (describe also takes the word as the start of a name)
             if name == "a" and action != "describe":
@@ -405,27 +418,71 @@ def test_files_raw_paths_and_prune_meet_the_same_rules(head):
     ("node*.example.com/*", "delete nodes.example.com a -n prod", "BLOCK"),
     ("*.example.com/*", "delete widget.example.com a -n prod", "BLOCK"),
     ("clusternode.example.com/a", "delete nodes.example.com a -n prod", "ESCALATE"),
-    # a resource called All is no category and one called Namespace holds nothing
+    # a resource called All is no category and one called Namespace holds nothing, but both ask
     ("all.example.com/a", "delete all.example.com a -n prod", "BLOCK"),
-    ("pod/*", "delete all.example.com --all -n prod", "ALLOW"),
+    ("pod/*", "delete all.example.com --all -n prod", "ESCALATE"),
+    ("pod/*", "delete all.example.com a -n prod", "ESCALATE"),
     ("pod/*", "delete all --all -n prod", "BLOCK"),
-    ("*/*", "delete namespace.example.com prod -n dev", "ALLOW"),
-    ("*/*", "delete ns.example.com --all -n dev", "ALLOW"),
+    ("*/*", "delete namespace.example.com prod -n dev", "ESCALATE"),
+    ("*/*", "delete ns.example.com --all -n dev", "ESCALATE"),
+    ("pod/*", "patch namespace.example.com prod -n dev -p {}", "ALLOW"),
     ("*/*", "delete namespace prod", "BLOCK"),
     # the group of a built-in kind, which a command need not give
     ("*.apps/*", "delete deploy a -n prod", "BLOCK"),
     ("deploy*.apps/a", "delete deployment.apps a", "ESCALATE"),
     ("*.apps/*", "delete pod a -n prod", "ALLOW"),
     # kubectl takes the start of a group too
-    ("*.apps/*", "delete deploy.app a -n prod", "ESCALATE"),
+    ("*.apps/*", "delete deploy.app a -n prod", "BLOCK"),
+    ("deployment/a", "delete deployments.app --all -n prod", "ESCALATE"),
+    ("deployment/a", "delete deploy.app -l app=x --all-namespaces", "ESCALATE"),
+    ("deployment/a", "delete pod,deployments.app --all -n prod", "ESCALATE"),
+    # the version is not compared
+    ("*.v1.apps/*", "delete deployments.v1.apps a -n prod", "BLOCK"),
+    ("*.v1beta2.apps/*", "delete deploy a -n prod", "BLOCK"),
+    ("*.v1./*", "delete po a -n prod", "BLOCK"),
+    ("*.v1./*", "delete deploy a -n prod", "ALLOW"),
+    ("deployments.v?.apps/a", "delete deploy --all -n prod", "ESCALATE"),
     ("deployment/*", "delete deploy.app a -n prod", "BLOCK"),
     ("application.argoproj.io/*", "delete apps.argo a -n prod", "ESCALATE"),
-    ("application.argoproj.io/*", "delete apps.argoproj.io.x a -n prod", "ALLOW"),
-    ("application.argoproj.io/*", "delete certificates.cert-manager.io a -n prod", "ALLOW"),
+    ("application.argoproj.io/*", "delete certificates.cert-manager.io a -n prod", "ESCALATE"),
 ])
 def test_a_group_in_a_command_or_a_wildcard_rule(pattern, command, verdict):
     assert _verdict(_rule("r", pattern, ["delete"], scope={"namespace": "prod"}),
                     command) == verdict
+
+
+# Every way to write a rule about the Deployment `a`, and every way a command reaches it.
+ABOUT_IT = [f"{head}/{name}" for name in ("a", "*") for head in (
+    "deployment", "deploy", "Deployments", "deployment.apps", "deployments.v1.apps",
+    "deployments.app", "*", "d*", "*.apps", "*.v1.apps", "*.v?.apps", "*.*.apps", "deploy*.apps",
+    "deploy*.v1.apps", "deployments.*", "deployments.*.apps", "deploy.v1.*", "*.app*",
+    "[d]eployments.apps", "d*.v1beta1.a*")]
+REACHING_IT = ["deployment", "deploy", "DEPLOYMENTS", "deployments.apps", "deployment.v1.apps",
+               "deploy.v1beta1.apps", "deployments.app", "deploy.app", "deployments.v1.app"]
+
+
+@pytest.mark.parametrize("action", [v for v in VERBS if v != "describe"])
+def test_every_way_to_reach_a_built_in_object_meets_every_rule_about_it(action):
+    """By name and as a collection, with the group cut short and with a version."""
+    for pattern in ABOUT_IT:
+        rule = _rule("r", pattern, [action], scope={"namespace": "prod"})
+        for word in REACHING_IT:
+            for target in (f"{word} a", f"pod/b {word}/a", f"{word} --all", f"{word} -l x=y",
+                           f"configmap,{word} --all"):
+                command = f"{action} {target}{VERBS[action]}"
+                for space in ("", " -n prod", " --all-namespaces"):
+                    assert _or_refused(rule, command + space) != "ALLOW", (pattern, command + space)
+                assert _or_refused(rule, command + " -n dev") in ("ALLOW", "refused"), (
+                    pattern, command)
+
+
+@pytest.mark.parametrize("pattern", ABOUT_IT)
+def test_the_policy_denies_what_the_client_does_for_every_such_rule(tmp_path, pattern):
+    r = _compile(tmp_path, _rule("r", pattern, ["delete"], scope={"namespace": "prod"}))
+    assert {"deployment", "*"} & {e["kind"] for e in _cov(r, "r")["enforced"]}
+    resources = {(x["apiGroups"][0], x["resources"][0])
+                 for x in _policy(r, "r")["spec"]["matchConstraints"]["resourceRules"]}
+    assert {("apps", "deployments"), ("*", "*")} & resources
 
 
 def test_a_wildcard_with_a_group_compiles_the_built_in_kinds_of_the_group(tmp_path):
@@ -442,6 +499,7 @@ def test_a_rate_limit_on_a_wildcard_group_counts():
     ledger.record(from_kubectl_multi("kubectl delete nodes.example.com a".split())[0], "ALLOW", NOW)
     since = NOW - dt.timedelta(hours=1)
     assert ledger.count(since=since, resource_pattern="node*.example.com/*") == 1
+    assert ledger.count(since=since, resource_pattern="*.v1.example.com/*") == 1
     assert ledger.count(since=since, resource_pattern="*.other.io/*") == 0
 
 

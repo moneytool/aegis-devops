@@ -76,14 +76,16 @@ A kubectl target is normalised to `<singular kind>/<name>` before matching, so w
 client `service.serving.knative.dev/*` also meets `service/web`; the server-side policy keeps the
 group.) The short name of a custom kind is in no
 table: write that kind's singular name. A command that gives an API group
-which is not that of a built-in kind of the name (`kubectl delete nodes.example.com a`) names a
-custom resource, whatever the name: it is not the built-in kind, a category or a Namespace. The
-group is in `metadata.api_group`. Aegis does not know the other names of such a kind or whether it
-has a namespace, so a rule that may be about it escalates: one with the same group (or one
-that starts as it does, since kubectl takes the start of a group), under any kind
-name (`clusternode.example.com/a`, `target-unresolved: <id>`), one on a custom kind without a group,
-and, when the command has no `-n`, one scoped to a namespace (`namespace-unresolved: <id>`). A
-wildcard may stand for the kind and the group (`*.example.com/*`, `*.apps/*`). Some verbs name their target implicitly:
+which is not that of a built-in kind of the name (`kubectl delete nodes.example.com a`) has the
+group in `metadata.api_group`. It may name a custom resource, whose other names and scope Aegis does
+not know, and since kubectl takes the start of a group (`deployments.app`) it may also be the
+built-in kind. So rules on the built-in kind of that name apply, a rule on any custom kind or with a
+wildcard in the kind that may cover the object by name escalates (`target-unresolved: <id>`), and,
+when the command has no `-n`, so does one scoped to a namespace (`namespace-unresolved: <id>`).
+A resource called All (`all.example.com`), and the deletion of one called Namespace, always
+escalate (`unknown-target`). A
+wildcard may stand for the kind, the version and the group (`*.example.com/*`, `*.v1.apps/*`); the
+version is not compared. A wildcard without a dot (`d*`) is about the singular kind. Some verbs name their target implicitly:
 
 - `exec`, `logs`, `attach` and `port-forward` act on a **pod** by default: `kubectl exec api-0`
   is `pod/api-0`. Given another kind, they run on a pod kubectl finds behind it, so `kubectl exec
