@@ -164,7 +164,8 @@ def coverage_lines(rule: dict[str, Any]) -> list[str]:
 # Said once in ``coverage.md``, before the rules: what its records leave a reader to guess.
 READING = (
     "**not enforced**: this policy lets the request through, and the server accepts it unless "
-    "{access} or another policy refuses it. The client hook still refuses it or asks.",
+    "{access} or another policy refuses it. The client hook refuses it or asks only where "
+    "the rule applies to the command, and lets it through elsewhere.",
     "**client unresolved**: the client asks a person because it cannot tell what the command "
     "reaches. The listed forms are not exact strings: upper-case words stand for any value, and a "
     "command with more flags ({flags}) or with its flags in another "

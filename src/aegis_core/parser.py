@@ -329,6 +329,22 @@ def kubernetes_pattern(pattern: str) -> str:
     return kind + rest
 
 
+def kubernetes_patterns(pattern: str, params: dict[str, Any]) -> set[str]:
+    """The patterns a kubernetes intent with ``params`` is matched with for a rule's
+    ``pattern``: as written, and with its kind as intents have it. Not the second for a kind
+    given with its API group when only its name is that of a file (``manifest``) or of a
+    category (``all``) and the intent is about the file or the category."""
+    kind, _word, group, rest = split_kubernetes_pattern(pattern)
+    if group is not None:
+        target = params.get("resolved_at_runtime")
+        if kind == "manifest" and params.get("manifest_not_inspected") is True:
+            return {pattern}
+        if (kind in _KUBECTL_CATEGORIES and isinstance(target, dict)
+                and target.get("from") == kind):
+            return {pattern}
+    return {pattern, kind + rest}
+
+
 def is_manifest_pattern(pattern: str, provider: str) -> bool:
     """Whether a rule's pattern is about manifest files (``manifest/<file>``) and not about
     objects. The word is read in any case in a kubernetes rule, as a kind is; with an API

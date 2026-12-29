@@ -876,7 +876,8 @@ def _compile_rule(c: Constraint, target: KubernetesTarget) -> _Rule:
                                  "kinds they contain")
         return rule
 
-    if (category := as_read.partition("/")[0]) in _KUBECTL_CATEGORIES:
+    category, _word, group, _rest = split_kubernetes_pattern(c.resource_pattern)
+    if category in _KUBECTL_CATEGORIES and group is None:  # all.example.com is a kind called All
         rule.status = "not-enforced"
         rule.not_enforced.append(
             f"{category!r} is a kubectl category, which no request names; write rules on its kinds "

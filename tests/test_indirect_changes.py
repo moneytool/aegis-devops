@@ -222,8 +222,57 @@ def test_a_manifest_rule_is_one_in_any_case(tmp_path):
     # with an API group it is a custom kind of that name
     custom = _compile(tmp_path, _rule("r", "manifest.example.com/a", ["delete"]))
     assert _cov(custom, "r")["enforced"][0]["requests"] == ["DELETE manifests"]
-    rule = _rule("r", "manifest.example.com/a", ["delete"])
-    assert _verdict(rule, "delete -f b.yaml") == "ESCALATE"
+
+
+@pytest.mark.parametrize("pattern, command, verdict", [
+    # a kind called Manifest is never a file: by its name, a possible short name, and a file
+    ("manifest.example.com/a", "delete manifest.example.com a -n prod", "BLOCK"),
+    ("manifest.example.com/a", "delete mf a -n prod", "ESCALATE"),
+    ("manifest.example.com/a", "delete mf b -n prod", "ALLOW"),
+    ("manifest.example.com/a", "delete deployment a -n prod", "ALLOW"),
+    ("manifest.example.com/a", "delete -f a", "ESCALATE"),
+    ("manifest.example.com/*", "delete -f b.yaml", "ESCALATE"),
+    ("manifest.example.com/*", "delete -k dir", "ESCALATE"),
+    # and a file is never a kind
+    ("manifest/a", "delete mf a -n prod", "ALLOW"),
+    ("manifest/a", "delete -f a", "BLOCK"),
+    # nor is a kind called All the category
+    ("all.example.com/*", "delete all --all -n prod", "ESCALATE"),
+    ("all.example.com/web", "delete al web -n prod", "ESCALATE"),
+    ("all.example.com/web", "delete al other -n prod", "ALLOW"),
+    ("all/*", "delete all --all -n prod", "BLOCK"),
+])
+def test_a_group_keeps_a_kind_apart_from_a_file_and_a_category(pattern, command, verdict):
+    assert _verdict(_rule("r", pattern, ["delete"]), command) == verdict
+
+
+def test_a_rate_limit_on_a_kind_called_manifest_does_not_count_files():
+    rule = _rule("r", "manifest.example.com/*", ["delete"], rate_limit={"max": 1, "per": "1h"})
+    ledger = DecisionLedger()
+    since = NOW - dt.timedelta(hours=1)
+    for command, count in (("delete -f b.yaml", 0), ("delete manifest.example.com b", 1)):
+        ledger.record(from_kubectl_multi(["kubectl", *command.split()])[0], "ALLOW", NOW)
+        assert ledger.count(since=since, resource_pattern=rule.resource_pattern) == count
+
+
+@pytest.mark.parametrize("name", ["all", "api-extensions"])
+def test_a_kind_named_like_a_category_is_compiled(tmp_path, name):
+    r = _compile(tmp_path, _rule("r", f"{name}.example.com/*", ["delete"]))
+    cov = _cov(r, "r")
+    assert cov["status"] == "partial" and "category" not in str(cov["not_enforced"])
+    (rule, *_) = _policy(r, "r")["spec"]["matchConstraints"]["resourceRules"]
+    assert rule["apiGroups"] == ["example.com"]
+    assert rule["resources"][0].startswith(name)
+
+
+def test_the_report_does_not_promise_that_the_client_stops_what_is_not_enforced(tmp_path):
+    rule = _rule("r", "node/*", ["patch"], scope={"namespace": "prod"})
+    r = _compile(tmp_path, rule)
+    assert _cov(r, "r")["status"] == "not-enforced"
+    assert _verdict(rule, "patch node web -p {}") == "ALLOW"
+    md = r.files["coverage.md"]
+    assert "still refuses it or asks." not in md
+    assert "only where the rule applies to the command" in md
 
 
 def test_the_general_sentence_asks_for_every_way_to_write_a_gitops_object(tmp_path):

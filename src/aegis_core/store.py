@@ -111,6 +111,7 @@ from aegis_core.parser import (
     _KUBECTL_BUILTIN_NAMES,
     is_manifest_pattern,
     kubernetes_pattern,
+    kubernetes_patterns,
     normalize_typed,
     split_kubernetes_pattern,
 )
@@ -746,9 +747,8 @@ def resource_matches(pattern: str, intent: InfrastructureIntent) -> bool:
         # Azure resource names and GitHub owner/repo are compared without case
         return any(fnmatch.fnmatchcase(alias.casefold(), pattern.casefold())
                    for alias in intent.resource_aliases())
-    patterns = {pattern}
-    if intent.provider == "kubernetes":
-        patterns.add(kubernetes_pattern(pattern))
+    patterns = (kubernetes_patterns(pattern, intent.params) if intent.provider == "kubernetes"
+                else {pattern})
     return any(fnmatch.fnmatch(alias, p) for alias in intent.resource_aliases() for p in patterns)
 
 
@@ -896,6 +896,7 @@ def _may_be_unresolved_target(pattern: str, intent: InfrastructureIntent) -> boo
         if _names_another_group(pattern):
             # `service.serving.knative.dev` is a custom kind, which a command may give by a
             # short name; without its group it would count as the core Service, which may not
+            # (and `manifest.example.com` as a file)
             patterns.append(pattern)
     return ((isinstance(target, dict) and any(_may_be_runtime_target(p, target)
                                               for p in patterns))
@@ -988,12 +989,13 @@ def _kind_is_cluster_scoped(resource: str) -> bool:
 
 
 def _names_another_group(pattern: str) -> bool:
-    """Whether a kubernetes pattern gives the name of a built-in kind with the API group of
-    another one."""
+    """Whether a kubernetes pattern gives the name of a built-in kind, or the word for a
+    manifest file, with the API group of another kind."""
     from aegis_core.compile.kubernetes import builtin_group  # local: it imports this module
 
     kind, _word, group, _rest = split_kubernetes_pattern(pattern)
-    return group is not None and kind in _KUBECTL_BUILTIN_NAMES and not builtin_group(kind, group)
+    return group is not None and (kind == "manifest" or (
+        kind in _KUBECTL_BUILTIN_NAMES and not builtin_group(kind, group)))
 
 
 def namespace_unresolved(intent: InfrastructureIntent) -> bool:
