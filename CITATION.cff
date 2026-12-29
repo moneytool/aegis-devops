@@ -18,6 +18,9 @@ identifiers:
     value: "10.5281/zenodo.22950337"
     description: "Concept DOI: all versions, resolves to the latest."
   - type: doi
+    value: "10.5281/zenodo.25758531"
+    description: "v1.7.0 (coverage report lists the requests the client cannot resolve; kinds with an API group or a wildcard are read in full; GitOps controller audit finding)"
+  - type: doi
     value: "10.5281/zenodo.25283244"
     description: "v1.6.0 (terraform and tofu apply of a saved plan escalates; TF_CLI_ARGS on the line is read)"
   - type: doi
