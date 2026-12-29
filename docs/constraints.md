@@ -75,7 +75,10 @@ A kubectl target is normalised to `<singular kind>/<name>` before matching, so w
 `pvc/*`, `PersistentVolumeClaim/*` or `deployments.apps/*` is one on the kind. (The API group is
 dropped, as it is from a command, so `service.serving.knative.dev/*` also meets `service/web` on
 the client; the server-side policy keeps the group.) The short name of a custom kind is in no
-table: write that kind's singular name. Some verbs name their target implicitly:
+table: write that kind's singular name. A command that gives the name of a built-in kind with
+another API group (`kubectl delete nodes.example.com a`) has the group in `metadata.api_group`, and
+whether that kind has a namespace is not known: without `-n`, a rule scoped to a namespace
+escalates with `namespace-unresolved: <id>`, where one about the core Node does not apply. Some verbs name their target implicitly:
 
 - `exec`, `logs`, `attach` and `port-forward` act on a **pod** by default: `kubectl exec api-0`
   is `pod/api-0`. Given another kind, they run on a pod kubectl finds behind it, so `kubectl exec

@@ -998,18 +998,21 @@ def _names_another_group(pattern: str) -> bool:
         kind in _KUBECTL_BUILTIN_NAMES and not builtin_group(kind, group)))
 
 
-def namespace_unresolved(intent: InfrastructureIntent, pattern: str = "") -> bool:
+def is_cluster_scoped(intent: InfrastructureIntent) -> bool:
+    """Whether what a kubernetes command names is known to have no namespace: a built-in
+    cluster-scoped kind, and not one the command gives another API group
+    (``nodes.example.com``, ``metadata["api_group"]``), whose scope no table here has."""
+    return _kind_is_cluster_scoped(intent.resource) and "api_group" not in intent.metadata
+
+
+def namespace_unresolved(intent: InfrastructureIntent) -> bool:
     """Whether a Kubernetes/Helm intent's namespace is unknown: none was
     given (``kubectl`` would use the kubeconfig context's, which the argv
     does not show) or ``-A`` covers every namespace. Never for a
-    cluster-scoped kind, which has no namespace. ``pattern`` is the ``resource_pattern`` of the
-    rule it is asked for."""
+    cluster-scoped kind, which has no namespace."""
     if intent.provider not in _NAMESPACED_PROVIDERS:
         return False
-    # under a rule on `node.example.com` the command may mean that kind, whose scope no table
-    # here has: the intent does not keep the API group
-    if _kind_is_cluster_scoped(intent.resource) and not (
-            intent.provider == "kubernetes" and _names_another_group(pattern)):
+    if is_cluster_scoped(intent):
         return False
     if intent.metadata.get("all_namespaces"):
         return True
@@ -1080,15 +1083,14 @@ def _prefix_unresolved(key: str, expected: Any, intent: InfrastructureIntent) ->
     return False
 
 
-def scope_unresolved(scope: dict[str, Any], intent: InfrastructureIntent,
-                     pattern: str = "") -> list[str]:
+def scope_unresolved(scope: dict[str, Any], intent: InfrastructureIntent) -> list[str]:
     """The scope keys of ``scope`` that this intent leaves unresolved
     (``env`` without a resolved environment; ``namespace`` per
     :func:`namespace_unresolved`), provided every *other* scope key matches.
     Such a rule can neither be honoured nor dismissed, so the interceptor
     escalates with ``"<key>-unresolved: <id>"`` -- "unknown namespace" is
     never "not prod", exactly as for ``env`` (REVIEW-4 T1.3)."""
-    unknown = _unresolved_scope_keys(scope, intent, pattern)
+    unknown = _unresolved_scope_keys(scope, intent)
     if not unknown:
         return []
     gone = {canonical_key(k) for k in unknown}
@@ -1098,8 +1100,7 @@ def scope_unresolved(scope: dict[str, Any], intent: InfrastructureIntent,
     return sorted(unknown) if scope_matches(rest, metadata, params) else []
 
 
-def _unresolved_scope_keys(scope: dict[str, Any], intent: InfrastructureIntent,
-                           pattern: str = "") -> set[str]:
+def _unresolved_scope_keys(scope: dict[str, Any], intent: InfrastructureIntent) -> set[str]:
     """The keys of ``scope`` this intent leaves unresolved: ``env`` and ``namespace`` when
     not known, a key a parser marked (exactly, by a prefix mark, under it, or through a
     scope-key alias), a key whose value the command reaches only at run time
@@ -1107,7 +1108,7 @@ def _unresolved_scope_keys(scope: dict[str, Any], intent: InfrastructureIntent,
     unknown: set[str] = set()
     if "env" in scope and "env" not in intent.metadata:
         unknown.add("env")
-    if "namespace" in scope and namespace_unresolved(intent, pattern):
+    if "namespace" in scope and namespace_unresolved(intent):
         unknown.add("namespace")
     unknown.update(key for key in scope if param_unresolved(key, intent) or (
         canonical_key(key) in _SCOPE_KEY_ALIASES
@@ -1143,8 +1144,7 @@ def time_window_unresolved(
         return False
     if intent.action not in c.actions and ANY_ACTION not in c.actions:
         return False
-    return _scope_matches(c.scope, intent) or bool(
-        scope_unresolved(c.scope, intent, c.resource_pattern))
+    return _scope_matches(c.scope, intent) or bool(scope_unresolved(c.scope, intent))
 
 
 # Returned by _source_failure_reason when no fetcher applies to a reference:
@@ -1601,7 +1601,7 @@ class ConstraintStore:
             if not _matches_except_scope(c, intent, now, self.default_tz,
                                          self.tzdata_available):
                 continue
-            keys = scope_unresolved(c.scope, intent, c.resource_pattern)
+            keys = scope_unresolved(c.scope, intent)
             if keys:
                 out.append((c, keys))
         return out
@@ -1688,8 +1688,7 @@ class ConstraintStore:
         if c.time_window and self.tzdata_available and not _time_window_matches(
                 c.time_window, now, self.default_tz):
             return False
-        return _scope_matches(c.scope, intent) or bool(
-            scope_unresolved(c.scope, intent, c.resource_pattern))
+        return _scope_matches(c.scope, intent) or bool(scope_unresolved(c.scope, intent))
 
     def get_time_window_unresolved(
         self, intent: InfrastructureIntent, now: datetime

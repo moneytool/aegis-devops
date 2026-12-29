@@ -53,6 +53,13 @@ behaviour.
   limits and in plan constraints, and a note in the report says how. **Such rules now block or ask.**
   A kind with an API group is compiled in that group only. The load warning about upper case is now
   about the name only.
+- The client allowed a command on a custom kind that has the name of a cluster-scoped built-in one. With
+  `delete` on `*/*` scoped to `namespace: prod`, `kubectl delete nodes.example.com a -n prod` was
+  blocked and the same command without `-n` was allowed, although kubectl then uses the namespace of
+  the kubeconfig context, which may be `prod`. **It now escalates** with `namespace-unresolved: <id>`,
+  for every rule that may cover it, `--raw` paths and `--prune-allowlist` included. The API group is
+  in `metadata.api_group` of such an intent, and `--resolve-current-context` fills its namespace.
+  Commands on the core kinds (`kubectl delete node a`) keep their verdict.
 - The Kubernetes coverage report called `delete` enforced without saying that deleting the namespace
   removes the same objects and is not denied. Only a `delete` rule on `*/*`, scoped to the namespace or
   not, or on the Namespace denies that; the general sentence in the report said it of every

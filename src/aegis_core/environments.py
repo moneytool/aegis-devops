@@ -393,9 +393,9 @@ def resolve_current_context(
                 and intent.params.get("manifest_not_inspected") is not True
                 and "namespace" not in (intent.params.get("unresolved_scope") or ())
                 and isinstance(md.get("context"), str)):
-            from aegis_core.store import _kind_is_cluster_scoped  # local: avoids a cycle
+            from aegis_core.store import is_cluster_scoped  # local: avoids a cycle
 
-            if not _kind_is_cluster_scoped(intent.resource):
+            if not is_cluster_scoped(intent):
                 fill("namespace", kubeconfig_context_namespace(md["context"], environ, home,
                                                                explicit))
     elif provider == "aws":

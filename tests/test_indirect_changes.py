@@ -255,6 +255,7 @@ def test_a_group_keeps_a_kind_apart_from_a_file_and_a_category(pattern, command,
     ("node.example.com/a", "delete node.example.com a -n dev", "ALLOW"),
     ("node.example.com/a", "delete node.example.com b", "ALLOW"),
     ("node.example.com/a", "delete deployment a", "ALLOW"),
+    ("node.example.com/a", "delete node a", "ALLOW"),  # the core Node: the command decides
     # the core kind has none, however it is written
     ("node/a", "delete node a", "ALLOW"),
     ("nodes.v1./a", "delete node a", "ALLOW"),
@@ -268,6 +269,88 @@ def test_a_kind_named_like_a_cluster_scoped_one_may_have_a_namespace(
         "client_unresolved"]}
     # the record says that the client asks exactly when it does
     assert ("namespace-unresolved" in asks) is (pattern == "node.example.com/a")
+
+
+# How a command spells a kind: (word, whether it can only be the core kind, which has no
+# namespace). A word with another API group, and one in no table, may be a kind with one.
+SPELLINGS = [
+    ("node", True), ("nodes", True), ("no", True), ("Node", True), ("nodes.v1.", True),
+    ("clusterrole", True), ("clusterroles.rbac.authorization.k8s.io", True),
+    ("clusterroles.v1.rbac.authorization.k8s.io", True),
+    ("node.example.com", False), ("nodes.example.com", False), ("Node.v1.example.com", False),
+    ("no.example.com", False), ("nd", False), ("clusterrole.example.com", False),
+    ("namespace.example.com", False),
+    ("manifest", False), ("manifest.example.com", False), ("mf", False),
+    ("all.example.com", False), ("al", False),
+    ("pvc", False), ("persistentvolumeclaim", False), ("persistentvolumeclaims.v1.", False),
+    ("pvc.example.com", False),
+]
+PATTERNS = ["*/*", "*", "*/a"] + [
+    f"{kind}{rest}" for kind in ("node", "manifest", "all", "pvc", "clusterrole", "namespace")
+    for rest in ("*/*", "/*", "/a", ".example.com/*", ".example.com/a")]
+
+
+def _or_refused(rule, command):
+    try:
+        return _verdict(rule, command)
+    except ValueError:
+        return "refused"  # the parser refuses the command (a category with a name)
+
+
+@pytest.mark.parametrize("pattern", PATTERNS)
+@pytest.mark.parametrize("action", ["delete", "patch"])
+def test_a_command_with_no_namespace_is_never_allowed_where_one_in_it_is_not(pattern, action):
+    """Whatever the rule's pattern: the command decides whether its namespace is unknown."""
+    rule = _rule("r", pattern, [action], scope={"namespace": "prod"})
+    seen = 0
+    for word, core in SPELLINGS:
+        for target in (f"{word} a", f"{word}/a", *([f"{word} --all"] * (action == "delete"))):
+            command = f"{action} {target}" + (" -p {}" if action == "patch" else "")
+            named, bare = (_or_refused(rule, command + ns) for ns in (" -n prod", ""))
+            # -n does not choose what the deletion of unnamed namespaces reaches
+            if not command.startswith("delete namespace") or "--all" not in command:
+                assert _or_refused(rule, command + " -n dev") in ("ALLOW", "refused"), command
+            if core:
+                assert bare == "ALLOW", command  # it has no namespace: the rule is not about it
+            elif named != "ALLOW":
+                assert bare in ("ESCALATE", "refused"), command
+                seen += 1
+    assert seen
+
+
+def test_the_group_of_a_command_is_kept_where_it_names_another_kind():
+    def groups(command):
+        return [(i.resource, i.metadata.get("api_group"))
+                for i in from_kubectl_multi(["kubectl", *command.split()])]
+
+    assert groups("delete nodes.example.com a") == [("node/a", "example.com")]
+    assert groups("delete node/a Node.v1.example.com/a") == [
+        ("node/a", None), ("node/a", "example.com")]
+    # the same kind of two groups in one list stays two targets
+    assert groups("delete nodes,nodes.example.com --all") == [
+        ("node/*", None), ("node/*", "example.com")]
+    assert groups("get --raw /apis/example.com/v1/nodes/a") == [("node/a", "example.com")]
+    assert groups("taint nodes.example.com a k=v:NoSchedule --all") == [
+        ("node/a", "example.com"), ("node/*", "example.com")]
+    pruned = groups("apply --prune -l a=b -f x --prune-allowlist=example.com/v1/Node "
+                    "--prune-allowlist=core/v1/Node")
+    assert pruned[1:] == [("node/*", "example.com"), ("node/*", None)]
+    # the group of the kind itself, and of a kind in no table, says nothing new
+    for command in ("delete deployments.apps a", "delete nodes.v1. a", "delete widget.x.io a",
+                    "delete events.events.k8s.io a", "get --raw /api/v1/nodes/a"):
+        assert groups(command)[0][1] is None
+
+
+def test_the_context_fills_the_namespace_of_a_kind_named_like_a_cluster_scoped_one(tmp_path):
+    from aegis_core.environments import resolve_current_context
+
+    config = tmp_path / "config"
+    config.write_text("""{current-context: c, contexts: [
+        {name: c, context: {cluster: k, namespace: prod}}]}""")
+    for word, namespace in (("node.example.com", "prod"), ("node", None)):
+        (intent,) = from_kubectl_multi(["kubectl", "delete", word, "a"])
+        resolve_current_context(intent, environ={"KUBECONFIG": str(config)}, home=tmp_path)
+        assert intent.metadata.get("namespace") == namespace
 
 
 def test_a_rate_limit_on_a_kind_called_manifest_does_not_count_files():
