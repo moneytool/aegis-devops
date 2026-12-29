@@ -114,7 +114,8 @@ intent's environment could not be resolved contributes ESCALATE with the note
 intent whose target the parser could not pin down (`git push -f` with no refspec) contributes
 ESCALATE with the note `unknown-target`, so it cannot slip past a `ref/main` rule as `ref/*`.
 In the same way a namespace-scoped rule escalates with `namespace-unresolved: <id>` when a
-kubectl/helm/flux command names no namespace (or uses `-A`), and a kind- or object-based rule
+kubectl/helm/flux command names no namespace (or uses `-A`), or deletes namespaces without naming
+them (`kubectl delete ns --all`) under a `delete` rule on `*/*`, and a kind- or object-based rule
 escalates with `manifest-not-inspected: <id>` on `kubectl … -f <file>|-`, once per file, whose
 manifest is never read ([Environment mapping](constraints.md#environment-mapping)).
 `terraform apply <plan file>` (and `tofu`) always escalates with `unknown-target`, since the saved
@@ -251,6 +252,12 @@ on drift. It refuses `--insecure` and unsigned policy like `aegis snapshot`, and
 ValidatingAdmissionPolicies (`policies.yaml`, for `kubectl apply -f`) scoped to the same
 agents, with the same coverage report, manifest and `--check DIR`; `--escalate deny|omit`.
 
+Both name the rules the output lost: `excluded: rule ID (reason)` for one that was refused, and
+`removed: rule ID` for one that the previous output in `DIR` has and the policy no longer does. With
+`--out` they exit 65 and write nothing when a refused rule may be one that was accepted before.
+`--allow-excluded ID` (repeatable) compiles without it. See
+[When a rule is refused or deleted](server-side.md#when-a-rule-is-refused-or-deleted).
+
 ### Identity audit
 
 `aegis audit-identity aws` checks `agents.yaml` against the IAM roles and users that actually
@@ -305,7 +312,7 @@ copy saved with `--save-inventory`):
   users, groups, ServiceAccounts or UIDs; update, patch or delete ValidatingAdmissionPolicies,
   their bindings or webhook configurations; create mutating webhooks or policies; or escalate,
   bind or write cluster role bindings. Admission cannot see impersonation or protect admission
-  objects, so RBAC is the only control there. Each is asked as the identity with the groups it
+  policies, so RBAC is the only control there. Each is asked as the identity with the groups it
   really carries, by name for every trusted and break-glass user, group and ServiceAccount
   (RBAC can grant impersonation by `resourceNames`), and per namespace for ServiceAccounts (a
   RoleBinding grants it in one namespace). Note that the built-in `edit` and `admin` roles

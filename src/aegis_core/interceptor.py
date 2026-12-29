@@ -60,7 +60,9 @@ Two more fail-closed clauses (REVIEW-4 T1.3 / T1.7):
   ``"env-unresolved: <id>"``. "Unknown environment" is never "not prod".
   The same holds for ``namespace`` on a Kubernetes/Helm intent that names
   none (kubectl would use the kubeconfig context's) or uses ``-A``:
-  ``"namespace-unresolved: <id>"``. Never for a cluster-scoped kind.
+  ``"namespace-unresolved: <id>"``. Never for a cluster-scoped kind, but a
+  deletion of namespaces the command does not name (``kubectl delete ns
+  --all``) is also one of ``*/*`` in an unknown namespace.
 * **manifest-not-inspected** -- ``kubectl apply|create|replace|delete -f
   <file>|-``: the objects are in a manifest Aegis does not read, so a rule
   for the same action written on kinds or objects (not on ``manifest/``

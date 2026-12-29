@@ -142,11 +142,40 @@ def _value(expected: Any) -> str | None:
     return None
 
 
+# Said of every rule that has no policy in the output, whatever the reason: its
+# ``client_unresolved`` list is empty too, and that must not read as "no questions".
+NO_SERVER_POLICY = (
+    "this rule produced no server-side policy: nothing in this output enforces it, so the server "
+    "lets the request through unless something else refuses it. The client "
+    "hook still applies it where the hook runs, and may ask about commands it cannot resolve; "
+    "client_unresolved is empty because nothing was compiled, not because there are none")
+
+
 def coverage_lines(rule: dict[str, Any]) -> list[str]:
     """The record of one rule, for ``coverage.md``."""
+    if "no_server_policy" in rule:
+        return [f"- **no server-side policy**: {rule['no_server_policy']}"]
     return [f"- client unresolved (`{e['note']}`), action {', '.join(e['actions'])}: the client "
             f"asks, and this policy still decides, on {'; '.join(e['forms'])}"
             for e in rule["client_unresolved"]]
+
+
+# Said once in ``coverage.md``, before the rules: what its records leave a reader to guess.
+READING = (
+    "**not enforced**: this policy lets the request through, and the server accepts it unless "
+    "{access} or another policy refuses it. The client hook still refuses it or asks.",
+    "**client unresolved**: the client asks a person because it cannot tell what the command "
+    "reaches. The listed forms are not exact strings: upper-case words stand for any value, and a "
+    "command with more flags ({flags}) or with its flags in another "
+    "place has the same form. A dry run is allowed without a question.",
+    "**ESCALATE**: where the client can tell what a command reaches and the rule covers it, the "
+    "client asks a person as well. That is the rule's own question and is not listed.",
+)
+
+
+def reading_lines(access: str, flags: str) -> list[str]:
+    return ["", "## How to read a record", "",
+            *(f"- {line.format(access=access, flags=flags)}" for line in READING)]
 
 
 # --- kubernetes -------------------------------------------------------------------------------
@@ -230,6 +259,16 @@ _FORMS: tuple[tuple[str, str, frozenset[str] | None], ...] = tuple(
         ("port-forward", "port-forward TYPE/NAME PORT", ""),
     ))
 
+# The deletions that may reach a namespace the command does not name, and so everything in
+# it: asked about under a rule scoped to a namespace that covers what a namespace holds
+# (``*/*``), whatever kind the rule is on. ``-n`` does not choose that namespace, so these
+# are tried without one.
+_NAMESPACE_FORMS = (
+    "delete namespace --all", "delete namespace -l SELECTOR",
+    "delete namespace --field-selector SELECTOR", "delete --raw /api/v1/namespaces",
+    "delete -f FILE", "delete -k DIR", "apply --prune -l SELECTOR -f FILE",
+)
+
 # The verbs that take a custom kind by another of its names, with the rest of the command.
 _OTHER_NAME = {"annotate": " KEY=VALUE", "delete": "", "edit": "", "label": " KEY=VALUE",
                "patch": " -p JSON", "scale": " --replicas=COUNT"}
@@ -251,7 +290,8 @@ class _Set(str):
 
 # Everything a command can give about where it runs, so what a probe leaves unresolved is
 # unresolved however the command is completed.
-_GIVEN = ("kubectl", "--context", "c", "--cluster", "c", "--user", "u", "-n", "ns")
+_ANYWHERE = ("kubectl", "--context", "c", "--cluster", "c", "--user", "u")
+_GIVEN = (*_ANYWHERE, "-n", "ns")
 # A rule on every kind (`*/web`) is probed on one kind of each sort.
 _SAMPLE_KINDS = ("deployment", "pod", "service", "configmap", "secret", "node",
                  "horizontalpodautoscaler")
@@ -264,12 +304,13 @@ def _is_builtin(kind: str) -> bool:
 
 
 @lru_cache(maxsize=8192)
-def _read(argv: tuple[str, ...]) -> tuple[InfrastructureIntent, ...]:
+def _read(argv: tuple[str, ...],
+          where: tuple[str, ...] = _GIVEN) -> tuple[InfrastructureIntent, ...]:
     """The client's intents for a kubectl command; empty when the parser refuses it."""
     from aegis_core.parser import from_argv
 
     try:
-        intents = from_argv([*_GIVEN, *argv])
+        intents = from_argv([*where, *argv])
     except ValueError:
         return ()
     for intent in intents:
@@ -278,10 +319,10 @@ def _read(argv: tuple[str, ...]) -> tuple[InfrastructureIntent, ...]:
 
 
 def _raw_path(kind: str) -> str:
-    from aegis_core.compile.kubernetes import REGISTRY  # local: it imports this module
+    from aegis_core.compile.kubernetes import REGISTRY, plural_names  # local: a cycle
 
     group, resource, namespaced, _flags = REGISTRY.get(
-        kind, ("example.com", f"{kind}s", True, frozenset()))
+        kind, ("example.com", plural_names(kind)[0], True, frozenset()))
     root = f"/apis/{group}/v1" if group else "/api/v1"
     return f"{root}{'/namespaces/ns' if namespaced else ''}/{resource}"
 
@@ -374,12 +415,13 @@ def _probe_names(command: str, pattern: str) -> list[str]:
     return list(dict.fromkeys(names))
 
 
-def _client_notes(c: Constraint, argv: tuple[str, ...]) -> set[tuple[str, str]]:
+def _client_notes(c: Constraint, argv: tuple[str, ...],
+                  where: tuple[str, ...] = _GIVEN) -> set[tuple[str, str]]:
     """``(note, action)`` for each ask of the client under ``c`` on a command; empty when
     ``c`` applies outright to anything the command does, since the client then decides."""
     notes: set[tuple[str, str]] = set()
     given = _given("kubernetes", c.scope)
-    for intent in _read(argv):
+    for intent in _read(argv, where):
         if intent.provider != "kubernetes" or not {intent.action, ANY_ACTION} & c.actions:
             continue
         if "namespace" in c.scope and _kind_is_cluster_scoped(intent.resource):
@@ -399,10 +441,24 @@ def kubernetes_unresolved(
     return _kubernetes_record(c, enforced).entries()
 
 
+def no_policy_lines(rules: Iterable[dict[str, Any]]) -> list[str]:
+    """The sentence at the top of ``coverage.md`` that names the rules with no policy."""
+    none = [r for r in rules if "no_server_policy" in r]
+    ids = [f"`{r['id']}`" for r in none if r["status"] != "not-applicable"]
+    lines = []
+    if ids:
+        lines += ["", f"**No server-side policy for {len(ids)} rule{'s' if len(ids) > 1 else ''}"
+                  f"**: nothing in this output enforces {', '.join(ids)}. Each is explained below."]
+    if len(none) > len(ids):
+        lines += ["", f"The rules under \"Not applicable to this target\" "
+                  f"({len(none) - len(ids)}) have no policy in this output either."]
+    return lines
+
+
 def _kubernetes_record(
     c: Constraint, enforced: Iterable[tuple[str, frozenset[str], str]],
 ) -> _Record:
-    from aegis_core.compile.kubernetes import REGISTRY
+    from aegis_core.compile.kubernetes import REGISTRY, plural_names
     from aegis_core.parser import _KUBECTL_CATEGORIES, _KUBECTL_CUSTOM_KIND_VERBS
 
     record = _Record()
@@ -440,11 +496,20 @@ def _kubernetes_record(
                 if rule_action not in (verb, ANY_ACTION) or verb not in _KUBECTL_CUSTOM_KIND_VERBS:
                     continue
                 for attempt in _kubectl_tries(f"{verb} KIND NAME{rest}", c.scope, given):
-                    tried = _fill(attempt, f"{rule_kind}s", "", name)
+                    tried = _fill(attempt, plural_names(rule_kind)[0], "", name)
                     if (TARGET, verb) in _client_notes(c, tried):
                         record.add(TARGET, {rule_action}, [
                             f"kubectl {verb} with another name of {rule_kind} (its plural or "
                             "a short name)"], (*_GIVEN, *tried))
+    if "namespace" in c.scope and covered & {"delete", ANY_ACTION}:
+        shown_action = "delete" if "delete" in covered else ANY_ACTION
+        for command in _NAMESPACE_FORMS:
+            for attempt in _kubectl_tries(command, c.scope, given):
+                tried = _fill(attempt, "namespace", "", _PROBE)
+                for note, asked in _client_notes(c, tried, _ANYWHERE):
+                    if asked == "delete":
+                        record.add(note, {shown_action}, [f"kubectl {command}"],
+                                   (*_ANYWHERE, *tried))
     return record
 
 
@@ -456,6 +521,7 @@ _AWS_FILL = {"FILE": "f", "DIR": "d"}
 # The high-level s3 commands, which take no --cli-input-json: with a bucket, the IAM action.
 _S3_FORMS = (("aws s3 rm s3://BUCKET --recursive", "s3:DeleteObject"),
              ("aws s3 rm s3://BUCKET/KEY", "s3:DeleteObject"),
+             ("aws s3 rb s3://BUCKET --force", "s3:DeleteObject"),
              ("aws s3 mv s3://BUCKET DIR --recursive", "s3:DeleteObject"),
              ("aws s3 mv s3://BUCKET/KEY FILE", "s3:DeleteObject"),
              ("aws s3 sync DIR s3://BUCKET --delete", "s3:DeleteObject"),
@@ -509,8 +575,36 @@ def _iam_name(command: str) -> str:
     name = command.rsplit(" ", 1)[1].replace("-", "")
     if command.startswith("aws s3api "):
         renamed = {event.lower(): iam.lower() for event, iam in _S3_EVENT_TO_IAM.items()}
-        name = {**renamed, "putpublicaccessblock": "putbucketpublicaccessblock"}.get(name, name)
+        name = renamed.get(name, name)
     return name
+
+
+@lru_cache(maxsize=64)
+def aws_operation_reads(
+    service: str,
+) -> tuple[tuple[str, str, frozenset[tuple[str, str]]], ...]:
+    """``(operation, IAM action name in lower case, the (resource type, action) pairs the
+    client reads it as)`` for each operation of ``service``, s3control's among S3's (they are for
+    S3 on Outposts, or for types of their own, so their permissions carry another service)."""
+    from aegis_core.parser import from_argv
+
+    out = []
+    for cli in ("s3", "s3control") if service == "s3" else (service,):
+        outposts = "s3-outposts:" if cli == "s3control" else ""
+        for command, _naming, _options in _aws_operations(cli):
+            words = tuple(command.split(" "))
+            reads = set()
+            # with an input file too: it may name a target of another type (an upload's key)
+            for argv in (words, (*words, "--cli-input-json", "file://FILE")):
+                try:
+                    intents = from_argv(list(argv))
+                except ValueError:
+                    continue
+                reads |= {("/".join(i.resource.split("/", 2)[:2]), i.action) for i in intents
+                          if i.provider == "aws"}
+            name = f"s3control {words[-1]}" if cli == "s3control" else words[-1]
+            out.append((name, f"{outposts}{_iam_name(command)}", frozenset(reads)))
+    return tuple(out)
 
 
 def _aws_tries(form: str, scope: dict[str, Any], options: Iterable[str],
@@ -547,7 +641,7 @@ def _aws_commands(
     name = _sample(_glob_tokens(parts[2] if len(parts) == 3 else "*"))
     bucket = name.split("/")[0]
     values = {**_AWS_FILL, "BUCKET": bucket, "NAME": name,
-              "KEY": _value(c.scope.get("key")) or "k",
+              "KEY": _value(c.scope.get("key")) or name.partition("/")[2] or "k",
               "ARN": f"arn:aws:secretsmanager:r:123456789012:secret:{name}-AbCdEf"}
     granted = {action.partition(":")[2].lower() for action in iam}
     keys = {canonical_key(key) for key in c.scope}
@@ -560,6 +654,10 @@ def _aws_commands(
         if service == "s3":
             forms = [command + _INPUT] + [f"{command} --bucket BUCKET{rest}"
                                           for rest in ("", _INPUT, *keyed)]
+            if "bucket" in options:
+                forms.append(f"{command} --bucket file://FILE")
+            if "key" in options:
+                forms.append(f"{command} --bucket BUCKET --key file://FILE")
         else:
             forms = [command + _INPUT] + [
                 f"{command} --{flag} {rest}" for flag in sorted(naming)

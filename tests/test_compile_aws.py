@@ -18,6 +18,7 @@ from aegis_core.compile.aws import (
     denying_statements,
     load_action_map,
 )
+from aegis_core.compile.unresolved import aws_operation_reads
 from aegis_core.identity import load_identity_model
 from aegis_core.parser import from_aws_multi
 from aegis_core.signing import load_key, sign_file
@@ -79,8 +80,9 @@ def test_action_map_is_well_formed_and_verified():
     verified = {(r["type"], r["action"]) for r in evidence if r["verified"]}
     for tm in amap.values():
         actions = {a for gs in tm.grants.values() for g in gs for a in g.iam}
-        # verified: true only with acceptance evidence for every IAM action
-        assert tm.verified == all((tm.type, a) in verified for a in actions), tm.type
+        # verified: true only with acceptance evidence for every IAM action but those listed
+        assert tm.verified == any((tm.type, a) in verified for a in actions), tm.type
+        assert tm.unverified_iam == {a for a in actions if (tm.type, a) not in verified}, tm.type
         for grants in tm.grants.values():
             for g in grants:
                 assert all(re.fullmatch(r"[a-z0-9-]+:[A-Za-z0-9]+", a) for a in g.iam), g
@@ -340,6 +342,77 @@ def test_named_rules_match_on_the_client_and_in_the_scp(tmp_path, command, iam, 
     assert not _denied(r, iam, arn.replace("prod1", "prod2"))
 
 
+@pytest.mark.parametrize("pattern, operation, iam, arn", [
+    ("s3/bucket/b", "put-bucket-cors", "s3:PutBucketCORS", "b"),
+    ("s3/bucket/b", "put-bucket-tagging", "s3:PutBucketTagging", "b"),
+    ("s3/bucket/b", "put-bucket-replication", "s3:PutReplicationConfiguration", "b"),
+    ("s3/bucket/b", "put-bucket-website", "s3:PutBucketWebsite", "b"),
+    ("s3/bucket/b", "put-bucket-logging", "s3:PutBucketLogging", "b"),
+    ("s3/bucket/b", "put-bucket-notification-configuration", "s3:PutBucketNotification", "b"),
+    ("s3/bucket/b", "put-bucket-ownership-controls", "s3:PutBucketOwnershipControls", "b"),
+    ("s3/bucket/b", "put-bucket-accelerate-configuration", "s3:PutAccelerateConfiguration", "b"),
+    ("s3/bucket/b", "delete-bucket-policy", "s3:DeleteBucketPolicy", "b"),
+    ("s3/bucket/b", "delete-bucket-website", "s3:DeleteBucketWebsite", "b"),
+    ("s3/object/b/k", "put-object-acl --key k", "s3:PutObjectAcl", "b/k"),
+    ("s3/object/b/k", "put-object-retention --key k", "s3:PutObjectRetention", "b/k"),
+    ("s3/object/b/k", "delete-object-tagging --key k", "s3:DeleteObjectTagging", "b/k"),
+    ("s3/object/b/k", "restore-object --key k", "s3:RestoreObject", "b/k"),
+])
+def test_s3_operations_the_client_reads_are_denied(tmp_path, pattern, operation, iam, arn):
+    (intent,) = from_aws_multi(shlex.split(f"aws s3api {operation} --bucket b"))
+    assert intent.resource == pattern
+    r = _compile(tmp_path, _rule("r", pattern, [intent.action]))
+    assert _denied(r, iam, f"arn:aws:s3:::{arn}") and not _denied(r, iam, "arn:aws:s3:::other/k")
+    cov = _rule_cov(r, "r")
+    assert cov["mapping"] == "unverified" and any(iam in n for n in cov["notes"])
+
+
+@pytest.mark.parametrize("key, denied, allowed", [("d/k", "d/k", "d/x"), ("d/*", "d/x", "e")])
+@pytest.mark.parametrize("sep", ["/", ":"])
+def test_an_object_behind_an_access_point_is_named_as_iam_names_it(tmp_path, sep, key, denied,
+                                                                   allowed):
+    arn = f"arn:aws:s3:us-east-1:{ACCOUNT}:accesspoint"
+    r = _compile(tmp_path, _rule("r", f"s3/object/{arn}{sep}ap/{key}", ["delete"]))
+    assert _denied(r, "s3:DeleteObject", f"{arn}/ap/object/{denied}")
+    assert not _denied(r, "s3:DeleteObject", f"{arn}/ap/object/{allowed}")
+
+
+def test_a_rule_is_never_exact_while_an_operation_of_it_is_not_denied(tmp_path):
+    """Over the whole map: every aws operation the client reads as the rule's type and action
+    is denied, or the rule is partial and names it."""
+    named = 0
+    for rtype, tm in load_action_map().items():
+        for action in [*tm.grants, "*"]:
+            cov = _rule_cov(_compile(tmp_path, _rule("r", f"{rtype}/*", [action])), "r")
+            denied = {a.partition(":")[2].lower() for e in cov["enforced"] for a in e["iam"]}
+            for operation, iam, reads in aws_operation_reads(rtype.split("/")[0]):
+                if iam in denied or not any(
+                        t == rtype and action in (v, "*") for t, v in reads):
+                    continue
+                named += 1
+                assert cov["status"] == "partial", (rtype, action, operation)
+                assert any(f" {operation}" in line for line in cov["not_enforced"]), operation
+    assert named > 50
+
+
+def test_a_bucket_delete_rule_names_the_deletions_it_does_not_deny(tmp_path):
+    cov = _rule_cov(_compile(tmp_path, _rule("r", "s3/bucket/*", ["delete"])), "r")
+    (line,) = cov["not_enforced"]
+    assert cov["status"] == "partial"
+    assert "delete-bucket-cors" in line and "delete-bucket-policy" not in line
+    # with put as well, those permissions are denied
+    both = _compile(tmp_path, _rule("r", "s3/bucket/b", ["delete", "put"]))
+    assert "delete-bucket-cors" not in str(_rule_cov(both, "r")["not_enforced"])
+    assert _denied(both, "s3:PutBucketCORS", "arn:aws:s3:::b")
+
+
+def test_operations_denied_beyond_the_rule_are_reported(tmp_path):
+    cov = _rule_cov(_compile(tmp_path, _rule("r", "s3/bucket/*", ["put"])), "r")
+    (line,) = cov["over_enforced"]
+    assert cov["status"] == "over-enforced" and "delete-bucket-cors" in line
+    assert "put-bucket-cors" not in line
+
+
 def test_same_effect_actions_are_reported(tmp_path):
     r = _compile(tmp_path, _rule("b", "s3/bucket/*", ["delete"]))
     assert any("PutLifecycleConfiguration" in s
@@ -356,6 +429,17 @@ def test_excluded_constraints_are_listed_and_never_compiled(tmp_path):
 
 
 # --- limits, output, determinism -----------------------------------------------------------
+
+
+def test_a_rule_that_compiles_to_nothing_says_so_and_dry_runs_are_described(tmp_path):
+    r = _compile(tmp_path, _rule("none", "glue/job/*", ["delete"]),
+                 _rule("ok", "ec2/vpc/*", ["delete"]))
+    cov = _rule_cov(r, "none")
+    assert cov["client_unresolved"] == [] and "no server-side policy" in cov["no_server_policy"]
+    assert "no_server_policy" not in _rule_cov(r, "ok")
+    report = r.files["coverage.md"]
+    assert "**No server-side policy for 1 rule**: nothing in this output enforces `none`" in report
+    assert "aws ec2 --dry-run" in r.coverage["dry_run"] and "## Dry runs" in report
 
 
 def test_statements_merge_exactly(tmp_path):

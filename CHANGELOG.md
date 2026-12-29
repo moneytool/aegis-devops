@@ -20,9 +20,122 @@ behaviour.
   forms; the list is empty when there are none or the rule compiled to nothing. A form is listed
   only when some completion of it meets the rest of the rule's scope and the client then asks; the
   limits of the list are in docs/server-side.md. The field is new
-  and no other field changes. The compiled policies, statuses and client verdicts are unchanged,
+  and no other field changes. It changes no compiled policy, status or client verdict,
   but `--check` reports `coverage.json`, `coverage.md` and `manifest.json` as different until the
   output is compiled again.
+
+- `coverage.json` and `coverage.md` say plainly when a rule has no server-side policy: such a rule
+  has a `no_server_policy` sentence, and the top of `coverage.md` names the not-enforced ones. Before, its
+  `client_unresolved` list was just empty, which read as if the client had no questions.
+- The refusal of an `ESCALATE` rule compiled for Kubernetes says that a person can approve the change
+  and that a trusted identity has to make it. It read like the refusal of a `BLOCK` rule, and in a
+  test one agent took it as final. `aegis compile kubernetes --check` reports `policies.yaml` as
+  different until the output is compiled again. What is denied does not change.
+- `coverage.json` has a `dry_run` sentence and `coverage.md` a "Dry runs" section. A server-side dry
+  run (`--dry-run=server`, `dryRun=All`, `aws ec2 --dry-run`) is denied where the real request is,
+  while the client allows every dry run. The report did not mention it.
+
+### Fixed
+
+- The client allowed a deletion of namespaces the command does not name under a rule that covers it.
+  With `delete` on `*/*` scoped to `namespace: prod`, `kubectl delete ns prod` was blocked, but
+  `kubectl delete ns --all`, `-l`, `--field-selector`, `delete --raw /api/v1/namespaces` and
+  `apply --prune` limited to namespaces were allowed, although any of them can delete `prod` and
+  the compiled policy denies that. They now escalate with `namespace-unresolved: <id>`. So does
+  `kubectl -n staging delete -f FILE` (and `-k`), which was allowed too: kubectl deletes a Namespace
+  in the file whatever `-n` says. **If agents delete from manifests in another namespace under such a
+  rule, they will now ask.** These commands carry one more intent (`*/*`), which counts in plan
+  constraints.
+- With `--resolve-current-context`, `kubectl apply --prune` was judged as deleting only in the
+  kubeconfig context's namespace. It prunes in the namespaces of the objects applied, which are in the
+  unread manifest, so a namespace-scoped rule now escalates.
+- The client allowed aws commands whose target is in a file it does not read. `aws s3api delete-bucket
+  --bucket file://b` and `aws autoscaling set-desired-capacity --auto-scaling-group-name file://n` were
+  judged on a resource called `file://...`, and `aws s3api delete-object --cli-input-json file://x` on
+  one that no rule on a bucket or key met. A rule that may be about the target now escalates with
+  `target-unresolved: <id>`, for `file://` and `fileb://`, on `s3api`, `s3control` and `autoscaling` as on
+  the other services, and also when the command line gives only a parent's name beside the input file
+  (`aws eks delete-nodegroup --cluster-name c --cli-input-json file://x`). A rule scoped on the flag
+  itself (`role-name`) escalates with `<key>-unresolved: <id>`.
+- A `file://` value inside an inline `--cli-input-json` or `--cli-input-yaml` is read as the value
+  itself, as aws reads it, and no longer asks. A flag that names a target or its parent on the
+  command line (`--cluster-name`) beside an input file is known, so a rule scoped on another value
+  no longer asks. That flag is now a param of the intent also when another flag names the target:
+  a rule on `eks/nodegroup/*` scoped to `cluster-name: prod` did not apply before.
+- `client_unresolved` lists these forms, for the rules the client asks about on them.
+- The client let the high-level `aws s3` commands past a rule on objects. With `delete` on
+  `s3/object/b/*`, `aws s3api delete-object --bucket b --key k` was blocked and `aws s3 rm s3://b/k`
+  was allowed, because the command was read as acting on the bucket only. `rm`, `cp`, `mv`, `sync`,
+  `ls` and `rb --force` now meet rules on `s3/object/<bucket>/<key>` as the `s3api` commands do, and
+  still meet rules on the bucket. With `--recursive`, `sync` and `rb --force`, a rule on every key
+  under the path blocks and a rule on some of them escalates with `target-unresolved: <id>`. **Under
+  such rules these commands are now blocked or ask.** A copy, move or sync out of S3 carries one more
+  intent (`read` on the source objects), which counts in plan constraints, and `bucket` is now a
+  param of these commands, so a rule scoped on it applies. The source of a copy between buckets
+  is in `--source-region` when that is given, and an access point ARN in an `s3://` path is read
+  whole (it was cut at its first slash).
+- An SCP rule on an object behind an access point (`s3/object/<access point ARN>/<key>`) named the
+  object without the `/object/` IAM puts before the key, so it denied nothing.
+- `aegis compile kubernetes` compiled built-in kinds it had no entry for under a guessed resource
+  name, and for a kind ending in `s` the guess was wrong: a rule on `runtimeclass/*` became a policy
+  on `runtimeclasss`, which matches nothing, while the report said it was enforced. The same held
+  for `ipaddress`, `deviceclass`, `volumeattributesclass` and `componentstatus`. Every kind a
+  cluster serves by default now has its real API group and resource name, so rules on them are no longer reported as reaching
+  any API group. For a custom kind the plural is still a guess, now with `-es` and `-ies` where
+  English has them (`gateway` is `gateways`, not `gatewaies`), a word ending in `s` is compiled as it
+  is too, and the report says that a CustomResourceDefinition with another plural is not matched.
+  **A cluster-scoped kind among them (`runtimeclass`, `csidriver`, ...) now counts as one on the
+  client too: a rule scoped to a namespace never covers it, so the client no longer asks.**
+- Two sentences of the Kubernetes coverage report were wrong on a real cluster (1.36.1). It said that an
+  object created with `generateName` has no name at admission: the API server fills the name in
+  first, and a name-specific rule matches it. And it did not say that a rule on every kind scoped to
+  a namespace also denies a change to that Namespace object, whose namespace admission takes to be
+  its own name. Only the report changes.
+- `coverage.md` starts with how to read a record: what "not enforced" means for the request, that the
+  listed forms of a question are not exact strings, and that a dry run is not asked about. The
+  record of a rule on `apply` no longer says that `kubectl scale` is not matched when another action
+  of the rule covers it. Only text changes; `--check` reports the coverage files as different until
+  the output is compiled again.
+- The Kubernetes coverage report called an action not enforced when the rule's other actions deny every
+  request it sends: `set-env` beside `patch`, or `scale` and `set-image` beside `edit` in a rule on
+  every kind. The action is now in `enforced`, with the actions that deny it in a new `through`
+  list, and `client_unresolved` covers it. **Such a rule is no longer `partial` for that reason
+  alone.** No compiled policy changes.
+- The Kubernetes coverage report said rules on review kinds (`tokenreview`, `subjectaccessreview`,
+  `localsubjectaccessreview`, `selfsubjectaccessreview`, `selfsubjectrulesreview`,
+  `selfsubjectreview`) and on `mutatingadmissionpolicy` and its binding were enforced. The API
+  server never shows these kinds to an admission policy, so the compiled policy did nothing. They
+  are now `not-enforced`, with RBAC named as the control, and no policy is written for them. A rule on
+  every kind (`*/*`) that covers any of them lists them and is `partial`, no longer `exact`.
+- The coverage report and docs said webhook configurations are never admitted, so a rule on
+  `validatingwebhookconfiguration` or `mutatingwebhookconfiguration` compiled to nothing. That is
+  wrong: the API server shows them to admission policies (checked on Kubernetes 1.34.3 and
+  1.36.1), and a compiled `*/*` rule already denied writes to them. **Rules on these kinds now
+  compile to a policy.**
+- The AWS action map lacked most S3 operations: a `put` rule on `s3/bucket/*` did not deny
+  `put-bucket-cors`, `put-bucket-tagging`, `put-bucket-replication` and others, a rule on `s3/object/*`
+  did not deny `put-object-acl`, `delete-object-tagging` and others, and the report said `exact`. The
+  permissions are now in the map (and `sqs:PurgeQueue`, which the client reads as a queue delete).
+  No acceptance run has covered them yet, so rules that use one are reported `unverified` and name
+  it. **SCPs with S3 rules grow, and deny more.**
+- `aegis compile` wrote a weaker policy without a word when an edit to an accepted rule was refused
+  (unauthorized, forged, tampered, ...): the snapshot is built from the current files, so the rule was
+  gone from the output, and the exit code was 0. With `--out`, it now compares with the output already
+  in the directory. If a refused rule was in it, or a rule of it is missing while any other is
+  refused, the command names the rules, writes nothing and exits 65. With no previous output to
+  compare with, any refused rule does the same. `--allow-excluded ID` (repeatable) compiles without
+  that rule. A refused addition is still left out, and is now named in the command's output.
+  **A pipeline that compiles into an empty directory now fails while the policy has a refused rule.**
+- `aegis compile` says when a rule of the previous output is no longer in the policy (`removed: rule
+  ...`), with `--out` and with `--check`. A deletion left no trace before. With `--out` the exit code
+  stays 0, since the signed policy does not say who deleted the rule; `--check` against the committed
+  output exits 1, as it did.
+- An AWS rule is no longer `exact` when the client matches an aws operation on it whose permission the
+  SCP does not deny: it is `partial` and names the operations. A `delete` rule on `s3/bucket/*` is one:
+  AWS authorizes `delete-bucket-cors`, `delete-bucket-tagging` and similar with the permission to put
+  them, which a delete rule does not deny. A rule on `actions: ["*"]` is too, since the map holds no
+  reads. Where the denied permissions also authorize operations the client does not match on the
+  rule, it is `over-enforced` and names them.
 
 ## [1.6.0] — 2026-12-16
 
