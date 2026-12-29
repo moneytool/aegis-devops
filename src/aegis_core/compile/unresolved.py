@@ -35,6 +35,7 @@ from aegis_core.store import (
     Constraint,
     _kind_is_cluster_scoped,
     _may_be_unresolved_target,
+    _names_another_group,
     _unresolved_scope_keys,
     resource_matches,
     scope_matches,
@@ -111,7 +112,7 @@ def _asks(c: Constraint, intent: InfrastructureIntent, given: set[str]) -> set[s
     dry run is allowed whatever a rule says, so it is never an ask."""
     if intent.params.get("dry_run") is True:
         return set()
-    unknown = _unresolved_scope_keys(c.scope, intent)
+    unknown = _unresolved_scope_keys(c.scope, intent, c.resource_pattern)
     gone = {canonical_key(key) for key in unknown}
     rest = {key: value for key, value in c.scope.items()
             if key not in unknown and key not in given}
@@ -427,7 +428,8 @@ def _client_notes(c: Constraint, argv: tuple[str, ...],
     for intent in _read(argv, where):
         if intent.provider != "kubernetes" or not {intent.action, ANY_ACTION} & c.actions:
             continue
-        if "namespace" in c.scope and _kind_is_cluster_scoped(intent.resource):
+        if ("namespace" in c.scope and _kind_is_cluster_scoped(intent.resource)
+                and not _names_another_group(c.resource_pattern)):
             continue  # it has no namespace, so the rule never matches it
         found = _asks(c, intent, given)
         if found is None:

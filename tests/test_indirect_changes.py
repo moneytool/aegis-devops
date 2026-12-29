@@ -246,6 +246,30 @@ def test_a_group_keeps_a_kind_apart_from_a_file_and_a_category(pattern, command,
     assert _verdict(_rule("r", pattern, ["delete"]), command) == verdict
 
 
+@pytest.mark.parametrize("pattern, command, verdict", [
+    # a kind called Node in another group may have a namespace, whatever the core one has
+    ("node.example.com/a", "delete node.example.com a", "ESCALATE"),
+    ("node.example.com/a", "delete nodes.example.com a -A", "ESCALATE"),
+    ("node.example.com/a", "delete --raw /apis/example.com/v1/nodes/a", "ESCALATE"),
+    ("node.example.com/a", "delete node.example.com a -n prod", "BLOCK"),
+    ("node.example.com/a", "delete node.example.com a -n dev", "ALLOW"),
+    ("node.example.com/a", "delete node.example.com b", "ALLOW"),
+    ("node.example.com/a", "delete deployment a", "ALLOW"),
+    # the core kind has none, however it is written
+    ("node/a", "delete node a", "ALLOW"),
+    ("nodes.v1./a", "delete node a", "ALLOW"),
+    ("clusterroles.rbac.authorization.k8s.io/a", "delete clusterrole a", "ALLOW"),
+])
+def test_a_kind_named_like_a_cluster_scoped_one_may_have_a_namespace(
+        tmp_path, pattern, command, verdict):
+    rule = _rule("r", pattern, ["delete"], scope={"namespace": "prod"})
+    assert _verdict(rule, command) == verdict
+    asks = {e["note"]: e["forms"] for e in _cov(_compile(tmp_path, rule), "r")[
+        "client_unresolved"]}
+    # the record says that the client asks exactly when it does
+    assert ("namespace-unresolved" in asks) is (pattern == "node.example.com/a")
+
+
 def test_a_rate_limit_on_a_kind_called_manifest_does_not_count_files():
     rule = _rule("r", "manifest.example.com/*", ["delete"], rate_limit={"max": 1, "per": "1h"})
     ledger = DecisionLedger()
