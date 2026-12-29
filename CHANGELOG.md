@@ -8,6 +8,8 @@ behaviour.
 
 ## [Unreleased]
 
+## [1.7.0] — 2026-12-29
+
 ### Added
 
 - `aegis compile kubernetes` and `aegis compile aws`: every rule in `coverage.json` has a
@@ -2598,6 +2600,7 @@ See "Project status" in the README and [`docs/dev/PLAN.md`](docs/dev/PLAN.md) §
 rather than real connectors, signing uses a shared secret, and a principal is a signed name
 rather than a bound identity.
 
+[1.7.0]: https://github.com/moneytool/aegis-devops/releases/tag/v1.7.0
 [1.6.0]: https://github.com/moneytool/aegis-devops/releases/tag/v1.6.0
 [1.5.1]: https://github.com/moneytool/aegis-devops/releases/tag/v1.5.1
 [1.5.0]: https://github.com/moneytool/aegis-devops/releases/tag/v1.5.0
