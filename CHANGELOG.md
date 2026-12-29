@@ -57,9 +57,36 @@ behaviour.
   `delete` on `*/*` scoped to `namespace: prod`, `kubectl delete nodes.example.com a -n prod` was
   blocked and the same command without `-n` was allowed, although kubectl then uses the namespace of
   the kubeconfig context, which may be `prod`. **It now escalates** with `namespace-unresolved: <id>`,
-  for every rule that may cover it, `--raw` paths and `--prune-allowlist` included. The API group is
+  and so do `--raw` paths and `--prune-allowlist`. The API group is
   in `metadata.api_group` of such an intent, and `--resolve-current-context` fills its namespace.
   Commands on the core kinds (`kubectl delete node a`) keep their verdict.
+- Rules whose kind has both a wildcard and a dot (`*.apps/*`, `*.v1.apps/*`, `node*.example.com/*`) matched
+  nothing. They now apply on the client to kinds in full, and compile for the built-in kinds they
+  cover. The version is not compared: `*.v13.apps/*` covers `kubectl delete deployments.v1.apps a`.
+- A rule on a custom kind did not meet a command that calls the kind by the name of a built-in one with its
+  API group: `clusternode.example.com/a` and `kubectl delete nodes.example.com a`, for a
+  CustomResourceDefinition whose plural is `nodes`. **Such a command now escalates** with
+  `target-unresolved: <id>` under a rule on any custom kind that covers the name, since no table has the
+  names of custom kinds.
+- Both come from a second evaluation of the command beside the one it had. The verdict is the stricter
+  of the two, and only the first evaluation has the decision ledger, which it leaves as before. So no
+  decision is looser than before these two changes, on one object, a command with several, or several
+  commands on a line, rate limits included. The policy compiled for a rule has every resource it had.
+- Known limits. Unless one says otherwise, they are as they were before the two changes:
+  - `kubectl delete all.example.com a` is refused as a category, and with `--all` it is judged as deleting
+    every kind of the category. `kubectl delete namespace.example.com prod` is judged as deleting
+    everything in `prod`. A rule on `manifest.example.com/*` asks about `kubectl delete -f FILE`.
+  - A rate limit on a rule whose kind has a wildcard and a dot counts nothing, so it is never used
+    up, and plan constraints do not use the second evaluation.
+  - This one is new: a command that asks only because of the second evaluation is recorded in the ledger as
+    allowed, as it was, and so counts in a rate limit also when nobody runs it.
+  - A wildcard without a dot (`d*`, `leas?s`) is compared with the singular kind only, and a kind with a wildcard
+    in upper case matches nothing.
+  - A short name of a custom kind without its group cannot be told from a kind. The server-side
+    policy for a custom kind uses a guessed plural.
+  - Harmless commands ask where the namespace or the kind is not known: `kubectl get nodes.metrics.k8s.io a`
+    with no `-n` under a rule on every kind in a namespace, or `kubectl delete deployments.app a`
+    under a rule on some custom kind.
 - The Kubernetes coverage report called `delete` enforced without saying that deleting the namespace
   removes the same objects and is not denied. Only a `delete` rule on `*/*`, scoped to the namespace or
   not, or on the Namespace denies that; the general sentence in the report said it of every

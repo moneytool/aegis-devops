@@ -29,6 +29,7 @@ from typing import Any
 
 from aegis_core.intent import InfrastructureIntent, canonical_key
 from aegis_core.parser import is_manifest_pattern
+from aegis_core.readings import readings
 from aegis_core.store import (
     _SCOPE_KEY_ALIASES,
     ANY_ACTION,
@@ -424,7 +425,7 @@ def _client_notes(c: Constraint, argv: tuple[str, ...],
     ``c`` applies outright to anything the command does, since the client then decides."""
     notes: set[tuple[str, str]] = set()
     given = _given("kubernetes", c.scope)
-    for intent in _read(argv, where):
+    for intent in (i for read in _read(argv, where) for i in (read, *readings(read, (c,)))):
         if intent.provider != "kubernetes" or not {intent.action, ANY_ACTION} & c.actions:
             continue
         if "namespace" in c.scope and is_cluster_scoped(intent):

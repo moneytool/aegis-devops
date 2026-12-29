@@ -7,6 +7,7 @@ import json
 import pytest
 from test_compile_kubernetes import _compile, _cov, _expr, _policy, _rule
 
+from aegis_core.compile.kubernetes import REGISTRY
 from aegis_core.interceptor import AegisInterceptor
 from aegis_core.ledger import DecisionLedger
 from aegis_core.parser import _KUBECTL_BUILTIN_KINDS, from_kubectl_multi
@@ -297,6 +298,13 @@ def _or_refused(rule, command):
         return "refused"  # the parser refuses the command (a category with a name)
 
 
+def _read_as_far_reaching(command):
+    """A resource called All is still read as the category (and refused with a name), and the
+    deletion of one called Namespace as that of a namespace: stricter than it need be."""
+    return "all.example.com" in command or ("delete" in command and any(
+        w in command for w in ("namespace.example.com", "ns.example.com")))
+
+
 @pytest.mark.parametrize("pattern", PATTERNS)
 @pytest.mark.parametrize("action", ["delete", "patch"])
 def test_a_command_with_no_namespace_is_never_allowed_where_one_in_it_is_not(pattern, action):
@@ -307,13 +315,13 @@ def test_a_command_with_no_namespace_is_never_allowed_where_one_in_it_is_not(pat
         for target in (f"{word} a", f"{word}/a", *([f"{word} --all"] * (action == "delete"))):
             command = f"{action} {target}" + (" -p {}" if action == "patch" else "")
             named, bare = (_or_refused(rule, command + ns) for ns in (" -n prod", ""))
-            # -n does not choose what the deletion of unnamed namespaces reaches
-            if not command.startswith("delete namespace") or "--all" not in command:
+            if not _read_as_far_reaching(command):
                 assert _or_refused(rule, command + " -n dev") in ("ALLOW", "refused"), command
             if core:
                 assert bare == "ALLOW", command  # it has no namespace: the rule is not about it
             elif named != "ALLOW":
-                assert bare in ("ESCALATE", "refused"), command
+                assert bare in ("ESCALATE", "refused") or word == "all.example.com", command
+                assert bare != "ALLOW", command
                 seen += 1
     assert seen
 
@@ -335,10 +343,270 @@ def test_the_group_of_a_command_is_kept_where_it_names_another_kind():
     pruned = groups("apply --prune -l a=b -f x --prune-allowlist=example.com/v1/Node "
                     "--prune-allowlist=core/v1/Node")
     assert pruned[1:] == [("node/*", "example.com"), ("node/*", None)]
-    # the group of the kind itself, and of a kind in no table, says nothing new
-    for command in ("delete deployments.apps a", "delete nodes.v1. a", "delete widget.x.io a",
+    (widget,) = from_kubectl_multi("kubectl delete widget.x.io a".split())
+    assert widget.named_as == ("widget.x.io",) and "named_as" not in widget.to_dict()
+    # the group of the built-in kind itself says nothing new, and other words have no group
+    for command in ("delete deployments.apps a", "delete nodes.v1. a", "run web.v2 --image=i",
                     "delete events.events.k8s.io a", "get --raw /api/v1/nodes/a"):
-        assert groups(command)[0][1] is None
+        assert {g for _, g in groups(command)} == {None}, command
+    (_, imp) = from_kubectl_multi("kubectl delete nodes.example.com a --as bob".split())
+    assert imp.resource_aliases() == ["user/bob"] and imp.named_as == ()
+
+
+# Rules that may be about a kind of the group example.com, whatever a command calls it, and
+# rules that are not. The client has no table of the names of custom kinds.
+COVERING = ["*", "node*", "*.example.com", "node*.example.com", "n*.example.com", "*.example.*",
+            "?*.example.com", "*.v1.example.com", "node.example.com", "Node.example.com",
+            "nodes.v1.example.com", "clusternode.example.com", "clusternode", "all.example.com",
+            "manifest.example.com", "namespace.example.com", "widget.example.com",
+            # another group: not told apart, since kubectl takes the start of one too
+            "clusternode.other.io", "*.other.io"]
+OTHER = ["pod", "pods.v1.", "deployments.apps", "deployment"]
+WORDS = ["node.example.com", "nodes.example.com", "no.example.com", "NODES.example.com",
+         "nodes.v1.example.com", "all.example.com", "manifests.example.com",
+         "manifest.example.com", "namespace.example.com", "ns.example.com",
+         "clusterroles.example.com", "svc.example.com", "widget.example.com", "wdg.example.com",
+         "nodes.exam", "wdg.example"]  # kubectl takes the start of a group too
+VERBS = {"delete": "", "patch": " -p {}", "edit": "", "scale": " --replicas=1",
+         "annotate": " k=v", "label": " k=v", "get": "", "describe": ""}
+
+
+@pytest.mark.parametrize("action", VERBS)
+def test_a_custom_kind_is_met_by_every_rule_that_may_be_about_it(action):
+    """By any name and by several in one command: blocked or asked, never allowed, unless it is
+    in another namespace. A rule on another built-in kind lets it through."""
+    for head in COVERING + OTHER:
+        for name in ("*", "a", "a*"):
+            rule = _rule("r", f"{head}/{name}", [action], scope={"namespace": "prod"})
+            for word in WORDS:
+                for target in (f"{word} a", f"{word}/a", f"node/a {word}/a", f"configmap/b "
+                               f"{word}/a pod/c"):
+                    # with a pod beside it, a rule on pods meets the pod
+                    command = f"{action} {target}{VERBS[action]}"
+                    said = [_or_refused(rule, command + ns)
+                            for ns in ("", " -n prod", " --all-namespaces")]
+                    if head in COVERING:
+                        assert "ALLOW" not in said, (rule.resource_pattern, command, said)
+                        assert _read_as_far_reaching(command) or (
+                            said[0] == "ESCALATE" and said[2] == "ESCALATE")
+                    elif _read_as_far_reaching(command):
+                        pass
+                    elif "pod/c" not in target:
+                        assert said == ["ALLOW"] * 3, (rule.resource_pattern, command, said)
+                    if (head in COVERING or "pod/c" not in target) and not (
+                            _read_as_far_reaching(command)):
+                        assert _verdict(rule, command + " -n dev") == "ALLOW", command
+            # another object of the kind (describe also takes the word as the start of a name)
+            if name == "a" and action != "describe":
+                assert _verdict(rule, f"{action} nodes.example.com b{VERBS[action]}") == "ALLOW"
+
+
+@pytest.mark.parametrize("head", COVERING)
+def test_files_raw_paths_and_prune_meet_the_same_rules(head):
+    for action, command in (
+            ("apply", "apply -f x.yaml"), ("replace", "replace -f x.yaml"),
+            ("replace", "replace --raw /apis/example.com/v1/nodes/a -f x.yaml"),
+            ("replace", "replace --raw /apis/example.com/v1/namespaces/prod/nodes/a -f x.yaml"),
+            ("delete", "delete --raw /apis/example.com/v1/nodes/a"),
+            ("delete", "delete --raw /apis/example.com/v1/namespaces/prod/alls/a"),
+            ("delete", "delete nodes.example.com --all"),
+            ("delete", "delete nodes.example.com -l a=b -n prod"),
+            ("delete", "apply --prune -l a=b -f x.yaml --prune-allowlist=example.com/v1/Node")):
+        rule = _rule("r", f"{head}/a", [action], scope={"namespace": "prod"})
+        assert _verdict(rule, command) != "ALLOW", (head, command)
+
+
+@pytest.mark.parametrize("pattern, command, verdict", [
+    ("node*.example.com/*", "delete nodes.example.com a -n prod", "BLOCK"),
+    ("*.example.com/*", "delete widget.example.com a -n prod", "BLOCK"),
+    ("clusternode.example.com/a", "delete nodes.example.com a -n prod", "ESCALATE"),
+    # known limits: read as the category, and as a namespace with all in it
+    ("pod/*", "delete all.example.com --all -n prod", "BLOCK"),
+    ("pod/*", "delete all --all -n prod", "BLOCK"),
+    ("*/*", "delete namespace.example.com prod -n dev", "BLOCK"),
+    ("*/*", "delete ns.example.com --all -n dev", "ESCALATE"),
+    ("pod/*", "patch namespace.example.com prod -n dev -p {}", "ALLOW"),
+    ("*/*", "delete namespace prod", "BLOCK"),
+    # the group of a built-in kind, which a command need not give
+    ("*.apps/*", "delete deploy a -n prod", "BLOCK"),
+    ("deploy*.apps/a", "delete deployment.apps a", "ESCALATE"),
+    ("*.apps/*", "delete pod a -n prod", "ALLOW"),
+    # kubectl takes the start of a group too
+    ("*.apps/*", "delete deploy.app a -n prod", "BLOCK"),
+    ("deployment/a", "delete deployments.app --all -n prod", "ESCALATE"),
+    ("deployment/a", "delete deploy.app -l app=x --all-namespaces", "ESCALATE"),
+    ("deployment/a", "delete pod,deployments.app --all -n prod", "ESCALATE"),
+    # the version is not compared
+    ("*.v1.apps/*", "delete deployments.v1.apps a -n prod", "BLOCK"),
+    ("*.v1beta2.apps/*", "delete deploy a -n prod", "BLOCK"),
+    ("*.v1./*", "delete po a -n prod", "BLOCK"),
+    ("*.v1./*", "delete deploy a -n prod", "ALLOW"),
+    ("*.v13./*", "delete pods.v1. a -n prod", "BLOCK"),
+    ("*.v13.apps/*", "delete deployments.v1.apps a -n prod", "BLOCK"),
+    ("*.v1beta13.apps/*", "delete deployments.v1.apps a -n prod", "BLOCK"),
+    ("*.v13.apps/*", "delete ingress a -n prod", "ALLOW"),
+    ("*.v13.networking/*", "delete ing a -n prod", "BLOCK"),
+    ("*.v13.example.com/*", "delete nodes.v2alpha1.example.com a -n prod", "BLOCK"),
+    # no version, so part of a group no built-in kind has
+    ("*.v1alpha.apps/*", "delete deploy a -n prod", "ALLOW"),
+    ("*.version1.apps/*", "delete deploy a -n prod", "ALLOW"),
+    ("deployments.v?.apps/a", "delete deploy --all -n prod", "ESCALATE"),
+    ("deployment/*", "delete deploy.app a -n prod", "BLOCK"),
+    ("application.argoproj.io/*", "delete apps.argo a -n prod", "ESCALATE"),
+    ("application.argoproj.io/*", "delete certificates.cert-manager.io a -n prod", "ESCALATE"),
+])
+def test_a_group_in_a_command_or_a_wildcard_rule(pattern, command, verdict):
+    assert _verdict(_rule("r", pattern, ["delete"], scope={"namespace": "prod"}),
+                    command) == verdict
+
+
+# Every way to write a rule about the Deployment `a`, and every way a command reaches it.
+ABOUT_IT = [f"{head}/{name}" for name in ("a", "*") for head in (
+    "deployment", "deploy", "Deployments", "deployment.apps", "deployments.v1.apps",
+    "deployments.app", "*", "d*", "*.apps", "*.v1.apps", "*.v?.apps", "*.*.apps", "deploy*.apps",
+    "deploy*.v1.apps", "deployments.*", "deployments.*.apps", "deploy.v1.*", "*.app*",
+    "[d]eployments.apps", "d*.v1beta1.a*",
+    # any version, whatever the command gives: it is not compared
+    "deployments.v100.apps", "*.v13.apps", "*.v100.apps", "*.v1beta13.apps", "*.v2alpha1.apps",
+    "*.v*.apps", "*.v1*.apps", "*.v[0-9][0-9].apps", "*.v?beta*.apps", "deploy*.v0.apps",
+    # the start of the group, and a version alone
+    "*.app", "*.v13.a", "*.v13", "deployments.v13")]
+REACHING_IT = ["deployment", "deploy", "DEPLOYMENTS", "deployments.apps", "deployment.v1.apps",
+               "deploy.v1beta1.apps", "deployments.app", "deploy.app", "deployments.v1.app",
+               "deployments.v13.apps", "deploy.v100.apps", "deployments.v1beta13.apps",
+               "deployments.v2alpha1.apps", "deployments.v1"]
+
+
+@pytest.mark.parametrize("action", [v for v in VERBS if v != "describe"])
+def test_every_way_to_reach_a_built_in_object_meets_every_rule_about_it(action):
+    """By name and as a collection, with the group cut short and with a version."""
+    for pattern in ABOUT_IT:
+        rule = _rule("r", pattern, [action], scope={"namespace": "prod"})
+        for word in REACHING_IT:
+            for target in (f"{word} a", f"pod/b {word}/a", f"{word} --all", f"{word} -l x=y",
+                           f"configmap,{word} --all"):
+                command = f"{action} {target}{VERBS[action]}"
+                for space in ("", " -n prod", " --all-namespaces"):
+                    assert _or_refused(rule, command + space) != "ALLOW", (pattern, command + space)
+                assert _or_refused(rule, command + " -n dev") in ("ALLOW", "refused"), (
+                    pattern, command)
+
+
+@pytest.mark.parametrize("pattern", ABOUT_IT)
+def test_the_policy_denies_what_the_client_does_for_every_such_rule(tmp_path, pattern):
+    r = _compile(tmp_path, _rule("r", pattern, ["delete"], scope={"namespace": "prod"}))
+    assert {"deployment", "*"} & {e["kind"] for e in _cov(r, "r")["enforced"]}
+    resources = {(x["apiGroups"][0], x["resources"][0])
+                 for x in _policy(r, "r")["spec"]["matchConstraints"]["resourceRules"]}
+    assert {("apps", "deployments"), ("*", "*")} & resources
+
+
+def test_the_reader_and_the_expression_agree_on_what_a_version_is():
+    """One drops the version of a kind with no wildcard, the other reads along a wildcard."""
+    import itertools
+
+    from aegis_core.readings import API_VERSION, _versions
+
+    pieces = ["v", "1", "0", "100", "alpha", "beta", "alph", "a", "."]
+    texts = {"".join(p) for n in range(6) for p in itertools.product(pieces, repeat=n)}
+    versions = [text for text in texts if API_VERSION.fullmatch(text)]
+    assert len(versions) > 100
+    for text in texts:
+        # also the versions it starts with: they end at an earlier position of the pattern
+        assert (text in _versions(text, "")) is (text in versions), text
+        assert all(API_VERSION.fullmatch(v) and text.startswith(v) for v in _versions(text, ""))
+
+
+@pytest.mark.parametrize("kind", ["deployment", "pod", "ingress", "event", "clusterrole"])
+@pytest.mark.parametrize("version", ["v1", "v13", "v100", "v1beta13", "v2alpha1"])
+def test_a_wildcard_rule_and_the_same_rule_without_one_agree(tmp_path, kind, version):
+    """`[d]eployments.v13.apps/*` is `deployments.v13.apps/*`, on the client and compiled."""
+    group, plural, *_ = REGISTRY[kind]
+    for word in (kind, plural):
+        plain, wild = (f"{w}.{version}.{group}/*" for w in (word, f"[{word[0]}]{word[1:]}"))
+        a, b = (_compile(tmp_path, _rule("r", p, ["delete"])) for p in (plain, wild))
+        assert _policy(a, "r")["spec"] == _policy(b, "r")["spec"]
+        for command in (f"delete {kind} a", f"delete {plural}.v1.{group} a",
+                        f"delete {plural}.v7beta3.{group} --all"):
+            assert _verdict(_rule("r", plain, ["delete"]), command) == "BLOCK"
+            assert _verdict(_rule("r", wild, ["delete"]), command) == "BLOCK"
+
+
+def test_client_and_compiler_agree_on_generated_wildcard_rules():
+    """For wildcards put anywhere in the full spelling of any built-in kind, version included."""
+    import random
+
+    from aegis_core.compile.kubernetes import _kinds_for
+    from aegis_core.readings import _builtin_groups as builtin_groups
+
+    rnd = random.Random(20261228)
+    versions = ["v1", "v13", "v100", "v1beta13", "v2alpha1", "v0"]
+    blocked = 0
+    for _ in range(1500):
+        kind = rnd.choice(sorted(REGISTRY))
+        group = rnd.choice(builtin_groups(kind))
+        spellings = (kind, *_KUBECTL_BUILTIN_KINDS[kind])
+        head = list(f"{rnd.choice(spellings)}.{rnd.choice(versions)}.{group}")
+        for _ in range(rnd.randint(1, 3)):
+            at = rnd.randrange(len(head))
+            head[at:at + rnd.randint(1, 5)] = [rnd.choice(["*", "?", "[a-z]"])]
+        head = "".join(head)
+        if "." not in head:
+            continue
+        compiled = {hit[0] for hit in _kinds_for(f"{head}/*")[0]}
+        for other in (kind, rnd.choice(sorted(REGISTRY))):
+            word = rnd.choice((other, *_KUBECTL_BUILTIN_KINDS[other]))
+            command = f"delete {word}.{rnd.choice(versions)}.{rnd.choice(builtin_groups(other))} a"
+            said = _verdict(_rule("r", f"{head}/*", ["delete"]), command)
+            assert (said == "BLOCK") is bool(compiled & {other, "*"}), (head, command, said)
+            if said == "BLOCK":
+                blocked += 1
+                assert _verdict(_rule("r", f"{head}/a", ["delete"]),
+                                command.removesuffix(" a") + " --all") != "ALLOW", (head, command)
+    assert blocked > 300
+
+
+def test_the_compiler_only_adds_kinds(tmp_path, monkeypatch):
+    """Without the two questions it asks about full names, it is the compiler of before."""
+    from aegis_core.compile import kubernetes as compiler
+
+    patterns = [*ABOUT_IT, *(f"{h}/*" for h in (
+        *COVERING, *OTHER, *WORDS, "*.v1.", "pods.v13", "nodes.v1", "events.events.k8s.io",
+        "clusterroles.rbac", "widget.v1", "manifest", "all", "n*", "x?.y"))]
+    rules = [_rule(p, p, ["delete", "patch"]) for p in dict.fromkeys(patterns)]
+
+    def resources():
+        r = _compile(tmp_path, *rules)
+        return {d["metadata"]["annotations"]["aegis.dev/rule"]: {
+            (x["apiGroups"][0], x["resources"][0], op)
+            for x in d["spec"]["matchConstraints"]["resourceRules"] for op in x["operations"]}
+            for d in r.policies if d["kind"] == "ValidatingAdmissionPolicy"}
+
+    now = resources()
+    monkeypatch.setattr(compiler, "covers_kind", lambda glob, kind: False)
+    monkeypatch.setattr(compiler, "may_be_builtin", lambda kind, group: False)
+    before = resources()
+    assert all(before[rule] <= now[rule] for rule in before)
+    assert len(now) > len(before)
+
+
+def test_a_wildcard_with_a_group_compiles_the_built_in_kinds_of_the_group(tmp_path):
+    cov = _cov(_compile(tmp_path, _rule("r", "*.apps/*", ["delete"])), "r")
+    assert {e["kind"] for e in cov["enforced"]} == {
+        "controllerrevision", "daemonset", "deployment", "replicaset", "statefulset"}
+    assert cov["status"] == "partial" and "client-side only" in cov["not_enforced"][0]
+    none = _cov(_compile(tmp_path, _rule("r", "*.example.com/*", ["delete"])), "r")
+    assert none["status"] == "not-enforced" and "(none)" in none["not_enforced"][0]
+
+
+def test_a_rate_limit_on_a_wildcard_group_does_not_count():
+    ledger = DecisionLedger()
+    ledger.record(from_kubectl_multi("kubectl delete nodes.example.com a".split())[0], "ALLOW", NOW)
+    since = NOW - dt.timedelta(hours=1)
+    # a known limit, as before: such a rate limit counts nothing, so it is never used up
+    assert ledger.count(since=since, resource_pattern="node*.example.com/*") == 0
+    assert ledger.count(since=since, resource_pattern="node/*") == 1
+    assert ledger.count(since=since, resource_pattern="*.other.io/*") == 0
 
 
 def test_the_context_fills_the_namespace_of_a_kind_named_like_a_cluster_scoped_one(tmp_path):

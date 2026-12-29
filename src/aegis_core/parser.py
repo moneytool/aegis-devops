@@ -1826,7 +1826,9 @@ def from_kubectl_multi(argv: list[str]) -> list[InfrastructureIntent]:
             _mark_unresolved(intent.params, "data.*")
     if kubectl_program_reasons(argv, intents):
         escalate_program(intents)
-    return intents
+    from aegis_core.readings import attach_names  # local: it imports the parser
+
+    return attach_names(argv, intents)
 
 
 # kubectl config set-credentials flags that store a credential program (kubectl 1.36

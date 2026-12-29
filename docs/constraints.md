@@ -78,7 +78,12 @@ the client; the server-side policy keeps the group.) The short name of a custom 
 table: write that kind's singular name. A command that gives the name of a built-in kind with
 another API group (`kubectl delete nodes.example.com a`) has the group in `metadata.api_group`, and
 whether that kind has a namespace is not known: without `-n`, a rule scoped to a namespace
-escalates with `namespace-unresolved: <id>`, where one about the core Node does not apply. Some verbs name their target implicitly:
+escalates with `namespace-unresolved: <id>`, where one about the core Node does not apply. It may be a
+custom kind of another name, so a rule on any custom kind that covers the object by name escalates
+too (`target-unresolved: <id>`). In a rule, a wildcard may stand for the kind, the version and the group
+(`*.example.com/*`, `*.v1.apps/*`). A version (`v1`, `v13`, `v2beta1`) is not compared, so
+`*.v13.apps/*` covers `deployments.v1.apps`. A wildcard without a dot (`d*`) is about the singular
+kind. Some verbs name their target implicitly:
 
 - `exec`, `logs`, `attach` and `port-forward` act on a **pod** by default: `kubectl exec api-0`
   is `pod/api-0`. Given another kind, they run on a pod kubectl finds behind it, so `kubectl exec

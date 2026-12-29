@@ -375,3 +375,36 @@ def test_a_trusted_controller_is_no_gitops_finding(monkeypatch, tmp_path):
 def test_an_older_inventory_is_not_reported_as_checked(tmp_path):
     r = audit(INVENTORY, _model(tmp_path))
     assert r.gitops["checked"] is False and "Not found" in r.gitops["limits"]
+
+
+@pytest.mark.parametrize("crd", ["applications.argoproj.io",
+                                 "kustomizations.kustomize.toolkit.fluxcd.io"])
+@pytest.mark.parametrize("verb, code", [
+    ("create", 1), ("update", 1), ("patch", 1), ("delete", 1), ("get", 0)])
+def test_the_exit_code_when_a_gitops_right_is_the_only_problem(
+        tmp_path, monkeypatch, capsys, crd, verb, code):
+    key = load_key("file:data/example-signing.key")
+    monkeypatch.setenv("AEGIS_SIGNING_KEY", key.hex())
+    d = tmp_path / "policy"
+    shutil.copytree("data", d, ignore=shutil.ignore_patterns("corpus", "sources-forged"))
+    (d / "agents.yaml").write_text(yaml.safe_dump({
+        "version": 1, "principal": "admin",
+        "break_glass": [{"platform": "kubernetes", "kind": "group", "id": "oncall"}]}))
+    sign_file(d / "agents.yaml", key)
+    resource, _, group = crd.partition(".")
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps({
+        "serviceaccounts": [{"namespace": "agents", "name": "coder"}],
+        "pod_serviceaccounts": {}, "access": {},
+        "bindings": [
+            _binding("oncall", "cluster-admin", ("Group", "oncall")),
+            {**_binding("w", "w", ("ServiceAccount", "coder", "agents"), kind="rolebindings",
+                        namespace="delivery"), "role_kind": "Role"}],
+        "gitops_kinds": [crd],
+        "gitops_roles": [{"kind": "Role", "namespace": "delivery", "name": "w", "rules": [
+            {"apiGroups": [group], "resources": [resource], "verbs": [verb]}]}]}))
+    argv = ["audit-identity", "kubernetes", "--config-dir", str(d), "--inventory", str(inventory)]
+    assert main(argv) == code
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["missing"] == []
+    assert [f["kind"] for f in doc["findings"]] == [ak.GITOPS_CHECK] * code

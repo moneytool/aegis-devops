@@ -43,6 +43,7 @@ from aegis_core.parser import (
     kubernetes_pattern,
     split_kubernetes_pattern,
 )
+from aegis_core.readings import covers_kind, is_about_full_names, may_be_builtin
 from aegis_core.store import ANY_ACTION, Constraint, VerifiedSnapshot, scope_value_matches
 
 API_VERSION = "admissionregistration.k8s.io/v1"
@@ -727,7 +728,8 @@ def _kinds_for(pattern: str) -> tuple[list[tuple[str, str, bool, frozenset[str],
         return [("*", "*", "*", True, frozenset())], None, None, name
     if set("*?[") & set(kind_glob):
         hits = [(k, g, r, ns, f) for k, (g, r, ns, f) in sorted(REGISTRY.items())
-                if fnmatch.fnmatchcase(k, kind_glob)]
+                if fnmatch.fnmatchcase(k, kind_glob)
+                or (is_about_full_names(pattern) and covers_kind(kind_glob, k))]
         return hits, None, (
             f"kind pattern {kind_glob!r} is compiled for the known kinds it matches "
             f"({', '.join(h[0] for h in hits) or 'none'}); others are client-side only"), name
@@ -746,7 +748,11 @@ def _kinds_for(pattern: str) -> tuple[list[tuple[str, str, bool, frozenset[str],
             f"{label}: the client hook does not keep the API group of a command, so it applies "
             f"this rule to every kind it reads as {kind_glob!r}")
     plurals = plural_names(word)
-    return [(label, given, plural, True, frozenset()) for plural in plurals], over, (
+    kinds = [(label, given, plural, True, frozenset()) for plural in plurals]
+    if given != "*" and may_be_builtin(kind_glob, given):
+        # also the built-in kind, which kubectl takes `deployments.app` for: only ever added
+        kinds.append((kind_glob, *REGISTRY[kind_glob]))
+    return kinds, over, (
         f"{label}: compiled as resource {' and '.join(map(repr, plurals))} {where}, which nothing "
         "here checks against a cluster. If its CustomResourceDefinition has another plural, if "
         "the rule gives a short name, or if the kind is cluster-scoped and the rule names a "
