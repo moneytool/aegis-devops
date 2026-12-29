@@ -72,21 +72,18 @@ A kubectl target is normalised to `<singular kind>/<name>` before matching, so w
 `resource_pattern` in that form: `pod/api-0`, `node/*`, `storageclass/fast`,
 `clusterrolebinding/*`. Plural and short kind names (`pods`, `po`, `sc`, `storageclasses`,
 `crd`, `netpol`, …) are all mapped to the singular, in the command and in the rule: a rule on
-`pvc/*`, `PersistentVolumeClaim/*` or `deployments.apps/*` is one on the kind. (On the
-client `service.serving.knative.dev/*` also meets `service/web`; the server-side policy keeps the
-group.) The short name of a custom kind is in no
-table: write that kind's singular name. A command that gives an API group
-which is not that of a built-in kind of the name (`kubectl delete nodes.example.com a`) has the
-group in `metadata.api_group`. It may name a custom resource, whose other names and scope Aegis does
-not know, and since kubectl takes the start of a group (`deployments.app`) it may also be the
-built-in kind. So rules on the built-in kind of that name apply, a rule on any custom kind or with a
-wildcard in the kind that may cover the object by name escalates (`target-unresolved: <id>`), and,
-when the command has no `-n`, so does one scoped to a namespace (`namespace-unresolved: <id>`).
-A resource called All (`all.example.com`), and the deletion of one called Namespace, always
-escalate (`unknown-target`). A
-wildcard may stand for the kind, the version and the group (`*.example.com/*`, `*.v1.apps/*`). A
-version (`v1`, `v13`, `v2beta1`) is not compared, in a rule or in a command, so `*.v13.apps/*` covers
-`deployments.v1.apps`; any other word there is part of the group. A wildcard without a dot (`d*`) is about the singular kind. Some verbs name their target implicitly:
+`pvc/*`, `PersistentVolumeClaim/*` or `deployments.apps/*` is one on the kind. (The API group is
+dropped, as it is from a command, so `service.serving.knative.dev/*` also meets `service/web` on
+the client; the server-side policy keeps the group.) The short name of a custom kind is in no
+table: write that kind's singular name. A command that gives the name of a built-in kind with
+another API group (`kubectl delete nodes.example.com a`) has the group in `metadata.api_group`, and
+whether that kind has a namespace is not known: without `-n`, a rule scoped to a namespace
+escalates with `namespace-unresolved: <id>`, where one about the core Node does not apply. It may be a
+custom kind of another name, so a rule on any custom kind that covers the object by name escalates
+too (`target-unresolved: <id>`). In a rule, a wildcard may stand for the kind, the version and the group
+(`*.example.com/*`, `*.v1.apps/*`). A version (`v1`, `v13`, `v2beta1`) is not compared, so
+`*.v13.apps/*` covers `deployments.v1.apps`. A wildcard without a dot (`d*`) is about the singular
+kind. Some verbs name their target implicitly:
 
 - `exec`, `logs`, `attach` and `port-forward` act on a **pod** by default: `kubectl exec api-0`
   is `pod/api-0`. Given another kind, they run on a pod kubectl finds behind it, so `kubectl exec

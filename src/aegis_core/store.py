@@ -95,12 +95,9 @@ import hashlib
 import json
 import logging
 import re
-import string
 from collections import Counter, OrderedDict
-from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -111,7 +108,6 @@ from aegis_core.gitsource import GIT_PREFIX, SourceNotChecked, SourceRejected
 from aegis_core.gitsource import REASON_MESSAGES as GIT_REASON_MESSAGES
 from aegis_core.intent import InfrastructureIntent, canonical_key
 from aegis_core.parser import (
-    _KUBECTL_BUILTIN_KINDS,
     _KUBECTL_BUILTIN_NAMES,
     is_manifest_pattern,
     kubernetes_pattern,
@@ -751,122 +747,9 @@ def resource_matches(pattern: str, intent: InfrastructureIntent) -> bool:
         # Azure resource names and GitHub owner/repo are compared without case
         return any(fnmatch.fnmatchcase(alias.casefold(), pattern.casefold())
                    for alias in intent.resource_aliases())
-    aliases, patterns = intent.resource_aliases(), {pattern}
-    if intent.provider == "kubernetes":
-        patterns = kubernetes_patterns(pattern, intent.params)
-        if _has_wildcard_group(pattern) and any(
-                full_kind_matches(p, intent.resource, *_group_and_words(intent))
-                for p in patterns):
-            return True
-    return any(fnmatch.fnmatch(alias, p) for alias in aliases for p in patterns)
-
-
-def _has_wildcard_group(pattern: str) -> bool:
-    """Whether the kind of a kubernetes pattern has both a wildcard and a dot, so that it is
-    about kinds with their API group or version (``*.apps/*``, ``*.v1.apps/*``)."""
-    head = pattern.partition("/")[0]
-    return "." in head and bool(_GLOB_CHARS & set(head))
-
-
-# The language of parser.API_VERSION as a table, to read a version of any length along a
-# pattern: state -> {character class: next state}; "0" stands for a digit.
-_VERSION_STEPS: dict[int, dict[str, int]] = {
-    0: {"v": 1}, 1: {"0": 2}, 2: {"0": 2, "a": 3, "b": 7},
-    3: {"l": 4}, 4: {"p": 5}, 5: {"h": 6}, 6: {"a": 10},
-    7: {"e": 8}, 8: {"t": 9}, 9: {"a": 10}, 10: {"0": 11}, 11: {"0": 11}}
-_VERSION_ENDS = frozenset({2, 11})
-
-
-class _GlobReader:
-    """Reads text along an ``fnmatch`` pattern. A set of positions stands for all the ways the
-    text read so far can match, so a piece of text that is not known, such as a version, is
-    read as every text it may be."""
-
-    def __init__(self, pattern: str) -> None:
-        self.tokens = _pattern_tokens(pattern)
-        self.start = self._skip({0})
-
-    def _skip(self, states: set[int]) -> frozenset[int]:
-        """With the positions behind each ``*``, which can match nothing."""
-        out = set(states)
-        for state in states:
-            while state < len(self.tokens) and self.tokens[state] == "*":
-                state += 1
-                out.add(state)
-        return frozenset(out)
-
-    def read(self, states: Iterable[int], text: str) -> frozenset[int]:
-        out = frozenset(states)
-        for char in text:
-            met = {s for s in out if s < len(self.tokens)
-                   and fnmatch.fnmatchcase(char, self.tokens[s])}
-            out = self._skip({s if self.tokens[s] == "*" else s + 1 for s in met})
-        return out
-
-    def read_version(self, states: Iterable[int]) -> frozenset[int]:
-        """The positions after any one version."""
-        seen = {(s, 0) for s in states}
-        todo = list(seen)
-        while todo:
-            state, step = todo.pop()
-            for char, after in _VERSION_STEPS[step].items():
-                for one in string.digits if char == "0" else char:
-                    new = {(s, after) for s in self.read({state}, one)} - seen
-                    seen |= new
-                    todo += new
-        return frozenset(s for s, step in seen if step in _VERSION_ENDS)
-
-    def read_kind(self, word: str, group: str) -> frozenset[int]:
-        """The positions after ``word`` with its API group, and with or without a version:
-        ``deployments.apps``, ``deployments.v1.apps``, ``pods.v1.`` (the core group is ``""``).
-        kubectl takes the start of a group for it, and a version may stand alone."""
-        bare = self.read(self.start, f"{word}.")
-        versioned = self.read_version(bare)
-        dotted = self.read(versioned, ".")
-        out = set(versioned) | (set() if group else dotted)
-        for states in (bare, dotted):
-            for char in group:
-                states = self.read(states, char)
-                out |= states
-        return frozenset(out)
-
-    def done(self, states: Iterable[int]) -> bool:
-        return len(self.tokens) in states
-
-
-def _readings(kind: str, group: str | None, words: tuple[str, ...]) -> list[tuple[str, str]]:
-    """``(word, API group)`` for each way to name a kind in full. ``group`` is the one a command
-    gave for a custom kind, called ``words`` there. kubectl also takes the start of a group, so
-    ``deployments.app`` may be the built-in kind as well and is read as that too."""
-    from aegis_core.compile.kubernetes import builtin_groups  # local: it imports this module
-
-    known = [(word, g) for g in builtin_groups(kind) if group is None or g.startswith(group)
-             for word in (kind, *_KUBECTL_BUILTIN_KINDS[kind])]
-    return known + [(word, group) for word in dict.fromkeys((kind, *words)) if group]
-
-
-@lru_cache(maxsize=8192)
-def full_kind_matches(pattern: str, resource: str, group: str | None = None,
-                      words: tuple[str, ...] = (), *, prefix: bool = False) -> bool:
-    """Whether a pattern whose kind has a wildcard and a dot matches ``resource`` (``kind/name``,
-    or a ``kind`` for the first part of a pattern) with the kind in some full spelling and any
-    version. With ``prefix``, whether it may match an object whose name starts as given. The
-    client and the compiler both ask this, so they cannot differ on such a rule."""
-    kind, slash, name = resource.partition("/")
-    reader = _GlobReader(pattern)
-    for word, api_group in _readings(kind, group, words):
-        states = reader.read(reader.read_kind(word, api_group), f"{slash}{name}")
-        if states if prefix else reader.done(states):
-            return True
-    return False
-
-
-def _group_and_words(intent: InfrastructureIntent) -> tuple[str | None, tuple[str, ...]]:
-    """The API group a command gave for a custom kind and what it called the kind."""
-    group = intent.metadata.get("api_group")
-    if not group:
-        return None, ()
-    return group, tuple(a.partition(".")[0] for a in intent.resource_aliases()[1:])
+    patterns = (kubernetes_patterns(pattern, intent.params) if intent.provider == "kubernetes"
+                else {pattern})
+    return any(fnmatch.fnmatch(alias, p) for alias in intent.resource_aliases() for p in patterns)
 
 
 def _pattern_may_start_with(pattern: str, prefix: str) -> bool:
@@ -1010,18 +893,11 @@ def _may_be_unresolved_target(pattern: str, intent: InfrastructureIntent) -> boo
     patterns = [pattern]
     if intent.provider == "kubernetes":
         patterns = [kubernetes_pattern(pattern)]
-        if _names_another_group(pattern) or _GLOB_CHARS & set(pattern.partition("/")[0]):
+        if _names_another_group(pattern):
             # `service.serving.knative.dev` is a custom kind, which a command may give by a
             # short name; without its group it would count as the core Service, which may not
-            # (and `manifest.example.com` as a file). A kind with a wildcard also counts as
-            # written, not only in lower case
+            # (and `manifest.example.com` as a file)
             patterns.append(pattern)
-        if (isinstance(target, dict) and target.get("name") is None
-                and _has_wildcard_group(pattern) and any(
-                    full_kind_matches(p, f"{kind}/{target.get('name_prefix', '')}",
-                                      *_group_and_words(intent), prefix=True)
-                    for p in patterns for kind in target.get("kinds", ()))):
-            return True
     return ((isinstance(target, dict) and any(_may_be_runtime_target(p, target)
                                               for p in patterns))
             or _may_be_possible_resource(pattern, intent))
@@ -1124,7 +1000,7 @@ def _names_another_group(pattern: str) -> bool:
 
 def is_cluster_scoped(intent: InfrastructureIntent) -> bool:
     """Whether what a kubernetes command names is known to have no namespace: a built-in
-    cluster-scoped kind, and not a custom one the command gives with its API group
+    cluster-scoped kind, and not one the command gives another API group
     (``nodes.example.com``, ``metadata["api_group"]``), whose scope no table here has."""
     return _kind_is_cluster_scoped(intent.resource) and "api_group" not in intent.metadata
 

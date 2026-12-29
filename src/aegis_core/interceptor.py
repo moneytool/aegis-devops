@@ -97,6 +97,7 @@ from datetime import UTC, datetime
 
 from aegis_core.intent import InfrastructureIntent
 from aegis_core.ledger import DecisionLedger, parse_window
+from aegis_core.readings import readings
 from aegis_core.store import Constraint, ConstraintStore
 
 # Effects that a quarantined/discarded constraint would have carried, had it
@@ -115,6 +116,11 @@ class Decision:
     dry_run: bool = False
     would_be: str | None = None
     notes: list[str] = field(default_factory=list)
+
+
+def _strictness(decision: Decision) -> int:
+    """BLOCK over ESCALATE over ALLOW; for a dry run, of what the real one would get."""
+    return ("ALLOW", "ESCALATE", "BLOCK").index(decision.would_be or decision.verdict)
 
 
 class AegisInterceptor:
@@ -181,7 +187,40 @@ class AegisInterceptor:
         return reported_id(c) if reported_id is not None else c.id
 
     def intercept(self, intent: InfrastructureIntent, now: datetime | None = None) -> Decision:
-        """Evaluates an intent and returns a Decision.
+        """Evaluates an intent and returns a Decision: the strictest of the verdict on the
+        intent itself (:meth:`_decide`) and on each other reading of it
+        (:func:`aegis_core.readings.readings`). So a reading can only add a concern.
+
+        ``now`` is as in :meth:`_decide`. Only the intent itself is recorded in the ledger, and
+        only when the final verdict is ALLOW."""
+        now = now or datetime.now(UTC)
+        added = self._decide_readings(intent, now)
+        if added is None or not _strictness(added):
+            return self._decide(intent, now)
+        main = self._unrecorded()._decide(intent, now)
+        strictest = added if _strictness(added) > _strictness(main) else main
+        if _strictness(added) == _strictness(main):  # both reasons hold
+            main.notes += [note for note in added.notes if note not in main.notes]
+        strictest.latency_ms = main.latency_ms + added.latency_ms
+        return strictest
+
+    def _decide_readings(self, intent: InfrastructureIntent, now: datetime) -> Decision | None:
+        """The strictest decision on the other readings of ``intent``; None when it has none
+        that a rule covers."""
+        candidates = getattr(self.store, "_candidates", None)
+        others = readings(intent, candidates(intent)) if candidates is not None else []
+        decide = self._unrecorded()._decide if others else None
+        decisions = [d for other in others if (d := decide(other, now)).covered]
+        return max(decisions, key=_strictness, default=None)
+
+    def _unrecorded(self) -> "AegisInterceptor":
+        """This interceptor without the recording of what it allows."""
+        return _Unrecorded(self.store, self.ledger, fail_closed=self.fail_closed,
+                           on_untrusted_match=self.on_untrusted_match,
+                           escalate_scripts=self.escalate_scripts)
+
+    def _decide(self, intent: InfrastructureIntent, now: datetime | None = None) -> Decision:
+        """Evaluates an intent as it is and returns a Decision.
 
         ``now`` is the evaluation time used for time-windowed constraints;
         it defaults to the current UTC time but should be passed explicitly
@@ -423,3 +462,8 @@ class AegisInterceptor:
             return
         with self._ledger_txn():
             self.ledger.record(intent, decision.verdict, now)
+
+
+class _Unrecorded(AegisInterceptor):
+    def _record(self, intent: InfrastructureIntent, decision: Decision, now: datetime) -> None:
+        """Nothing: this decision is only compared with another."""

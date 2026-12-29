@@ -301,10 +301,7 @@ _RESOURCE_ALIASES = {
 # Every spelling of a built-in kind.
 _KUBECTL_BUILTIN_NAMES = frozenset(_KUBECTL_BUILTIN_KINDS) | frozenset(_RESOURCE_ALIASES)
 
-# The version in NAME.VERSION.GROUP, as Kubernetes names versions. It is dropped, never compared:
-# here where the kind has no wildcard, and by store.full_kind_matches where it has one.
-API_VERSION = re.compile(r"v[0-9]+(?:(?:alpha|beta)[0-9]+)?")
-_LEADING_VERSION = re.compile(rf"{API_VERSION.pattern}(?:\.|\Z)")
+_API_VERSION = re.compile(r"v\d+(?:(?:alpha|beta)\d+)?(?:\.|$)")
 
 
 @lru_cache(maxsize=4096)
@@ -313,22 +310,21 @@ def split_kubernetes_pattern(pattern: str) -> tuple[str, str, str | None, str]:
     be written in any way kubectl takes it: singular, plural, short name, any case, with its
     API group (``deployments.apps``, ``deployments.v1.apps``). ``kind`` is the normal form an
     intent has, ``word`` the lower-cased word as written, ``group`` None when none is given,
-    and ``rest`` is from the slash on. A kind with a wildcard is lower-cased only, and
-    ``manifest`` stays as it is."""
+    and ``rest`` is from the slash on. A kind with a wildcard, and ``manifest``, stay as they
+    are."""
     head, slash, name = pattern.partition("/")
     rest = slash + name
     if set("*?[") & set(head) or head == "manifest":
-        return head.lower(), head.lower(), None, rest
+        return head, head, None, rest
     word, dot, group = head.lower().partition(".")
     if dot:
-        group = _LEADING_VERSION.sub("", group, count=1) if _LEADING_VERSION.match(group) else group
+        group = _API_VERSION.sub("", group, count=1) if _API_VERSION.match(group) else group
     return _RESOURCE_ALIASES.get(word, word), word, group if dot else None, rest
 
 
 def kubernetes_pattern(pattern: str) -> str:
     """A kubernetes rule's ``resource_pattern`` with its kind as intents have it: ``pvc/*`` is
-    ``persistentvolumeclaim/*``. The API group is dropped, as it is from an intent's
-    ``resource``."""
+    ``persistentvolumeclaim/*``. The API group is dropped, as it is from a command."""
     kind, _word, _group, rest = split_kubernetes_pattern(pattern)
     return kind + rest
 
@@ -1384,15 +1380,11 @@ def _split_leading_globals(
 
 
 class _Resource(str):
-    """A ``kind/name`` a command names. ``group`` is the API group it gave when that is not the
-    group of a built-in kind of the name (``nodes.example.com``), else None. Such a word is
-    read as a custom resource no table here knows: its scope is unknown and it is no category
-    and no Namespace. kubectl also takes the start of a group (``deployments.app``), so it may
-    still be the built-in kind, and rules on that kind apply too. ``spellings`` is it in full,
-    as a rule may write it. Both go to the intent's metadata (:func:`_make_intents`)."""
+    """A ``kind/name`` a command names, with the API group it gave when that makes it another
+    kind than the built-in one of the name (``nodes.example.com``), else None. The group goes
+    to ``metadata["api_group"]`` (:func:`_make_intents`)."""
 
     group: str | None = None
-    spellings: tuple[str, ...] = ()
 
 
 def _resource(token: str, resource: str) -> _Resource:
@@ -1400,16 +1392,10 @@ def _resource(token: str, resource: str) -> _Resource:
     from aegis_core.compile.kubernetes import builtin_group  # local: avoids a cycle
 
     out = _Resource(resource)
-    kind, word, group, _rest = split_kubernetes_pattern(token.partition("/")[0])
-    if group and not builtin_group(kind, group):
-        name = resource.partition("/")[2]
+    kind, _word, group, _rest = split_kubernetes_pattern(token.partition("/")[0])
+    if group is not None and kind in _KUBECTL_BUILTIN_KINDS and not builtin_group(kind, group):
         out.group = group
-        out.spellings = tuple(f"{w}.{group}/{name}" for w in dict.fromkeys((word, kind)))
     return out
-
-
-def _group_of(resource: str) -> str | None:
-    return getattr(resource, "group", None)
 
 
 def _split_resource_token(token: str) -> tuple[str, str | None]:
@@ -1468,8 +1454,8 @@ def _expand_categories(resources: list[str]) -> list[str]:
     out: dict[tuple[str, str | None], str] = {}  # the same kind of two groups is two targets
     for resource in resources:
         kind, _, name = resource.partition("/")
-        out[resource, _group_of(resource)] = resource
-        if kind in _KUBECTL_CATEGORIES and not _group_of(resource):
+        out[resource, getattr(resource, "group", None)] = resource
+        if kind in _KUBECTL_CATEGORIES:
             if name != "*":
                 raise ValueError(f"the category {kind!r} cannot be combined with a name: "
                                  f"{resource!r}")
@@ -1686,39 +1672,23 @@ def _parse_flags(
     return metadata, params, positional, manifests, command
 
 
-# The verbs whose words are TYPE NAME or TYPE/NAME: only there is a dot in the first an API
-# group (`kubectl run web.v2` names a pod, `explain pod.spec` a field). create and replace
-# are for a --raw path, apply for edit-last-applied TYPE/NAME.
-_KUBECTL_TYPE_VERBS = _KUBECTL_CUSTOM_KIND_VERBS | {
-    "apply", "create", "expose", "replace", "rollout", "set", "taint"}
-
-
 def _make_intents(
     resources: list[str],
     action: str,
     params: dict[str, Any],
     metadata: dict[str, Any],
 ) -> list[InfrastructureIntent]:
-    typed = action.partition("-")[0] in _KUBECTL_TYPE_VERBS
-    intents = [
+    return [
         InfrastructureIntent(
             resource=str(r),
             action=action,
             provider="kubernetes",
             params=dict(params),
-            metadata={**metadata, **({"api_group": r.group, "resource_aliases": list(r.spellings)}
-                                     if typed and _group_of(r) else {})},
+            metadata={**metadata, **({"api_group": group} if (
+                group := getattr(r, "group", None)) else {})},
         )
         for r in resources
     ]
-    for intent, resource in zip(intents, resources, strict=True):
-        kind = intent.resource.partition("/")[0]
-        if _group_of(resource) and action not in ("run", "debug") and (
-                kind in _KUBECTL_CATEGORIES or (kind == "namespace" and action == "delete")):
-            # a resource called All or Namespace: neither the category nor what holds other
-            # objects, but the word is too close to one that reaches far to let it pass
-            intent.params["unknown_target"] = True
-    return intents
 
 
 def _mark_open_targets(
@@ -1728,18 +1698,16 @@ def _mark_open_targets(
     kubectl runs. A category's kinds need no mark of their own: its intent has
     them all. With ``custom_kinds``, a kind outside the built-in table is marked
     too, also with a name: which kind it spells is only known when kubectl runs."""
-    covered = {k for intent in intents
-               if intent.resource.endswith("/*") and "api_group" not in intent.metadata
+    covered = {k for intent in intents if intent.resource.endswith("/*")
                for k in _KUBECTL_CATEGORIES.get(intent.resource[:-2], ())}
     for intent in intents:
         kind, _, name = intent.resource.partition("/")
-        grouped = "api_group" in intent.metadata  # a custom resource, whatever its name
-        unknown_kind = grouped or (custom_kinds and kind not in _KUBECTL_BUILTIN_NAMES)
-        if kind in _KUBECTL_CATEGORIES and name == "*" and not grouped:
+        unknown_kind = custom_kinds and kind not in _KUBECTL_BUILTIN_NAMES
+        if kind in _KUBECTL_CATEGORIES and name == "*":
             intent.params["resolved_at_runtime"] = {
                 "from": kind, "kinds": list(_KUBECTL_CATEGORIES[kind]), "custom_kinds": True,
             }
-        elif name == "*" and (grouped or kind not in covered):
+        elif name == "*" and kind not in covered:
             intent.params["resolved_at_runtime"] = {"from": intent.resource, "kinds": [kind]}
             if unknown_kind:
                 intent.params["resolved_at_runtime"]["custom_kinds"] = True
@@ -1858,7 +1826,9 @@ def from_kubectl_multi(argv: list[str]) -> list[InfrastructureIntent]:
             _mark_unresolved(intent.params, "data.*")
     if kubectl_program_reasons(argv, intents):
         escalate_program(intents)
-    return intents
+    from aegis_core.readings import attach_names  # local: it imports the parser
+
+    return attach_names(argv, intents)
 
 
 # kubectl config set-credentials flags that store a credential program (kubectl 1.36
@@ -1966,9 +1936,7 @@ def _kube_impersonation_intents(
             seen.add(target)
             extra.append(InfrastructureIntent(
                 resource=target, action="impersonate", provider="kubernetes",
-                params={"impersonate": imp}, metadata={
-                    k: v for k, v in intent.metadata.items()
-                    if k not in ("api_group", "resource_aliases")},  # of the command's target
+                params={"impersonate": imp}, metadata=dict(intent.metadata),
             ))
     return extra
 
@@ -2415,7 +2383,7 @@ def _kubectl_prune_intents(argv: list[str], params: dict[str, Any],
         word = rest.rpartition("/")[2] or group
         qualified = f"{word}.{group}" if rest and group != "core" else word
         kinds.append(_resource(qualified, f"{_split_resource_token(word)[0]}/*"))
-    kinds = list({(k, _group_of(k)): k for k in kinds}.values()) or [
+    kinds = list({(k, getattr(k, "group", None)): k for k in kinds}.values()) or [
         f"{k}/*" for k in _KUBECTL_PRUNE_DEFAULT_KINDS]
     pruned = {k: v for k, v in params.items()
               if k not in ("file", "manifest_not_inspected", "prune")}
@@ -2428,7 +2396,7 @@ def _kubectl_prune_intents(argv: list[str], params: dict[str, Any],
         if not is_cluster_scoped(intent):
             _mark_unresolved(intent.params, "namespace")  # not the kubeconfig context's
     return _mark_open_targets(intents) + _namespace_cascade_intents(
-        kinds, pruned, where)
+        [intent.resource for intent in intents], pruned, where)
 
 
 def _namespace_cascade_intents(
@@ -2440,7 +2408,7 @@ def _namespace_cascade_intents(
     cascades = []
     for resource in resources:
         kind, _, name = resource.partition("/")
-        if kind != "namespace" or not name or _group_of(resource):
+        if kind != "namespace" or not name:
             continue
         if name == "*":
             cascades.append(_open_namespace_cascade(resource, params, metadata))
@@ -2546,8 +2514,7 @@ def _kubectl_raw_target(
     name = rest[1] if len(rest) == 2 else None
     qualified = f"{plural}.{group}" if group else plural
     kind, _ = _split_resource_token(f"{qualified}/x")
-    target = _resource(qualified, f"{kind}/{name if name is not None else '*'}")
-    if kind in _KUBECTL_CATEGORIES and not target.group:
+    if kind in _KUBECTL_CATEGORIES:
         # a category is kubectl's, not the API server's: no such resource to request
         raise ValueError(f"kubectl --raw {raw!r} names a category, not a resource: {argv!r}")
     if namespace is not None:
@@ -2556,6 +2523,7 @@ def _kubectl_raw_target(
         kept["file"] = manifests[0]
         if verb in ("create", "replace"):
             kept["manifest_not_inspected"] = True  # the object sent is in the body
+    target = _resource(qualified, f"{kind}/{name if name is not None else '*'}")
     if name is not None:
         return [target], kept, meta
     from aegis_core.store import _kind_is_cluster_scoped  # local: avoids a cycle

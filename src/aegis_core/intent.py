@@ -28,6 +28,9 @@ class InfrastructureIntent:
     provider: str
     params: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
+    # What a kubectl command called the kind when it gave another API group than that of the
+    # built-in kind of the name (``nodes.example.com``). Read by readings.py only.
+    named_as: tuple[str, ...] = field(default=(), compare=False, repr=False)
 
     def resource_aliases(self) -> list[str]:
         """The identifiers a matcher should try, in order, against a

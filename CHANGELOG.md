@@ -57,29 +57,33 @@ behaviour.
   `delete` on `*/*` scoped to `namespace: prod`, `kubectl delete nodes.example.com a -n prod` was
   blocked and the same command without `-n` was allowed, although kubectl then uses the namespace of
   the kubeconfig context, which may be `prod`. **It now escalates** with `namespace-unresolved: <id>`,
-  and so do `--raw` paths and `--prune-allowlist`. Commands on the core kinds (`kubectl delete node
-  a`) keep their verdict.
-- More kubectl commands on custom resources ask. When a command gives an API group that is not the one of
-  a built-in kind of that name (`nodes.example.com`), the group is in `metadata.api_group` and the
-  full spelling in `metadata.resource_aliases`. **A rule on a custom kind, or with a wildcard in the
-  kind, that may cover the object by name now escalates** (`target-unresolved: <id>`), also when it
-  gives another group: no table has the names of custom kinds, and kubectl takes the start of a
-  group. Rules on the built-in kind of the name still apply, as `deployments.app` is `deployments.apps`
-  to kubectl.
-- A rule with a wildcard and an API group or version in its kind (`*.apps/*`, `*.v1.apps/*`,
-  `deployments.*/*`) matched nothing. It now applies on the client, and compiles for the built-in
-  kinds it covers. A version (`v1`, `v13`, `v2beta1`) is not compared, in a rule or in a command: the
-  rule `*.v13.apps/*` covers `deployments.v1.apps`. A word that is not a version (`v1alpha`) counts as part
-  of the group. A kind with a wildcard is also read in lower case.
-- `kubectl delete all.example.com a` was refused as a category, and `kubectl delete
-  namespace.example.com prod` was judged as deleting everything in `prod`. Both now always escalate
-  (`unknown-target`).
-- Out of scope: Aegis does not know which custom kinds a cluster has. So a harmless command on one may
-  ask (`kubectl get nodes.metrics.k8s.io` under a rule on every kind in a namespace, with no `-n`), as
-  may a cluster-scoped built-in kind with its group cut short (`clusterroles.rbac`). A rule on a
-  built-in kind is not applied to a custom kind of another name. A wildcard without a dot (`d*`) is
-  compared with the singular kind only. The server-side policy for a custom kind uses a guessed
-  plural.
+  and so do `--raw` paths and `--prune-allowlist`. The API group is
+  in `metadata.api_group` of such an intent, and `--resolve-current-context` fills its namespace.
+  Commands on the core kinds (`kubectl delete node a`) keep their verdict.
+- Rules whose kind has both a wildcard and a dot (`*.apps/*`, `*.v1.apps/*`, `node*.example.com/*`) matched
+  nothing. They now apply on the client to kinds in full, and compile for the built-in kinds they
+  cover. The version is not compared: `*.v13.apps/*` covers `kubectl delete deployments.v1.apps a`.
+- A rule on a custom kind did not meet a command that calls the kind by the name of a built-in one with its
+  API group: `clusternode.example.com/a` and `kubectl delete nodes.example.com a`, for a
+  CustomResourceDefinition whose plural is `nodes`. **Such a command now escalates** with
+  `target-unresolved: <id>` under a rule on any custom kind that covers the name, since no table has the
+  names of custom kinds.
+- Both come from a second evaluation of the command beside the one it had. The verdict is the stricter
+  of the two, so no kubectl command that was blocked, asked or refused before these two changes is
+  allowed after them. The policy compiled for a rule has every resource it had.
+- Known limits. These are as they were before the two changes:
+  - `kubectl delete all.example.com a` is refused as a category, and with `--all` it is judged as deleting
+    every kind of the category. `kubectl delete namespace.example.com prod` is judged as deleting
+    everything in `prod`. A rule on `manifest.example.com/*` asks about `kubectl delete -f FILE`.
+  - A rate limit on a rule whose kind has a wildcard and a dot counts nothing, so it is never used
+    up, and plan constraints do not use the second evaluation.
+  - A wildcard without a dot (`d*`, `leas?s`) is compared with the singular kind only, and a kind with a wildcard
+    in upper case matches nothing.
+  - A short name of a custom kind without its group cannot be told from a kind. The server-side
+    policy for a custom kind uses a guessed plural.
+  - Harmless commands ask where the namespace or the kind is not known: `kubectl get nodes.metrics.k8s.io a`
+    with no `-n` under a rule on every kind in a namespace, or `kubectl delete deployments.app a`
+    under a rule on some custom kind.
 - The Kubernetes coverage report called `delete` enforced without saying that deleting the namespace
   removes the same objects and is not denied. Only a `delete` rule on `*/*`, scoped to the namespace or
   not, or on the Namespace denies that; the general sentence in the report said it of every

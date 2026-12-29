@@ -56,6 +56,7 @@ from pathlib import Path
 from typing import Any
 
 from aegis_core.intent import InfrastructureIntent
+from aegis_core.parser import kubernetes_patterns
 
 _WINDOW_UNITS = {"m": "minutes", "h": "hours", "d": "days"}
 
@@ -148,9 +149,9 @@ def _matches(
         return False
     if resource_pattern is not None and not fnmatch.fnmatch(intent.resource, resource_pattern):
         # a kubernetes rule may spell its kind another way, as store.resource_matches reads it
-        from aegis_core.store import resource_matches  # local: avoids a cycle
-
-        if intent.provider != "kubernetes" or not resource_matches(resource_pattern, intent):
+        if intent.provider != "kubernetes" or not any(
+                fnmatch.fnmatch(intent.resource, p)
+                for p in kubernetes_patterns(resource_pattern, intent.params)):
             return False
     if scope:
         # "resource" isn't part of metadata/params -- it's the intent's own
