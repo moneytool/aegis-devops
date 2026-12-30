@@ -33,8 +33,9 @@ free-form string; every other field feeds either matching, provenance, or author
   provenance_hash: f3af697890dc757effcf13cdfcc9e4624e32aa65dd3114c348674ddcda0f2244
 ```
 
-A rule that is missing a required field, a matching `provenance_hash`, its source file or its
-`PRINCIPALS.yaml` entry is quarantined and does not block anything. [Add your first
+A rule that is missing a required field or a matching `provenance_hash` is quarantined and does not
+block anything. So is one whose source file or `PRINCIPALS.yaml` entry is missing, in a policy that
+has a `sources/` directory and that file. [Add your first
 rule](guides/first-rule.md) has the script that computes the hash, for these rules and for plan
 rules, and the whole path from an empty project to a BLOCK.
 

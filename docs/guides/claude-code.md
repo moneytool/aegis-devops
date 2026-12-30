@@ -63,7 +63,7 @@ Rules live in `.aegis/constraints.yaml`; copy `constraints.example.yaml` to that
   effect: BLOCK
 ```
 
-A complete rule also says who made it and where it came from, and carries a hash of its fields. It needs a source file, an entry in `PRINCIPALS.yaml` and a new signature too. If any of these is missing the rule is quarantined, which means it does not block: the command returns ALLOW with exit 0 and a warning. **[Add your first rule](first-rule.md)** has a complete example to copy and shows how to check that the rule counts.
+A complete rule also says who made it and where it came from, and carries a hash of its fields. In the layout `aegis init` writes, it needs a source file and an entry in `PRINCIPALS.yaml` too. If one of these is missing the rule is quarantined, which means it does not block: the command returns ALLOW with exit 0 and a warning. The files you changed also need a new signature. Without it Aegis refuses to decide (exit 65), and the hook blocks infrastructure commands. **[Add your first rule](first-rule.md)** has a complete example to copy and shows how to check that the rule counts.
 
 `effect` is `BLOCK` or `ESCALATE`; a command no rule matches is allowed. See [writing constraints](../constraints.md) for the resource names each tool produces, scopes such as namespace, region and environment, and time windows.
 
