@@ -17,6 +17,10 @@ behaviour.
 - The signing steps say to set `AEGIS_SIGNING_KEY` and keep the key outside `.aegis/` and the
   repository. The quick start explains `covered: False` and `--fail-closed`, and `docs/cli.md` says
   that `--fail-closed` does not apply to a rule that matched and was discarded.
+- Corrected: `requires_all` fires when all of its filters match, as `forbid_together` does, and never
+  reported a missing change; `effect` takes `BLOCK` or `ESCALATE` only; the example signing key is
+  used whenever it exists and no other key is given; `kubeconfig` is recorded and can be scoped on.
+  Printed outputs were run again with 1.7.0.
 
 ## [1.7.0] — 2026-12-29
 
