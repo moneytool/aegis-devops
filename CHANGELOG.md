@@ -8,6 +8,16 @@ behaviour.
 
 ## [Unreleased]
 
+### Documentation
+
+- New guide, "Add your first rule" (`docs/guides/first-rule.md`): a command rule and a Terraform plan
+  rule from an empty project to a BLOCK, with the hash script, the source file, the principal entry
+  and signing, and what a quarantined rule and exit 65 look like. The short rule in the Claude Code
+  guide, which was quarantined when copied, now points there.
+- The signing steps say to set `AEGIS_SIGNING_KEY` and keep the key outside `.aegis/` and the
+  repository. The quick start explains `covered: False` and `--fail-closed`, and `docs/cli.md` says
+  that `--fail-closed` does not apply to a rule that matched and was discarded.
+
 ## [1.7.0] — 2026-12-29
 
 ### Added
