@@ -38,6 +38,9 @@ example a protected environment with required reviewers on the apply job.
 
 Add a policy to the repository first: `pip install aegis-devops && aegis init .aegis`. For OpenTofu, use `opentofu/setup-opentofu` and set `tool: tofu`. The Action's [README](https://github.com/moneytool/aegis-devops-action#readme) covers every input.
 
+`AEGIS_SIGNING_KEY` holds the contents of the key file you signed `.aegis/` with. Generate it
+outside `.aegis/` and keep it out of the repository ([Signing](../configuration.md#signing)).
+
 ## Any other CI
 
 ```bash
@@ -45,6 +48,8 @@ pip install aegis-devops
 terraform show -json tfplan > plan.json
 aegis check terraform plan.json --exit-style ci    # exit 0 = allowed, 1 = blocked or escalated
 ```
+
+No plan at hand? [Add your first rule](first-rule.md#a-plan-rule-terraform) has a small made-up `plan.json` to copy.
 
 ## What it looks like
 
@@ -78,7 +83,7 @@ Rules in `.aegis/plan_constraints*.yaml` look at the whole plan:
 - `forbid_together`: block a plan that mixes two kinds of change, e.g. deletes in `us-east-1` and creates anywhere, so they're reviewed separately.
 - `requires_all`: fire when a plan is missing something that should always travel together.
 
-See [writing constraints](../constraints.md).
+See [writing constraints](../constraints.md). To write or change one, follow [Add your first rule](first-rule.md#a-plan-rule-terraform): in a file with fewer than ten rules, one plan rule edited without a new hash makes Aegis refuse to decide (exit 65).
 
 ## How this differs from OPA or Sentinel
 

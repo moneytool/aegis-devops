@@ -68,6 +68,9 @@ new verb mapping — most CLI verbs already have a home there.
 
 ## 4. Adding an example constraint with a real hash
 
+(Adding a rule to your own policy? See [Add your first rule](guides/first-rule.md), which also
+covers plan rules.)
+
 Constraints ship with a real `provenance_hash` — never hand-write one.
 Compute it with `aegis_core.provenance.compute_provenance_hash` and paste the
 result into the YAML:

@@ -33,6 +33,11 @@ free-form string; every other field feeds either matching, provenance, or author
   provenance_hash: f3af697890dc757effcf13cdfcc9e4624e32aa65dd3114c348674ddcda0f2244
 ```
 
+A rule that is missing a required field, a matching `provenance_hash`, its source file or its
+`PRINCIPALS.yaml` entry is quarantined and does not block anything. [Add your first
+rule](guides/first-rule.md) has the script that computes the hash, for these rules and for plan
+rules, and the whole path from an empty project to a BLOCK.
+
 A plan-level constraint (`../data/plan_constraints.example.yaml`) carries exactly one batch
 predicate instead of a per-intent match, evaluated over every intent from one plan/invocation.
 One kubectl command can be more than one intent: `kubectl cp b web:/a` is two (`pod/web` and `b`),
@@ -43,7 +48,9 @@ or `-k` with `-n`). `aws eks delete-nodegroup --cluster-name c --cli-input-json 
 (the name given and `eks/nodegroup/*`). Each counts toward `max_intents` and
 `max_matching`, so a count can rise. A `ratio` can also drop, since the extra intents join its
 denominator: `kubectl cp web:/a b` under a ratio of `web:*` over all intents with `max: 0.75` went
-from 1/1 to 1/2, which passes a ratio that used to fire:
+from 1/1 to 1/2, which passes a ratio that used to fire. The examples show the
+predicates only; a plan rule also needs `provider`, `effect`, `constraint_class`, `principal`,
+`source_ref`, `source_timestamp`, `rule_text` and its own `provenance_hash`:
 
 ```yaml
 plan_constraints:
