@@ -74,7 +74,15 @@ Rules live in `.aegis/constraints*.yaml`. This is the rule behind the `terraform
 
 The agent reads tickets, pull request comments and docs, and any of them can contain text that looks like an instruction or a rule. Aegis only counts a rule if nobody has edited it since it was signed, and if its author is allowed to write that kind of rule (the authority map in `authority.yaml`). A rule that fails either check is discarded and reported, so a line planted in a ticket can't become policy, and can't be used to stall the agent either.
 
-Before you rely on the policy, replace the example signing key with your own: `aegis keygen`, then `aegis sign`. See [configuration](../configuration.md).
+Before you rely on the policy, replace the example signing key with your own, kept outside `.aegis/` and out of the repository:
+
+```bash
+aegis keygen --out "$HOME/aegis.key"
+aegis sign --key "file:$HOME/aegis.key" .aegis/*.yaml .aegis/sources
+export AEGIS_SIGNING_KEY="$(cat "$HOME/aegis.key")"   # in the shell that starts the agent
+```
+
+Without the last line the policy no longer verifies, and the hook blocks every infrastructure command. See [configuration](../configuration.md#signing).
 
 ## Details
 
