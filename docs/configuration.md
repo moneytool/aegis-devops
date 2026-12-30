@@ -56,15 +56,16 @@ The printed steps also leave out the last line here, without which the next chec
 
 ```bash
 aegis keygen --out "$HOME/aegis.key"
-aegis sign --key "file:$HOME/aegis.key" .aegis/*.yaml .aegis/sources
+aegis sign --key "file:$HOME/aegis.key" ~/.config/aegis/*.yaml ~/.config/aegis/sources
 export AEGIS_SIGNING_KEY="$(cat "$HOME/aegis.key")"
 ```
 
-[Add your first rule](guides/first-rule.md) continues from here.
+[Add your first rule](guides/first-rule.md) does the same for a project's `.aegis/` and goes on to
+a rule of your own.
 
 `aegis keygen [--out FILE]` (default `aegis-signing.key`) writes 32 random bytes, hex-encoded,
-mode `0600`, replacing a file already at that path — a real key, distinct from the public `example-signing.key` that `init` copies in
-verbatim. Once you've edited the example files into real ones and signed them with your own key,
+mode `0600`, replacing a file already at that path — a real key, distinct from the public
+`example-signing.key` that `init` copies in verbatim. Once you've edited the example files into real ones and signed them with your own key,
 either export `AEGIS_SIGNING_KEY` or keep using `--key file:...`; the example-key fallback only
 ever fires when `example-signing.key` is the *only* key next to `--constraints`.
 
