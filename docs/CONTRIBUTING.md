@@ -25,8 +25,8 @@ Every parser must produce:
   `provider="terraform"` so one rule set governs both).
 - `metadata` — environment identifiers the tool exposes
   (`namespace, region, zone, project, subscription, resource_group, account,
-  context`). These feed `EnvironmentMap.annotate` (see the README's
-  "Environment mapping" section) — never invent an identifier the agent
+  context`). These feed `EnvironmentMap.annotate` (see
+  [Environment mapping](constraints.md#environment-mapping)) — never invent an identifier the agent
   itself controls (e.g. don't treat a namespace literally named `prod` as
   proof of production).
 - `params` — everything else: flags, dry-run markers, the raw command.
@@ -96,8 +96,16 @@ print(h)
 EOF
 ```
 
-Add the resulting constraint to `data/constraints.example.yaml` (and, if you
-want load-time forgery detection to actually verify it, a matching
-`data/sources/<source_ref>.json` with the same source-side fields — see the
-README's "Source verification" section). Run `venv/bin/python examples/demo.py`
-and the store's tests afterward to confirm the hash round-trips.
+Add the resulting constraint to `data/constraints.example.yaml`, with a matching
+`data/sources/<source_ref>.json` holding the same source-side fields and a line for the
+`source_ref` in `data/sources/PRINCIPALS.yaml` (see
+[Source verification](configuration.md#source-verification)); without them it is quarantined. Then
+sign both with the example key and refresh the copy that ships in the wheel:
+
+```bash
+venv/bin/aegis sign --key file:data/example-signing.key data/constraints.example.yaml data/sources
+venv/bin/python scripts/sync_package_examples.py
+```
+
+Run `venv/bin/python examples/demo.py` and the store's tests afterward to confirm the hash
+round-trips.

@@ -66,7 +66,7 @@ plan file — and checks it against a **Constraint Store** before it runs, retur
 store must independently pass an **integrity check** (has it been tampered with since
 ingestion?) and an **authority check** (was its source ever allowed to assert this kind of
 policy?), so a poisoned Jira ticket or a forged Slack message can't quietly become law. It
-covers 20 CLI/plan targets today — Kubernetes, Terraform/OpenTofu, the three major clouds,
+covers 21 CLI/plan targets today — Kubernetes, Terraform/OpenTofu, the three major clouds,
 Helm/ArgoCD/Flux, Git/GitHub, SQL/migrations, and Pulumi — through one shared intent schema.
 
 ![Aegis architecture](docs/architecture.svg)
@@ -128,7 +128,7 @@ venv/bin/python -m pip install -e ".[dev]"
 venv/bin/python examples/demo.py
 ```
 
-`examples/demo.py` runs 15 intents across every supported tool through the interceptor and
+`examples/demo.py` runs 16 decisions across ten providers through the interceptor and
 prints each decision, starting with the store's health. A clone already has `data/`, so the CLI
 finds its policy files without `aegis init`.
 
@@ -335,7 +335,7 @@ of anything you care about.
 ## Development
 
 ```bash
-venv/bin/python -m pytest -q      # 1,791 passed (CI runs this on 3.11/3.13/3.14, Linux and macOS)
+venv/bin/python -m pytest -q      # 11,676 tests (CI runs this on 3.11/3.13/3.14, Linux and macOS)
 venv/bin/python -m ruff check src tests scripts examples
 vhs docs/demo.tape                # regenerate docs/demo.gif
 ```
