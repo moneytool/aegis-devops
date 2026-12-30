@@ -2,7 +2,8 @@
 
 ## Status
 
-Aegis is **alpha** (v0.1.x) and is not production-ready. Read the gaps in
+Aegis is **beta** and is not production-ready. From 1.0 its interface is stable; that is not a claim
+that the open gaps are closed. Read the gaps in
 [`docs/dev/PLAN.md` §8](docs/dev/PLAN.md) before deploying it in front of anything you care about.
 
 ## Reporting a vulnerability
