@@ -66,8 +66,10 @@ a rule of your own.
 `aegis keygen [--out FILE]` (default `aegis-signing.key`) writes 32 random bytes, hex-encoded,
 mode `0600`, replacing a file already at that path — a real key, distinct from the public
 `example-signing.key` that `init` copies in verbatim. Once you've edited the example files into real ones and signed them with your own key,
-either export `AEGIS_SIGNING_KEY` or keep using `--key file:...`; the example-key fallback only
-ever fires when `example-signing.key` is the *only* key next to `--constraints`.
+either export `AEGIS_SIGNING_KEY` or keep using `--key file:...`. Aegis takes the key from `--key`,
+then `AEGIS_SIGNING_KEY`, then `example-signing.key` next to the constraints file if that file
+exists. A key of your own in the same directory is never picked up by itself and does not turn the
+fallback off. Delete `example-signing.key` to do that.
 
 Other env vars: `$AEGIS_SIGNING_KEY` (see "Signing" below). There is currently no env var for
 `--now`, `--ledger`, or the output flags — those stay CLI-only so a shell alias can't silently
@@ -83,10 +85,12 @@ hundreds of snapshots are one signature. A file with a detached `.sig` is checke
 otherwise the nearest manifest above it must list it with a matching hash.
 
 ```bash
-aegis sign   --key "file:$HOME/aegis.key" data/constraints.yaml data/sources   # .sig + manifest
+aegis sign   --key "file:$HOME/aegis.key" ~/.config/aegis/constraints.example.yaml ~/.config/aegis/sources   # .sig + manifest
 export AEGIS_SIGNING_KEY="$(cat "$HOME/aegis.key")"
-aegis verify --key env:AEGIS_SIGNING_KEY  data/constraints.yaml data/sources
+aegis verify --key env:AEGIS_SIGNING_KEY  ~/.config/aegis/constraints.example.yaml ~/.config/aegis/sources
 ```
+
+Name the files you have: after you replace an example with your own, that is `constraints.yaml`.
 
 **`aegis verify` scope on a directory.** `sign` on a directory covers everything under it (every
 `.yaml`/`.json`, recursively) — that's a deliberate "sign the whole tree" operation for a
@@ -152,9 +156,9 @@ aegis check kubectl --now 2026-03-16T10:00:00-05:00 --pretty --sources data/sour
 aegis: WARNING Quarantined constraint no-scale-prod-peak: source does not back its claimed fields
 ALLOW: kubernetes scale deployment/api-server
   discarded: [{'id': 'no-scale-prod-peak', 'reason': 'forged'}]
-  covered: True  latency_ms: 0.14
+  covered: True  latency_ms: 0.0758
 PLAN ALLOW: 1 intent(s)
-STORE: loaded=20 quarantined=1 principals=3
+STORE: loaded=29 quarantined=1 principals=3
   quarantined: no-scale-prod-peak (forged)
   warning: using example signing key
   warning: Quarantined constraint no-scale-prod-peak: source does not back its claimed fields
