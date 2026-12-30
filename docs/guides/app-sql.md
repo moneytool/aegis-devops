@@ -65,12 +65,12 @@ The `provenance_hash` covers every field of the rule, so an edited rule is quara
 then refuses to start rather than allowing everything. If you change a field, recompute the hash
 (`aegis_core.provenance.compute_provenance_hash`, see
 [CONTRIBUTING](https://github.com/moneytool/aegis-devops/blob/main/docs/CONTRIBUTING.md#4-adding-an-example-constraint-with-a-real-hash)).
-Sign both files with a key your app reads from its secret store:
+Sign both files with a key your app reads from its secret store, and keep the key file out of the repository:
 
 ```bash
-aegis keygen --out aegis-signing.key
-aegis sign --key file:aegis-signing.key policy/constraints.yaml policy/authority.yaml
-aegis check sql --config-dir policy --key file:aegis-signing.key --pretty "DELETE FROM orders"
+aegis keygen --out "$HOME/aegis.key"
+aegis sign --key "file:$HOME/aegis.key" policy/constraints.yaml policy/authority.yaml
+aegis check sql --config-dir policy --key "file:$HOME/aegis.key" --pretty "DELETE FROM orders"
 ```
 
 ```

@@ -15,19 +15,25 @@ become policy.
 
 ## Try it in 60 seconds
 
-**1. Watch it block a pull request (nothing to install).** Open the demo's
-[example PR](https://github.com/moneytool/aegis-devops-demo/pull/1): it deletes a production
-database, and the failing check is Aegis blocking it, with the verdict posted as a comment. Fork
-the [demo repository](https://github.com/moneytool/aegis-devops-demo) to try your own change; no
-cloud account needed.
+**1. Watch it block a pull request (nothing to install).** Go to the
+[demo repository](https://github.com/moneytool/aegis-devops-demo) and open the example pull
+request from its README: it deletes a production database, and the failing check is Aegis blocking
+it, with the verdict posted as a comment. Fork the repository to try your own change; no cloud
+account needed.
 
-**2. Check a command yourself:**
+**2. Check a command yourself** (Python 3.11 or later; if your system Python refuses the install,
+run `python3 -m venv venv && . venv/bin/activate` first):
 
 ```bash
 pip install aegis-devops && aegis init .aegis
 aegis check command --pretty -- "kubectl delete namespace prod"   # BLOCK (exit 3)
 aegis check command --pretty -- "kubectl get pods -n prod"        # ALLOW (exit 0)
 ```
+
+`covered: False` in the output means no rule matched, and an unmatched command is allowed. The
+example rules are few, so commands you may care about, such as `kubectl rollout restart` in `prod`,
+return ALLOW until you [add a rule](docs/guides/first-rule.md). Add `--fail-closed` to get
+ESCALATE (exit 2) for every command no rule matches.
 
 **3. Put it in front of your coding agent.** In the same project:
 
@@ -41,7 +47,8 @@ Gemini CLI: `gemini extensions install https://github.com/moneytool/aegis-devops
 Copilot (CLI and VS Code), Cursor and OpenCode: `aegis install codex|copilot|vscode|cursor|opencode`
 (see [Coding agents](docs/agents.md)). Aegis only acts in projects with a `.aegis/` policy, and
 only blocks what that policy blocks. `aegis init` writes example rules signed with a public
-example key; replace both before relying on it ([Configuration](docs/configuration.md)). It
+example key; replace both before relying on it ([Add your first rule](docs/guides/first-rule.md)
+does both, step by step). It
 works alongside RBAC and your agent's own permission settings; see
 [Why not RBAC](#why-not-rbac-or-the-agents-own-permission-settings).
 
@@ -59,7 +66,7 @@ plan file — and checks it against a **Constraint Store** before it runs, retur
 store must independently pass an **integrity check** (has it been tampered with since
 ingestion?) and an **authority check** (was its source ever allowed to assert this kind of
 policy?), so a poisoned Jira ticket or a forged Slack message can't quietly become law. It
-covers 20 CLI/plan targets today — Kubernetes, Terraform/OpenTofu, the three major clouds,
+covers 21 CLI/plan targets today — Kubernetes, Terraform/OpenTofu, the three major clouds,
 Helm/ArgoCD/Flux, Git/GitHub, SQL/migrations, and Pulumi — through one shared intent schema.
 
 ![Aegis architecture](docs/architecture.svg)
@@ -94,10 +101,22 @@ STORE: loaded=30 quarantined=0 principals=3
 
 The `warning` is real and deliberate: the shipped policy files are signed with a public demo
 key that ships beside them, so the CLI verifies them out of the box while telling you it used
-a key everyone has. `aegis init` prints the two commands that replace it with your own — see
-[Signing](docs/configuration.md#signing). The example rules are a demo, not a starting policy;
-replace `constraints.example.yaml` with your own `constraints.yaml` (a real file wins over the
-`.example` one when both exist).
+a key everyone has. Replace it with your own:
+
+```bash
+aegis keygen --out "$HOME/aegis.key"
+aegis sign --key "file:$HOME/aegis.key" .aegis/*.yaml .aegis/sources
+export AEGIS_SIGNING_KEY="$(cat "$HOME/aegis.key")"
+```
+
+The last line is needed in every shell that runs `aegis`; without it the next check stops with
+`bad signature` (exit 65). `aegis init` prints the first two commands with a key path inside
+`.aegis/`. Use a path outside it, as here, and keep the key out of the repository: `.aegis/` is
+the folder you commit for CI. See [Signing](docs/configuration.md#signing).
+
+The example rules are a demo, not a starting policy; replace `constraints.example.yaml` with your
+own `constraints.yaml` (a real file wins over the `.example` one when both exist).
+[Add your first rule](docs/guides/first-rule.md) goes through it with a complete example.
 
 ![Aegis CLI demo](docs/demo.gif)
 
@@ -109,7 +128,7 @@ venv/bin/python -m pip install -e ".[dev]"
 venv/bin/python examples/demo.py
 ```
 
-`examples/demo.py` runs 15 intents across every supported tool through the interceptor and
+`examples/demo.py` runs 16 decisions across ten providers through the interceptor and
 prints each decision, starting with the store's health. A clone already has `data/`, so the CLI
 finds its policy files without `aegis init`.
 
@@ -298,6 +317,7 @@ of anything you care about.
 
 | Page | Covers |
 | :--- | :--- |
+| [`docs/guides/first-rule.md`](docs/guides/first-rule.md) | Add your first rule: fields, hash, source file, signing, and how to tell it worked |
 | [`docs/guides/`](docs/guides/README.md) | Task-first guides: stop Claude Code, Cursor, Codex, Copilot or Gemini CLI from running destructive commands; block risky Terraform plans in CI |
 | [`docs/agents.md`](docs/agents.md) | Claude Code, Codex, Copilot, VS Code and Cursor: install, what gets blocked |
 | [`docs/cli.md`](docs/cli.md) | Exit codes, store health, the Claude Code hook, argv forms, compound commands, dry runs, library usage |
@@ -315,7 +335,7 @@ of anything you care about.
 ## Development
 
 ```bash
-venv/bin/python -m pytest -q      # 1,791 passed (CI runs this on 3.11/3.13/3.14, Linux and macOS)
+venv/bin/python -m pytest -q      # 11,676 tests (CI runs this on 3.11/3.13/3.14, Linux and macOS)
 venv/bin/python -m ruff check src tests scripts examples
 vhs docs/demo.tape                # regenerate docs/demo.gif
 ```

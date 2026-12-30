@@ -41,18 +41,35 @@ with `data/` and is checked by `tests/test_config.py`) and prints next steps:
 
 ```
 $ aegis init ~/.config/aegis
-aegis: wrote 38 file(s) to /home/you/.config/aegis
+aegis: wrote 53 file(s) to /home/you/.config/aegis
 Next steps:
-  1. Generate a real signing key:  aegis keygen --out ~/.config/aegis/aegis-signing.key
-  2. Sign your policy files:       aegis sign --key file:~/.config/aegis/aegis-signing.key ~/.config/aegis/*.yaml ~/.config/aegis/sources
-  3. Replace the *.example.yaml files in ~/.config/aegis with your own constraints.yaml / authority.yaml / ... (aegis prefers a real file over the .example one when both exist)
+  1. Generate a real signing key:  aegis keygen --out /home/you/.config/aegis/aegis-signing.key
+  2. Sign your policy files:       aegis sign --key file:/home/you/.config/aegis/aegis-signing.key /home/you/.config/aegis/*.yaml /home/you/.config/aegis/sources
+  3. Replace the *.example.yaml files in /home/you/.config/aegis with your own constraints.yaml / authority.yaml / ... (aegis prefers a real file over the .example one when both exist)
+  ...
 ```
 
+The printed key path is inside the policy directory. Prefer one outside it, and keep the key out of
+the repository: a project's `.aegis/` is committed for CI, and `aegis init` writes no ignore file.
+The printed steps also leave out the last line here, without which the next check stops with
+`bad signature` (exit 65):
+
+```bash
+aegis keygen --out "$HOME/aegis.key"
+aegis sign --key "file:$HOME/aegis.key" ~/.config/aegis/*.yaml ~/.config/aegis/sources
+export AEGIS_SIGNING_KEY="$(cat "$HOME/aegis.key")"
+```
+
+[Add your first rule](guides/first-rule.md) does the same for a project's `.aegis/` and goes on to
+a rule of your own.
+
 `aegis keygen [--out FILE]` (default `aegis-signing.key`) writes 32 random bytes, hex-encoded,
-mode `0600` — a real key, distinct from the public `example-signing.key` that `init` copies in
-verbatim. Once you've edited the example files into real ones and signed them with your own key,
-either export `AEGIS_SIGNING_KEY` or keep using `--key file:...`; the example-key fallback only
-ever fires when `example-signing.key` is the *only* key next to `--constraints`.
+mode `0600`, replacing a file already at that path — a real key, distinct from the public
+`example-signing.key` that `init` copies in verbatim. Once you've edited the example files into real ones and signed them with your own key,
+either export `AEGIS_SIGNING_KEY` or keep using `--key file:...`. Aegis takes the key from `--key`,
+then `AEGIS_SIGNING_KEY`, then `example-signing.key` next to the constraints file if that file
+exists. A key of your own in the same directory is never picked up by itself and does not turn the
+fallback off. Delete `example-signing.key` to do that.
 
 Other env vars: `$AEGIS_SIGNING_KEY` (see "Signing" below). There is currently no env var for
 `--now`, `--ledger`, or the output flags — those stay CLI-only so a shell alias can't silently
@@ -68,9 +85,12 @@ hundreds of snapshots are one signature. A file with a detached `.sig` is checke
 otherwise the nearest manifest above it must list it with a matching hash.
 
 ```bash
-aegis sign   --key file:aegis-signing.key data/constraints.yaml data/sources   # .sig + manifest
-aegis verify --key env:AEGIS_SIGNING_KEY  data/constraints.yaml data/sources
+aegis sign   --key "file:$HOME/aegis.key" ~/.config/aegis/constraints.example.yaml ~/.config/aegis/sources   # .sig + manifest
+export AEGIS_SIGNING_KEY="$(cat "$HOME/aegis.key")"
+aegis verify --key env:AEGIS_SIGNING_KEY  ~/.config/aegis/constraints.example.yaml ~/.config/aegis/sources
 ```
+
+Name the files you have: after you replace an example with your own, that is `constraints.yaml`.
 
 **`aegis verify` scope on a directory.** `sign` on a directory covers everything under it (every
 `.yaml`/`.json`, recursively) — that's a deliberate "sign the whole tree" operation for a
@@ -89,8 +109,8 @@ The key is resolved from `--key SOURCE` (`env:VAR`, `file:PATH`, or raw hex), th
 `$AEGIS_SIGNING_KEY`, then `<dir of --constraints>/example-signing.key` if it exists — with the
 store warning `using example signing key`, because **`data/example-signing.key` is public and
 demo-only**: it is committed so the shipped examples and corpus verify out of the box, and
-anyone holding it can forge those files. Generate your own (`python -c 'import secrets;
-print(secrets.token_hex(32))'`), re-sign, and keep it out of the agent's reach. With no key at
+anyone holding it can forge those files. Generate your own (`aegis keygen --out "$HOME/aegis.key"`),
+re-sign, and keep it out of the repository and the agent's reach. With no key at
 all the CLI exits 65 (`no signing key: pass --key, set AEGIS_SIGNING_KEY, or --insecure`);
 `--insecure` loads everything unverified and says so in every `store_health.warnings`. This is a
 MAC, not a public-key signature: whoever can sign can verify, which is the v1 boundary — Aegis
@@ -136,9 +156,9 @@ aegis check kubectl --now 2026-03-16T10:00:00-05:00 --pretty --sources data/sour
 aegis: WARNING Quarantined constraint no-scale-prod-peak: source does not back its claimed fields
 ALLOW: kubernetes scale deployment/api-server
   discarded: [{'id': 'no-scale-prod-peak', 'reason': 'forged'}]
-  covered: True  latency_ms: 0.14
+  covered: True  latency_ms: 0.0758
 PLAN ALLOW: 1 intent(s)
-STORE: loaded=20 quarantined=1 principals=3
+STORE: loaded=29 quarantined=1 principals=3
   quarantined: no-scale-prod-peak (forged)
   warning: using example signing key
   warning: Quarantined constraint no-scale-prod-peak: source does not back its claimed fields

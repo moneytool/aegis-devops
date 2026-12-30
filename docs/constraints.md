@@ -24,14 +24,24 @@ free-form string; every other field feeds either matching, provenance, or author
     max: 3
     per: 1h                       # "<n>m" / "<n>h" / "<n>d"
     key: [namespace]              # bucket the quota per distinct value of these metadata keys
-  effect: BLOCK                   # BLOCK | ESCALATE | ALLOW-adjacent (BLOCK/ESCALATE only fire)
+  effect: BLOCK                   # BLOCK | ESCALATE; any other value is quarantined as invalid
   constraint_class: scaling       # must be in the asserting principal's authority set
   principal: sre_lead             # who asserted this constraint
   source_ref: jira-1001           # id used to re-fetch the source for --sources verification
   source_timestamp: "2026-01-15T09:00:00+00:00"
   rule_text: "Do not scale deployments in prod during business hours."
-  provenance_hash: f3af697890dc757effcf13cdfcc9e4624e32aa65dd3114c348674ddcda0f2244
+  provenance_hash: 140839d0bc450bb858ab96132e8ecf2e3d38353d2aa61267b928cbe5a45e4cd4
 ```
+
+The hash belongs to exactly these fields; change one and it has to be computed again. This is the
+shipped rule of the same id with a `rate_limit` added and a shorter `rule_text`, so the shipped
+source `jira-1001` does not back it as it stands.
+
+A rule that is missing a required field or a matching `provenance_hash` is quarantined and does not
+block anything. So is one whose source file or `PRINCIPALS.yaml` entry is missing, in a policy that
+has a `sources/` directory and that file. [Add your first
+rule](guides/first-rule.md) has the script that computes the hash, for these rules and for plan
+rules, and the whole path from an empty project to a BLOCK.
 
 A plan-level constraint (`../data/plan_constraints.example.yaml`) carries exactly one batch
 predicate instead of a per-intent match, evaluated over every intent from one plan/invocation.
@@ -43,7 +53,9 @@ or `-k` with `-n`). `aws eks delete-nodegroup --cluster-name c --cli-input-json 
 (the name given and `eks/nodegroup/*`). Each counts toward `max_intents` and
 `max_matching`, so a count can rise. A `ratio` can also drop, since the extra intents join its
 denominator: `kubectl cp web:/a b` under a ratio of `web:*` over all intents with `max: 0.75` went
-from 1/1 to 1/2, which passes a ratio that used to fire:
+from 1/1 to 1/2, which passes a ratio that used to fire. The examples show the
+predicates only; a plan rule also needs `provider`, `effect`, `constraint_class`, `principal`,
+`source_ref`, `source_timestamp`, `rule_text` and its own `provenance_hash`:
 
 ```yaml
 plan_constraints:
@@ -58,7 +70,7 @@ plan_constraints:
   forbid_together:                # escalate/block if the plan matches ALL of these filters
   - {actions: [delete], scope: {region: us-east-1}}
   - {actions: [create]}
-# requires_all: same shape as forbid_together, but the effect fires when NOT all are present
+# requires_all: another name for forbid_together; it also fires when ALL filters match
 - id: plan-k8s-delete-ratio
   ratio:                          # escalate/block if numerator/denominator exceeds `max`
     numerator: {actions: [delete]}
@@ -510,7 +522,8 @@ ones it filled in `metadata["resolved_from_environment"]`. This table is generat
 | `cluster` | kubectl (`--cluster`); dropped and left unresolved when `server` is given, since the request goes to that URL | `prod-us-east` |
 | `server` | kubectl (`--server`/`-s`), helm (`--kube-apiserver`), flux (`--server`): the API server URL that overrides the context's cluster; argocd (`--server`) | `https://prod:6443` |
 | `endpoint_url` | aws (`--endpoint-url`): leaves `account` and `region` unresolved | `https://localhost:4566` |
-| `kubeconfig` | accepted as a global flag by kubectl/helm/flux/argocd so it never leaks into `resource`/`action`, but its value is **discarded** — not recorded in `metadata` or `params` by any parser | *(not recorded)* |
+| `kubeconfig` | kubectl, helm, flux (`--kubeconfig`, or `KUBECONFIG=…` in front of the command for kubectl and helm) | `/home/me/.kube/prod` |
+| `user` | kubectl (`--user`), flux (`--user`): the kubeconfig user | `admin` |
 | `region` | terraform (from `values`/`planned_values`/`provider_config`), aws (`--region`), az (`-l`/`--location`; a display name with a space is `location_display_name`, leaving `region` unresolved), gcloud (`--region`, or derived from `--zone` — see below) | `us-east-1` |
 | `zone` | gcloud (`--zone`) | `us-east1-b` |
 | `project` | gcloud (`--project`, or a resource path's `projects/<id>`; a number is `project_number`, leaving `project` unresolved) | `acme-prod` |
@@ -527,9 +540,9 @@ ones it filled in `metadata["resolved_from_environment"]`. This table is generat
 | `plan_sha256` | terraform (`plan_digest()` of the plan JSON that was checked) | `f3af6978...` |
 | `resolved_from_environment` | `EnvironmentMap.apply()` — the list of metadata keys it filled in that the parser hadn't already set | `["env"]` |
 
-`kubeconfig` is listed because it's a common source of confusion: it's consumed like every other
-global flag (so it never becomes a bogus resource/action) but has no scope-matching use today, so no
-parser records it.
+`kubeconfig` holds the path as written. A rule can be scoped on it (`scope: {kubeconfig: /k}`), and
+`environments.yaml` can map it to an environment; Aegis does not open the file unless
+`--resolve-current-context` is given.
 
 #### Scope matching semantics
 

@@ -33,7 +33,7 @@ session log; Aegis does not defend against an agent that does that on purpose.
 aegis init .aegis                          # once; writes budget.example.yaml among the examples
 cp .aegis/budget.example.yaml .aegis/budget.yaml
 $EDITOR .aegis/budget.yaml                 # your limits
-aegis sign --key file:KEY .aegis/budget.yaml
+aegis sign --key "file:$HOME/aegis.key" .aegis/budget.yaml   # the key the rest of .aegis/ is signed with
 aegis install claude                       # and codex, gemini, opencode, copilot: reinstall
 aegis budget status
 ```

@@ -2,7 +2,8 @@
 
 ## Status
 
-Aegis is **alpha** (v0.1.x) and is not production-ready. Read the gaps in
+Aegis is **beta** and is not production-ready. From 1.0 its interface is stable; that is not a claim
+that the open gaps are closed. Read the gaps in
 [`docs/dev/PLAN.md` §8](docs/dev/PLAN.md) before deploying it in front of anything you care about.
 
 ## Reporting a vulnerability
@@ -48,7 +49,7 @@ named in the README's "Project status" section:
 - For file sources, a `principal` is a signed name, not an identity bound to a commit signature
   or SSO group.
 - `data/example-signing.key` is public by design, for the demo policy files. Using it for real
-  policy is a misconfiguration, which the CLI warns about on every run.
+  policy is a misconfiguration, which the CLI warns about whenever it falls back to that key.
 - Resource matching is case-sensitive on names.
 - Aegis does not sandbox anything. It returns a verdict; enforcing it is the caller's job, and
   an agent that ignores a non-zero exit code is not something Aegis can prevent.

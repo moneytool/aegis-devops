@@ -36,10 +36,10 @@ ticket or chat message (prompt injection, context poisoning) cannot become polic
 
 ## Try it in 60 seconds
 
-1. **Watch it block a pull request, with nothing to install:** the demo's
-   [example PR](https://github.com/moneytool/aegis-devops-demo/pull/1) deletes a production
-   database and Aegis's failing check blocks it. Fork the
-   [demo repository](https://github.com/moneytool/aegis-devops-demo) to try your own change.
+1. **Watch it block a pull request, with nothing to install:** go to the
+   [demo repository](https://github.com/moneytool/aegis-devops-demo) and open the example pull
+   request from its README. It deletes a production database and Aegis's failing check blocks it.
+   Fork the repository to try your own change.
 2. **Check a command yourself:**
 
    ```bash
@@ -47,6 +47,8 @@ ticket or chat message (prompt injection, context poisoning) cannot become polic
    aegis check command --pretty -- "kubectl delete namespace prod"   # BLOCK
    aegis check command --pretty -- "kubectl get pods -n prod"        # ALLOW
    ```
+
+   A command no rule matches is allowed (`covered: False`). `--fail-closed` makes it ESCALATE.
 
 3. **Put it in front of your coding agent** (Claude Code shown; others in
    [Coding agents](agents.md)):
@@ -59,6 +61,7 @@ ticket or chat message (prompt injection, context poisoning) cannot become polic
 ## Documentation
 
 - [Guides](guides/README.md) — task-first: stop an agent's destructive commands, check plans in CI
+- [Add your first rule](guides/first-rule.md): fields, hash, source file, signing, and how to tell it worked
 - [Coding agents](agents.md) — install and what gets blocked, per agent
 - [CLI reference](cli.md) — `aegis check`, exit codes, snapshots, compile, identity audit
 - [Writing constraints](constraints.md) — rules, scopes, authority, environments

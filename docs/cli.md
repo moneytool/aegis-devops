@@ -49,8 +49,8 @@ Every output carries the state of the constraint store, so a degraded store can 
 mistaken for a clean allow. Each per-intent JSON line and the plan summary include a
 `store_health` object — `loaded`, `quarantined: [{id, reason}]`, `principals`,
 `constraints_sha256` (of the raw file bytes), `warnings` — and `--pretty` ends with a
-`STORE: loaded=N quarantined=M principals=P` line plus one line per quarantined rule, preceded
-by one `WARNING: …` line per store warning (`using example signing key`, `insecure: signatures
+`STORE: loaded=N quarantined=M principals=P` line, then one `quarantined: …` line per quarantined
+rule and one `warning: …` line per store warning (`using example signing key`, `insecure: signatures
 not verified`, `ledger: chain-broken`, rate-limit key typos). Quarantines also go to stderr as
 `aegis: WARNING …` lines.
 
@@ -69,8 +69,8 @@ aegis check kubectl --constraints /tmp/oneflip.yaml --key file:data/example-sign
 aegis: WARNING Quarantined constraint no-delete-nodes: provenance hash mismatch
 ALLOW: kubernetes delete node/x
   discarded: [{'id': 'no-delete-nodes', 'reason': 'tampered'}]
-  covered: True  latency_ms: 0.25
-STORE: loaded=20 quarantined=1 principals=3
+  covered: True  latency_ms: 0.1665
+STORE: loaded=29 quarantined=1 principals=3
   quarantined: no-delete-nodes (tampered)
   warning: Quarantined constraint no-delete-nodes: provenance hash mismatch
 ```
@@ -89,6 +89,10 @@ exits 2:
 ESCALATE: kubernetes delete node/x
   discarded: [{'id': 'no-delete-nodes', 'reason': 'tampered'}]
   note: fail-closed: no-delete-nodes (tampered)
+  covered: True  latency_ms: 0.1740
+STORE: loaded=29 quarantined=1 principals=3
+  quarantined: no-delete-nodes (tampered)
+  warning: Quarantined constraint no-delete-nodes: provenance hash mismatch
 ```
 
 Even then, an untrustworthy rule can never produce BLOCK.
@@ -105,7 +109,9 @@ Aegis refuses to decide at all (exit 65, one-line message, no verdict) when the 
 zero constraints, the authority map grants nothing to anyone, or more than
 `--max-quarantine-ratio` (default `0.10`) of the constraints were quarantined. `--fail-closed`
 additionally turns an *uncovered* intent (no rule matched) into ESCALATE with the note
-`fail-closed: uncovered`.
+`fail-closed: uncovered`. A rule that matched and was discarded (`tampered`, `forged`,
+`principal-mismatch`, `unauthorized`) still leaves the intent covered, so `--fail-closed` does not
+change that verdict; `--on-untrusted-match escalate` does.
 
 Some clauses *do* fail closed, because they cover missing information rather than an
 attacker's choice: a rule that scopes on `env` when the
@@ -165,11 +171,12 @@ aegis snapshot --pretty
 ```
 
 ```
-SNAPSHOT eac55f5b2b2163b6…
-  aegis 0.2.1; verified=30 excluded=0
+SNAPSHOT e57478c2c235f4ca…
+  aegis 1.7.0; verified=30 excluded=0
   input: environments 9d970db5…
   input: plan_constraints c2f595cd…
   input: sources_manifest 2fbfa3b2…
+  warning: using example signing key
 ```
 
 `verified` counts constraints that are loaded **and**, at this moment, intact, authorized
@@ -510,9 +517,11 @@ the value the parse gives the last `--dry-run`, so a word another flag takes is 
 ```
 ALLOW: kubernetes scale deployment/api-server (dry-run; would be BLOCK)
   citations: no-scale-prod-peak
-  covered: True  latency_ms: 0.12
+  covered: True  latency_ms: 0.1100
 PLAN ALLOW: 1 intent(s)
   note: would_be: BLOCK
+STORE: loaded=30 quarantined=0 principals=3
+  warning: using example signing key
 ```
 
 `terraform`/`tofu` plans are evaluated normally — the plan JSON *is* the proposed change, not a
