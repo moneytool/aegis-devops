@@ -105,7 +105,9 @@ Aegis refuses to decide at all (exit 65, one-line message, no verdict) when the 
 zero constraints, the authority map grants nothing to anyone, or more than
 `--max-quarantine-ratio` (default `0.10`) of the constraints were quarantined. `--fail-closed`
 additionally turns an *uncovered* intent (no rule matched) into ESCALATE with the note
-`fail-closed: uncovered`.
+`fail-closed: uncovered`. A rule that matched and was discarded (`tampered`, `forged`,
+`principal-mismatch`, `unauthorized`) still leaves the intent covered, so `--fail-closed` does not
+change that verdict; `--on-untrusted-match escalate` does.
 
 Some clauses *do* fail closed, because they cover missing information rather than an
 attacker's choice: a rule that scopes on `env` when the
