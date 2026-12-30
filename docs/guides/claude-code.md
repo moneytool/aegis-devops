@@ -37,8 +37,10 @@ Everything else runs as usual: `kubectl get pods`, `terraform plan`, `ls`, `npm 
 $ aegis check command --pretty -- "terraform destroy -auto-approve"
 BLOCK: terraform delete workspace/current
   citations: block-terraform-destroy
-  covered: True  latency_ms: 0.1449
-PLAN BLOCK: 1 intent(s)
+  covered: True  latency_ms: 0.1151
+ALLOW: shell exec binary/terraform
+  covered: False  latency_ms: 0.0040
+PLAN BLOCK: 2 intent(s)
 STORE: loaded=30 quarantined=0 principals=3
   warning: using example signing key
 
@@ -49,6 +51,8 @@ PLAN ALLOW: 1 intent(s)
 STORE: loaded=30 quarantined=0 principals=3
   warning: using example signing key
 ```
+
+The second line is the `terraform` program itself, for rules that block every `terraform` command. The worst verdict counts, so the command is blocked (exit 3).
 
 Aegis reads the command the way the tool would: `kubectl -n prod delete ns app`, `sudo kubectl ...` and `cd infra && terraform destroy` all resolve to the same action as the plain form.
 
@@ -69,7 +73,11 @@ A complete rule also says who made it and where it came from, and carries a hash
 
 ## Why the rules are signed
 
-The agent reads tickets, pull request comments and docs, and any of them can contain text that looks like an instruction or a rule. Aegis only counts a rule if nobody has edited it since it was signed, and if its author is allowed to write that kind of rule (the authority map in `authority.yaml`). A rule that fails either check is discarded and reported, so a line planted in a ticket can't become policy, and can't be used to stall the agent either.
+The agent reads tickets, pull request comments and docs, and any of them can contain text that looks like an instruction or a rule. Aegis checks for that in two steps.
+
+**The files.** Every policy file is signed. If a signature is missing or wrong, Aegis gives no verdict at all (exit 65), and the hook blocks infrastructure commands until the file is fixed or signed again. Commands such as `ls` still run.
+
+**Each rule.** In a file that verifies, a rule counts only if it still matches its hash and its source, and if its author is allowed to write that kind of rule (the authority map in `authority.yaml`). A rule that fails is discarded and reported, and the other rules still decide. So a line planted in a ticket can't become policy, and one bad rule among many doesn't stop the agent. If more than 10 percent of the rules in a file are quarantined, Aegis refuses to decide, as with a bad signature.
 
 Before you rely on the policy, replace the example signing key with your own, kept outside `.aegis/` and out of the repository:
 

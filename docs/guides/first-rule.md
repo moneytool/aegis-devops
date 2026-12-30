@@ -181,7 +181,7 @@ STORE: loaded=31 quarantined=0 principals=3
 
 Exit code 3. Look for three things: `BLOCK`, your rule under `citations`, and `quarantined=0` with no `principal-from-payload` warning under it. `loaded` went from 30 to 31.
 
-`aegis sources --pretty` lists every command rule and exits 1 if any is quarantined, so it works as a CI step after a policy change. The third column should say `file` (or `git`); `unchecked` means no source was compared, and that alone does not change the exit code. It does not cover plan rules or authority.
+`aegis sources --pretty` lists every command rule and exits 1 if any is quarantined, so it works as a CI step after a policy change. The fourth column, the transport, should say `file` (or `git`); `unchecked` means no source was compared, and that alone does not change the exit code. It does not cover plan rules or authority.
 
 ## When the rule is quarantined
 
