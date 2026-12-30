@@ -81,7 +81,7 @@ Rules in `.aegis/plan_constraints*.yaml` look at the whole plan:
 - `max_intents`: escalate a plan that touches more than N resources.
 - `max_matching`: block a plan with more than N changes of a kind, e.g. zero deletes or replaces of `aws_db_instance.*`.
 - `forbid_together`: block a plan that mixes two kinds of change, e.g. deletes in `us-east-1` and creates anywhere, so they're reviewed separately.
-- `requires_all`: fire when a plan is missing something that should always travel together.
+- `requires_all`: the same test as `forbid_together` under another name. It fires when the plan matches all of its filters, and does not report a missing change.
 
 See [writing constraints](../constraints.md). To write or change one, follow [Add your first rule](first-rule.md#a-plan-rule-terraform): in a file with fewer than ten rules, one plan rule edited without a new hash makes Aegis refuse to decide (exit 65).
 
