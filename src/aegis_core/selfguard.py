@@ -237,7 +237,7 @@ class Guard:
         found = []
         for words, redirects, cwd in _commands(command, self.cwd):
             found.append(self._simple(words, redirects, cwd))
-            if any(_basename(w) == "apply_patch" for w in words[:1]):
+            if any(_basename(w) == "apply_patch" for w in _program_words(words)[:1]):
                 found.append(self.check_edits(patch_paths(command)))
         return _worst(found)
 
@@ -427,8 +427,10 @@ def _is_own_key(forms: tuple[str, ...]) -> bool:
     return any(n.endswith(".key") for n in names) and "example-signing.key" not in names
 
 
-# sed's `w FILE` command and the `w FILE` flag of its `s`
-_SED_WRITES_RE = re.compile(r"[wW](?:[ \t]+|(?=[./~]))([^\s;}]+)")
+# sed's `w FILE` command and the `w FILE` flag of its `s`, also after other flags (`s/a/b/gw
+# FILE`); not a word that ends in w
+_SED_WRITES_RE = re.compile(r"(?:^|[^A-Za-z]|[^\w\s][gpiIme0-9]{1,8})[wW]"
+                            r"(?:[ \t]+|(?=[./~]))([^\s;}]+)")
 
 
 def _destinations(name: str, args: list[str]) -> list[str]:

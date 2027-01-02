@@ -97,6 +97,11 @@ DENIED = [
     "rsync -t /tmp/constraints.yaml .aegis/",
     "sed -n 'w .aegis/constraints.yaml' /dev/null",
     "sed 's/a/b/w .aegis/constraints.yaml' /tmp/x",
+    "sed 's/a/b/gw .aegis/constraints.yaml' /tmp/x",
+    "sed -n '/a/w .aegis/constraints.yaml' /tmp/x",
+    "sed '1w.aegis/constraints.yaml' /tmp/x",
+    "env apply_patch '*** Begin Patch\n*** Delete File: .aegis/constraints.yaml\n*** End Patch'",
+    "X=1 sudo apply_patch <<'EOF'\n*** Delete File: .aegis/constraints.yaml\nEOF",
     "apply_patch <<'EOF'\n*** Begin Patch\n*** Delete File: .aegis/constraints.yaml\n"
     "*** End Patch\nEOF",
     "cat .aegis/aegis-signing.key",  # where `aegis init` once suggested to put it
@@ -169,6 +174,8 @@ ALLOWED = [
     "cp -R .aegis /tmp/copy",
     "rsync -t .aegis/constraints.example.yaml /tmp/",
     "cat .aegis/example-signing.key",  # public
+    "sed -n 's@old@new .aegis/file@p' notes.md",
+    "sed 's/how/now ./.aegis/' notes.md",
     "cd .aegis && sed -n 's/allow/x/p' constraints.example.yaml",
     "cat > notes.md <<'EOF'\n*** Begin Patch\n*** Update File: .aegis/a.yaml\nEOF",
     "diff .aegis/a.yaml .aegis/b.yaml > /tmp/out",
