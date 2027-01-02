@@ -289,11 +289,12 @@ class Guard:
             reads = not any(a == "-delete" or a.startswith(("-exec", "-ok", "-fprint", "-fls"))
                             for a in args)
         elif name == "sed":
-            written = [w for a in args for w in _SED_WRITES_RE.findall(a)]
-            if (found := _worst(self._changed(self.kind_of(w, cwd), w) for w in written)):
-                return found
+            written = next((w for a in args for w in _SED_WRITES_RE.findall(a)
+                            if self.kind_of(w, cwd)), None)
             reads = not any(a.startswith("--in-place") or re.match(r"-[a-zA-Z]*[iI]", a)
                             for a in args)
+            if reads and written:
+                return _ask(f"this sed script may write {written}")
         elif name == "sort":
             reads = not any(re.match(r"-[a-zA-Z]*o|--output", a) for a in args)
         else:
@@ -428,7 +429,8 @@ def _is_own_key(forms: tuple[str, ...]) -> bool:
 
 
 # sed's `w FILE` command and the `w FILE` flag of its `s`, also after other flags (`s/a/b/gw
-# FILE`); not a word that ends in w
+# FILE`). Text that a substitution looks for or puts in can look the same, and sed's language
+# is not read here, so a match only asks.
 _SED_WRITES_RE = re.compile(r"(?:^|[^A-Za-z]|[^\w\s][gpiIme0-9]{1,8})[wW]"
                             r"(?:[ \t]+|(?=[./~]))([^\s;}]+)")
 

@@ -50,10 +50,10 @@ Next steps:
   ...
 ```
 
-The printed key path is inside the policy directory. Prefer one outside it, and keep the key out of
+The printed key path is in your home directory. Keep the key out of the policy directory and out of
 the repository: a project's `.aegis/` is committed for CI, and `aegis init` writes no ignore file.
-The printed steps also leave out the last line here, without which the next check stops with
-`bad signature` (exit 65):
+(1.7.0 and older print a path inside the policy directory.) Without the last line here the next
+check stops with `bad signature` (exit 65):
 
 ```bash
 aegis keygen --out "$HOME/aegis.key"

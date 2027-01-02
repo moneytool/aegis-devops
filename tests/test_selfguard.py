@@ -95,11 +95,6 @@ DENIED = [
     "cp -rt .aegis /tmp/constraints.yaml",
     "cp --target-directory=.aegis /tmp/constraints.yaml",
     "rsync -t /tmp/constraints.yaml .aegis/",
-    "sed -n 'w .aegis/constraints.yaml' /dev/null",
-    "sed 's/a/b/w .aegis/constraints.yaml' /tmp/x",
-    "sed 's/a/b/gw .aegis/constraints.yaml' /tmp/x",
-    "sed -n '/a/w .aegis/constraints.yaml' /tmp/x",
-    "sed '1w.aegis/constraints.yaml' /tmp/x",
     "env apply_patch '*** Begin Patch\n*** Delete File: .aegis/constraints.yaml\n*** End Patch'",
     "X=1 sudo apply_patch <<'EOF'\n*** Delete File: .aegis/constraints.yaml\nEOF",
     "apply_patch <<'EOF'\n*** Begin Patch\n*** Delete File: .aegis/constraints.yaml\n"
@@ -144,6 +139,13 @@ def test_a_command_that_changes_the_policy_or_uses_its_key_is_denied(project, co
 
 
 ASKED = [
+    # sed's w command, or text that looks like it
+    "sed -n 'w .aegis/constraints.yaml' /dev/null",
+    "sed 's/a/b/w .aegis/constraints.yaml' /tmp/x",
+    "sed 's/a/b/gw .aegis/constraints.yaml' /tmp/x",
+    "sed -n '/a/w .aegis/constraints.yaml' /tmp/x",
+    "sed '1w.aegis/constraints.yaml' /tmp/x",
+    "sed -n 's@w .aegis/file@updated@p' notes.md",
     "vim .aegis/constraints.yaml",
     "python3 fix.py .aegis/constraints.yaml",
     "python3 -c \"open('.aegis/constraints.yaml', 'w')\"",
