@@ -268,3 +268,23 @@ def test_escalate_scripts_under_the_v2_api(env):
     assert _call_v2(env, "bash", "ls -la")["allowed"] is True
     missing = _call_v2(env, "bash", "ls -la", {"AEGIS_BIN": str(env["home"] / "no-such-aegis")})
     assert missing["allowed"] is False and "--escalate-scripts" in missing["message"]
+
+
+def test_edits_of_the_policy_are_blocked(env, tmp_path):
+    """File edits reach aegis in an opted-in project, with or without a budget."""
+    import os
+
+    harness = tmp_path / "edit-harness.mjs"
+    harness.write_text(TOOL_HARNESS.replace('"x"', "process.argv[5]"))
+
+    def edit(path):
+        out = subprocess.run(
+            [NODE, str(harness), str(env["plugin"]), str(env["project"]), "edit", path],
+            capture_output=True, text=True, check=True, timeout=60, env=dict(os.environ))
+        return json.loads(out.stdout.strip().splitlines()[-1])
+
+    assert edit(".aegis/constraints.yaml") == {"allowed": True}  # no policy yet
+    main(["init", str(env["project"] / ".aegis")])
+    assert edit("src/main.py") == {"allowed": True}
+    blocked = edit(".aegis/constraints.yaml")
+    assert blocked["allowed"] is False and "Aegis policy" in blocked["message"]

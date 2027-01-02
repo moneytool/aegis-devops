@@ -84,8 +84,10 @@ Before you rely on the policy, replace the example signing key with your own, ke
 ```bash
 aegis keygen --out "$HOME/aegis.key"
 aegis sign --key "file:$HOME/aegis.key" .aegis/*.yaml .aegis/sources
-export AEGIS_SIGNING_KEY="$(cat "$HOME/aegis.key")"   # in the shell that starts the agent
+export AEGIS_SIGNING_KEY="file:$HOME/aegis.key"   # in the shell that starts the agent
 ```
+
+The variable names the key's file, so the key itself is not in the agent's environment; the hook also refuses commands that read that file. (`file:` in this variable needs a version after 1.7.0. With 1.7.0 or older, use `"$(cat "$HOME/aegis.key")"`.) Changes to `.aegis/` are yours to make: the hook lets the agent read the policy but not [change or sign it](../agents.md#the-policy-itself).
 
 Without the last line the policy no longer verifies, and the hook blocks every infrastructure command. See [configuration](../configuration.md#signing).
 

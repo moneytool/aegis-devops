@@ -6,6 +6,9 @@
 #                                         budget cap applies, so this exits at
 #                                         once unless the policy directory that
 #                                         applies holds a budget.yaml)
+#   aegis-hook.sh <agent> --edits        (tools that write files: aegis keeps the
+#                                         agent from changing its own policy, so
+#                                         this exits at once where there is none)
 #
 # aegis itself decides everything (see aegis_core/hook.py): outside a
 # project with a policy it allows every command, inside one it blocks only
@@ -34,18 +37,18 @@ policy_dir() {
   return 1
 }
 
-budget_applies_from() {
+applies_from() {
   [ -n "$1" ] || return 1
   dir=$(policy_dir "$1") || return 1
-  [ -f "$dir/budget.yaml" ]
+  [ "$mode" = "--edits" ] || [ -f "$dir/budget.yaml" ]
 }
 
 payload=$(cat)
-if [ "$mode" = "--budget-only" ]; then
+if [ -n "$mode" ]; then
   # aegis decides from the payload's cwd first (the agent's directory may have
   # changed since the session started, e.g. into a worktree), then the
   # project variables. Skip starting aegis only when none of those has a
-  # budget.yaml; if the payload names a cwd this cannot read, start it.
+  # policy (--edits) or a budget.yaml (--budget-only); if the payload names a cwd this cannot read, start it.
   found=1
   cwds=$(printf '%s' "$payload" | grep -o '"cwd"[[:space:]]*:[[:space:]]*"[^"\\]*"' \
          | sed 's/.*:[[:space:]]*"\(.*\)"$/\1/')
@@ -54,7 +57,7 @@ if [ "$mode" = "--budget-only" ]; then
     found=0   # a cwd this cannot read (escaped characters): let aegis decide
   else
     while IFS= read -r d; do
-      if budget_applies_from "$d"; then found=0; break; fi
+      if applies_from "$d"; then found=0; break; fi
     done <<DIRS
 $cwds
 $PWD
@@ -79,8 +82,8 @@ if command -v uvx >/dev/null 2>&1; then
   case "$rc" in 0|2) exit "$rc" ;; esac
 fi
 
-# Without aegis nothing can be measured; the budget-only entries allow.
-[ "$mode" = "--budget-only" ] && exit 0
+# Without aegis nothing can be measured and no path read: only commands are refused.
+[ -n "$mode" ] && exit 0
 
 opted_in() {
   [ -n "${AEGIS_CONFIG_DIR:-}" ] && return 0

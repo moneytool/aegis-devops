@@ -8,6 +8,29 @@ behaviour.
 
 ## [Unreleased]
 
+### Added
+
+- **The agent hook protects the policy it applies.** In an opted-in project an agent could run
+  `mv .aegis .aegis.off`, after which every command was allowed, or change `authority.yaml` and sign it
+  with the key in its own environment. Now a shell command or a file edit that changes the policy
+  directory (or any `.aegis/`), reads the key file or signs with the key is denied; one that changes the
+  agent's hook settings, runs `aegis install` or removes the plugin asks; so does another program given
+  one of these paths. Reading the policy is allowed. This guards against mistakes and injected
+  instructions; a script the agent writes still gets past it
+  ([what it does not stop](docs/agents.md#the-policy-itself)).
+- **A policy that disappears is noticed.** The hook remembers which policy directory a session had.
+  When it is gone, infrastructure commands in that session ask instead of running unchecked.
+- `AEGIS_SIGNING_KEY` may be `file:PATH`, which keeps the key out of the environment an agent inherits.
+  The guides use it.
+
+### Changed
+
+- `aegis install claude|codex|gemini` and the Claude Code and Gemini CLI plugins also register the hook
+  for the tools that edit files, and the OpenCode plugin sends those edits to Aegis. Run `aegis install`
+  again to add this to an existing hook.
+- `aegis init` prints a key path in your home directory. It used to suggest `.aegis/`, the directory
+  a project commits.
+
 ### Documentation
 
 - New guide, "Add your first rule" (`docs/guides/first-rule.md`): a command rule and a Terraform plan

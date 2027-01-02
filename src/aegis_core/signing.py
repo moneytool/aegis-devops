@@ -58,12 +58,15 @@ def _sha256(path: Path) -> str:
 
 
 def load_key(source: str) -> bytes:
-    """``env:VAR`` (hex in the environment), ``file:<path>`` (hex, ``#``
+    """``env:VAR`` (hex in the environment, or ``file:<path>`` there, which keeps
+    the key itself out of the environment), ``file:<path>`` (hex, ``#``
     comment lines ignored), or a raw hex string."""
     if source.startswith("env:"):
         text = os.environ.get(source[4:], "")
         if not text:
             raise SignatureError(f"signing key: environment variable {source[4:]} is unset")
+        if text.startswith("file:"):
+            return load_key(text)
     elif source.startswith("file:"):
         lines = Path(source[5:]).read_text().splitlines()
         text = "".join(line.strip() for line in lines if not line.lstrip().startswith("#"))

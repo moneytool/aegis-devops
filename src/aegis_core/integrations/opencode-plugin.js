@@ -32,6 +32,9 @@ const BUDGET_MODE = "auto"
 // `aegis install opencode --escalate-scripts` replaces [] with ["--escalate-scripts"]:
 // options passed on to `aegis check command`.
 const CHECK_ARGS = []
+// Tools that write files. In an opted-in project they go to aegis, which keeps the agent
+// from changing its own policy.
+const EDIT_TOOLS = ["edit", "write", "multiedit", "patch", "apply_patch"]
 const AEGIS = process.env.AEGIS_BIN ? [process.env.AEGIS_BIN] : INSTALLED || ["aegis"]
 const INFRA =
   /(^|[^\w.-])(kubectl|k|terraform|tf|tofu|aws|az|gcloud|gsutil|helm|argocd|flux|git|gh|psql|mysql|sqlite3|mongosh|pulumi|alembic|flyway|rails|prisma)([^\w.-]|$)/
@@ -74,7 +77,8 @@ async function check({ cwd, tool, args, sessionID, warn }) {
   const isBash = tool === "bash"
   const command = args?.command
   if (isBash && (typeof command !== "string" || !command.trim())) return
-  if (!isBash && (BUDGET_MODE === "off" || !hasBudget(cwd))) return
+  const isEdit = EDIT_TOOLS.includes(tool) && optedIn(cwd)
+  if (!isBash && !isEdit && (BUDGET_MODE === "off" || !hasBudget(cwd))) return
   const payload = JSON.stringify({
     tool_name: tool,
     tool_input: isBash ? { command } : args || {},

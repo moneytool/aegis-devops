@@ -192,6 +192,9 @@ def test_copilot_has_no_message_channel_so_its_warning_goes_to_stderr(env):
 # --- install ----------------------------------------------------------------------------------
 
 
+SHELL_AND_EDITS = "Bash|Edit|Write|MultiEdit|NotebookEdit"
+
+
 def _settings(env) -> dict:
     return json.loads((env["project"] / ".claude" / "settings.json").read_text())
 
@@ -207,7 +210,7 @@ def test_install_with_a_budget_widens_the_hook_and_adds_the_prompt_hook(env, cap
     main_install("claude", user=False, project=str(env["project"]), remove=False,
                  budget=False)
     hooks = _settings(env)["hooks"]
-    assert [e["matcher"] for e in hooks["PreToolUse"]] == ["Bash"]
+    assert [e["matcher"] for e in hooks["PreToolUse"]] == [SHELL_AND_EDITS]
     assert "UserPromptSubmit" not in hooks
     install("claude", user=False, project=env["project"], remove=True)
     assert not (env["project"] / ".claude" / "settings.json").exists()
@@ -264,11 +267,11 @@ def test_aegis_config_dir_shadows_a_local_budget(env, tmp_path, monkeypatch):
     shadow = tmp_path / "central"
     init_config_dir(shadow)                                  # no budget.yaml there
     monkeypatch.setenv("AEGIS_CONFIG_DIR", str(shadow))
-    assert _matchers(env, env["project"]) == ["Bash"]
+    assert _matchers(env, env["project"]) == [SHELL_AND_EDITS]
 
 
 def test_a_nearer_aegis_without_a_budget_shadows_the_parents(env):
     write_budget(env, BUDGET)
     nested = env["project"] / "services" / "api"
     init_config_dir(nested / ".aegis")
-    assert _matchers(env, nested) == ["Bash"]
+    assert _matchers(env, nested) == [SHELL_AND_EDITS]
