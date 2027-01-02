@@ -73,6 +73,7 @@ import shlex
 import stat
 import sys
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -239,7 +240,7 @@ def parse_request(agent: str, payload: dict) -> HookRequest:
         edits = ()
         if tool.lower() in selfguard.EDIT_TOOLS:
             given = payload.get("tool_input", payload.get("toolArgs"))
-            edits = tuple(selfguard.edited_paths(args or given))
+            edits = tuple(selfguard.edited_paths(tool, args or given))
         return HookRequest(None, cwd, edits)
     command = args.get("command")
     if not isinstance(command, str):
@@ -2538,7 +2539,14 @@ def decision_abandoned() -> bool:
 
 def _decide_in_time(command: str, config_dir: Path, extra_args: list[str] | None,
                     cwd: str | None) -> HookVerdict:
-    """:func:`decide` in a worker thread, within :data:`DECISION_BUDGET_SECONDS`
+    """:func:`decide`, within :data:`DECISION_BUDGET_SECONDS`."""
+    return _in_time(lambda: decide(command, config_dir, extra_args, cwd=cwd),
+                    command, extra_args)
+
+
+def _in_time(check: Callable[[], HookVerdict], command: str,
+             extra_args: list[str] | None) -> HookVerdict:
+    """``check`` of ``command`` in a worker thread, within :data:`DECISION_BUDGET_SECONDS`
     (portable: no signals). The worker of a decision that runs out of time is
     left behind (a daemon, so it ends with the hook's process) and its result
     is never used."""
@@ -2548,7 +2556,7 @@ def _decide_in_time(command: str, config_dir: Path, extra_args: list[str] | None
     def work() -> None:
         _ABANDONED.set(abandoned)
         try:
-            result.append(decide(command, config_dir, extra_args, cwd=cwd))
+            result.append(check())
         except BaseException as exc:  # noqa: BLE001 - re-raised in the caller
             result.append(exc)
 
@@ -2649,7 +2657,9 @@ def run_hook(agent: str, stdin_text: str, *, escalate_as: str = "ask",
         if not has_command and not request.edits and not has_budget:
             return _allow(agent)
 
-        guarded = _guard(agent, request, missing or config_dir, start, extra_args)
+        policy_dir = missing or config_dir
+        guarded = _in_time(lambda: _guard(agent, request, policy_dir, start, extra_args),
+                           request.command or "", extra_args)
         if guarded.decision == "deny":
             return render(agent, guarded, escalate_as=escalate_as)
         verdict = HookVerdict("allow")

@@ -660,7 +660,7 @@ def test_install_claude_json_shape(isolated, tmp_path):
     doc = json.loads(path.read_text())
     entries = doc["hooks"]["PreToolUse"]
     assert len(entries) == 1
-    assert entries[0]["matcher"] == "Bash"
+    assert entries[0]["matcher"] == "Bash|Edit|Write|MultiEdit|NotebookEdit"
     assert entries[0]["hooks"][0]["type"] == "command"
     assert "hook claude" in entries[0]["hooks"][0]["command"]
 
@@ -733,7 +733,7 @@ def test_install_codex_json_shape(isolated, tmp_path):
     path = hook.install("codex", user=False, project=tmp_path)
     doc = json.loads(path.read_text())
     entries = doc["hooks"]["PreToolUse"]
-    assert entries[0]["matcher"] == "^Bash$"
+    assert entries[0]["matcher"] == "^(Bash|apply_patch)$"
 
 
 def test_install_copilot_json_shape(isolated, tmp_path):
@@ -791,7 +791,7 @@ def test_install_preserves_unrelated_settings_and_hooks(isolated, tmp_path):
     assert doc["hooks"]["PostToolUse"] == existing["hooks"]["PostToolUse"]
     pre = doc["hooks"]["PreToolUse"]
     matchers = {e["matcher"] for e in pre}
-    assert matchers == {"Write", "Bash"}
+    assert matchers == {"Write", "Bash|Edit|Write|MultiEdit|NotebookEdit"}
 
 
 @pytest.mark.parametrize("agent", JSON_CONFIG_AGENTS)
@@ -911,7 +911,7 @@ def test_install_gemini_json_shape(isolated, tmp_path):
     path = hook.install("gemini", user=False, project=tmp_path)
     assert path == tmp_path / ".gemini" / "settings.json"
     [entry] = json.loads(path.read_text())["hooks"]["BeforeTool"]
-    assert entry["matcher"] == "run_shell_command"
+    assert entry["matcher"] == "^(run_shell_command|write_file|replace)$"
     assert entry["hooks"][0]["command"].endswith("hook gemini")
     assert entry["hooks"][0]["timeout"] == 30000  # milliseconds in Gemini CLI
 

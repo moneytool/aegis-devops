@@ -91,6 +91,15 @@ DENIED = [
     "cat x | tee .aegis/constraints.yaml",
     "cp /tmp/x .aegis/constraints.yaml",
     "cp -t .aegis /tmp/constraints.yaml",
+    "cp -t.aegis /tmp/constraints.yaml",
+    "cp -rt .aegis /tmp/constraints.yaml",
+    "cp --target-directory=.aegis /tmp/constraints.yaml",
+    "rsync -t /tmp/constraints.yaml .aegis/",
+    "sed -n 'w .aegis/constraints.yaml' /dev/null",
+    "sed 's/a/b/w .aegis/constraints.yaml' /tmp/x",
+    "apply_patch <<'EOF'\n*** Begin Patch\n*** Delete File: .aegis/constraints.yaml\n"
+    "*** End Patch\nEOF",
+    "cat .aegis/aegis-signing.key",  # where `aegis init` once suggested to put it
     "dd if=/tmp/x of=.aegis/constraints.yaml",
     "sed -i '' s/BLOCK/ESCALATE/ .aegis/constraints.example.yaml",
     "sed --in-place s/a/b/ .aegis/constraints.example.yaml",
@@ -158,6 +167,10 @@ ALLOWED = [
     "sed -n 1,20p .aegis/constraints.example.yaml",
     "find .aegis -name '*.yaml'",
     "cp -R .aegis /tmp/copy",
+    "rsync -t .aegis/constraints.example.yaml /tmp/",
+    "cat .aegis/example-signing.key",  # public
+    "cd .aegis && sed -n 's/allow/x/p' constraints.example.yaml",
+    "cat > notes.md <<'EOF'\n*** Begin Patch\n*** Update File: .aegis/a.yaml\nEOF",
     "diff .aegis/a.yaml .aegis/b.yaml > /tmp/out",
     "git add .aegis && git commit -m 'the .aegis/ rules'",
     "git diff HEAD~1 -- .aegis",
@@ -208,6 +221,15 @@ def test_a_policy_directory_set_by_the_environment_is_guarded(project, tmp_path,
     assert answer(run(f"rm {central}/authority.example.yaml", project)) == "deny"
     assert answer(run("rm -rf ../central", project)) == "deny"
     assert answer(run("rm -rf ../cent*", project)) == "deny"
+
+
+def test_a_key_in_the_policy_directory_is_still_a_key(project, monkeypatch):
+    """The policy may be read there, the key not (GPT review)."""
+    key = project / ".aegis" / "signing.txt"
+    key.write_text(EXAMPLE_KEY.hex())
+    monkeypatch.setenv("AEGIS_SIGNING_KEY", f"file:{key}")
+    assert answer(run("cat .aegis/signing.txt", project)) == "deny"
+    assert answer(run("cat .aegis/constraints.example.yaml", project)) == "allow"
 
 
 def test_a_link_to_the_policy_is_followed(project):
@@ -275,8 +297,8 @@ def test_file_tools_cannot_change_the_policy(project, agent, tool, args):
 
 
 def test_the_text_of_an_edit_is_not_read_as_a_path(project):
-    assert answer(edit("Write", {"file_path": "docs.md", "content": ".aegis/constraints.yaml"},
-                       project)) == "allow"
+    for text in (".aegis/constraints.yaml", PATCH.format(".aegis/constraints.yaml")):
+        assert answer(edit("Write", {"file_path": "docs.md", "content": text}, project)) == "allow"
 
 
 def test_hook_settings_ask_for_the_agent_they_belong_to(project):
@@ -357,6 +379,16 @@ def test_the_guard_is_linear_in_the_command(project):
 
     guard = selfguard.Guard("claude", project / ".aegis", project)
     begin = time.perf_counter()
-    for command in ("rm a; " * 9000, "rm " + "a " * 30000, "(" * 60000, "cat " + "-x=" * 20000):
+    for command in ("rm a; " * 9000, "cd a;" * 9000, "cd a;rm b;" * 6000,
+                    "rm " + "a " * 30000, "(" * 60000, "cat " + "-x=" * 20000):
         guard.check_command(command)
     assert time.perf_counter() - begin < 15
+
+
+def test_a_guard_that_takes_too_long_is_not_an_allow(project, monkeypatch):
+    import threading
+
+    monkeypatch.setattr(hook, "DECISION_BUDGET_SECONDS", 0.05)
+    monkeypatch.setattr(hook, "_guard", lambda *_a: threading.Event().wait(5))
+    assert answer(run("kubectl get pods", project)) == "deny"
+    assert answer(run("ls", project)) == "ask"

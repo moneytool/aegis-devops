@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import fnmatch
+import functools
 import hashlib
 import json
 import os
@@ -63,6 +64,7 @@ EDIT_TOOLS = frozenset({
     "create_file", "replace_string_in_file", "multi_replace_string_in_file",  # VS Code
     "insert_edit_into_file", "edit_notebook_file", "create_directory",
 })
+PATCH_TOOLS = frozenset({"apply_patch", "patch"})
 _PATH_KEYS = frozenset({"file_path", "filepath", "path", "notebook_path", "absolute_path",
                         "filename", "dirpath"})
 _PATCH_PATH_RE = re.compile(r"^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+?)\s*$", re.M)
@@ -73,15 +75,16 @@ def patch_paths(text: str) -> list[str]:
     return _PATCH_PATH_RE.findall(text)
 
 
-def edited_paths(args: object) -> list[str]:
+def edited_paths(tool: str, args: object) -> list[str]:
     """Every path a file tool's arguments name, in any agent's spelling, also in a list of
-    edits. The text of an edit is not read, except for the file lines of a patch."""
+    edits. The text of an edit is not read, except for the file lines of a patch tool's."""
+    is_patch = tool.lower() in PATCH_TOOLS
     found: list[str] = []
     todo = [args]
     while todo:
         value = todo.pop()
         if isinstance(value, str):
-            found += patch_paths(value)
+            found += patch_paths(value) if is_patch else []
         elif isinstance(value, list):
             todo += value
         elif isinstance(value, dict):
@@ -124,6 +127,7 @@ def key_file(extra_args: list[str] | None = None) -> str | None:
     return None
 
 
+@functools.lru_cache(maxsize=4096)
 def _forms(path: str) -> tuple[str, ...]:
     """``path`` as written and with its links followed, in one case: the usual file systems of
     macOS and Windows take ``.AEGIS`` for ``.aegis``."""
@@ -155,10 +159,10 @@ class Guard:
         self.cwd = os.path.abspath(cwd)
         self.hook_files = _HOOK_FILES.get(agent, ())
         key = key_file(extra_args)
-        self.places = [_Protected(POLICY, _forms(os.path.abspath(config_dir))),
-                       _Protected(POLICY, _forms(str(_state_root())))]
-        if key:
-            self.places.append(_Protected(KEY, _forms(os.path.join(self.cwd, key))))
+        # the key first: it may lie in the policy directory, which may be read
+        self.places = [_Protected(KEY, _forms(os.path.join(self.cwd, key)))] if key else []
+        self.places += [_Protected(POLICY, _forms(os.path.abspath(config_dir))),
+                        _Protected(POLICY, _forms(str(_state_root())))]
         self.key_in_env = bool(os.environ.get(_KEY_ENV)) and not os.environ[_KEY_ENV].startswith(
             "file:")
 
@@ -173,9 +177,9 @@ class Guard:
         forms = _forms(path)
         for place in self.places:
             if any(_inside(form, own) for form in forms for own in place.forms):
-                return place.kind
+                return KEY if _is_own_key(forms) else place.kind
         if any(_POLICY_DIR in form.split(os.sep) for form in forms) and _plausible(path):
-            return POLICY
+            return KEY if _is_own_key(forms) else POLICY
         for form in forms:
             parts = form.split(os.sep)
             for name in self.hook_files:
@@ -230,9 +234,11 @@ class Guard:
     def check_command(self, command: str) -> Finding | None:
         """The answer to a shell command as far as the protected paths go; None when it has
         nothing to do with them."""
-        found = [self.check_edits(patch_paths(command))]
-        found += [self._simple(words, redirects, cwd)
-                  for words, redirects, cwd in _commands(command, self.cwd)]
+        found = []
+        for words, redirects, cwd in _commands(command, self.cwd):
+            found.append(self._simple(words, redirects, cwd))
+            if any(_basename(w) == "apply_patch" for w in words[:1]):
+                found.append(self.check_edits(patch_paths(command)))
         return _worst(found)
 
     def _simple(self, words: list[str], redirects: list[tuple[str, str]],
@@ -275,7 +281,7 @@ class Guard:
             held = ((a, self._holds(a, cwd)) for a in gone)
             return _worst(self._changed(kind, w) for w, kind in [*named, *held])
         if name in _COPIERS:
-            return _worst(self._changed(self.kind_of(w, cwd), w) for w in _destinations(args))
+            return _worst(self._changed(self.kind_of(w, cwd), w) for w in _destinations(name, args))
         if name == "git":
             reads = _git_subcommand(args) in _GIT_READS and not any(
                 a.startswith("--output") for a in args)
@@ -283,6 +289,9 @@ class Guard:
             reads = not any(a == "-delete" or a.startswith(("-exec", "-ok", "-fprint", "-fls"))
                             for a in args)
         elif name == "sed":
+            written = [w for a in args for w in _SED_WRITES_RE.findall(a)]
+            if (found := _worst(self._changed(self.kind_of(w, cwd), w) for w in written)):
+                return found
             reads = not any(a.startswith("--in-place") or re.match(r"-[a-zA-Z]*[iI]", a)
                             for a in args)
         elif name == "sort":
@@ -411,10 +420,25 @@ def _git_subcommand(args: list[str]) -> str:
     return ""
 
 
-def _destinations(args: list[str]) -> list[str]:
-    """Where ``cp`` and the like write: the ``-t`` directory, else the last name."""
+def _is_own_key(forms: tuple[str, ...]) -> bool:
+    """Whether a file in a policy directory is a key (``aegis init`` once suggested to put it
+    there). The example key is public."""
+    names = {os.path.basename(form) for form in forms}
+    return any(n.endswith(".key") for n in names) and "example-signing.key" not in names
+
+
+# sed's `w FILE` command and the `w FILE` flag of its `s`
+_SED_WRITES_RE = re.compile(r"[wW](?:[ \t]+|(?=[./~]))([^\s;}]+)")
+
+
+def _destinations(name: str, args: list[str]) -> list[str]:
+    """Where ``cp`` and the like write: the ``-t`` directory (``-t DIR``, ``-tDIR``,
+    ``-rt DIR``; for rsync and scp ``-t`` is no such option), else the last name."""
     for i, arg in enumerate(args):
-        if arg in ("-t", "--target-directory"):
+        short = re.match(r"-[A-Za-su-z]*t(.*)", arg) if name in ("cp", "install") else None
+        if short and not arg.startswith("--"):
+            return [short[1]] if short[1] else args[i + 1:i + 2]
+        if arg == "--target-directory":
             return args[i + 1:i + 2]
         if arg.startswith("--target-directory="):
             return [arg.split("=", 1)[1]]
@@ -456,6 +480,8 @@ def _glob_covers(pattern: str, path: str) -> bool:
 # --- reading a command line --------------------------------------------------------
 
 _MAX_DEPTH = 4
+# A `cd` past this many is not followed: each makes the paths after it longer to resolve.
+_MAX_CDS = 32
 
 
 def _program_words(words: list[str]) -> list[str]:
@@ -489,7 +515,7 @@ def _split(tokens: tuple[_Token, ...], cwd: str
     words: list[str] = []
     redirects: list[tuple[str, str]] = []
     outer: list[str] = []
-    k = 0
+    k = cds = 0
     while k <= len(tokens):
         kind, value = tokens[k][:2] if k < len(tokens) else ("sep", "")
         if kind == "op":
@@ -504,7 +530,8 @@ def _split(tokens: tuple[_Token, ...], cwd: str
             if words or redirects:
                 yield words, redirects, cwd
                 argv = _program_words(words)
-                if argv[:1] in (["cd"], ["pushd"]):
+                if argv[:1] in (["cd"], ["pushd"]) and cds < _MAX_CDS:
+                    cds += 1
                     to = next((a for a in argv[1:] if not a.startswith("-")), "~")
                     cwd = Guard._absolute(to, cwd) or cwd
             words, redirects = [], []
