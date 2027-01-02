@@ -56,14 +56,18 @@ def test_claude_marketplace_points_at_the_plugin_folder():
 
 def test_claude_plugin_hook_runs_the_wrapper():
     hooks = json.loads((CLAUDE / "hooks" / "hooks.json").read_text())
-    shell, others = hooks["hooks"]["PreToolUse"]
+    shell, edits, others = hooks["hooks"]["PreToolUse"]
     assert shell["matcher"] == "Bash"
     assert shell["hooks"][0]["command"] == '"${CLAUDE_PLUGIN_ROOT}"/hooks/aegis-hook.sh claude'
     # budget cap: every other tool, and new prompts, through the budget-only fast path
     budget_only = '"${CLAUDE_PLUGIN_ROOT}"/hooks/aegis-hook.sh claude --budget-only'
-    assert others["matcher"] == "^(?!Bash$).*"
+    assert edits["matcher"] == "Edit|Write|MultiEdit|NotebookEdit"
+    assert edits["hooks"][0]["command"] == budget_only.replace("--budget-only", "--edits")
+    assert others["matcher"] == "^(?!(Bash|Edit|Write|MultiEdit|NotebookEdit)$).*"
     assert others["hooks"][0]["command"] == budget_only
-    assert not re.search(others["matcher"], "Bash") and re.search(others["matcher"], "Edit")
+    for tool in ("Bash", "Edit", "Write"):  # each tool call reaches one entry
+        assert not re.search(others["matcher"], tool)
+    assert re.search(others["matcher"], "Read") and re.search(others["matcher"], "EditX")
     [prompt] = hooks["hooks"]["UserPromptSubmit"]
     assert prompt["hooks"][0]["command"] == budget_only
 
@@ -79,13 +83,15 @@ def test_gemini_extension_hook_runs_the_wrapper():
     # nothing else may live there (Gemini warns about unknown events)
     hooks = json.loads((ROOT / "hooks" / "hooks.json").read_text())
     assert set(hooks["hooks"]) == {"BeforeTool", "BeforeAgent"}
-    entry, others = hooks["hooks"]["BeforeTool"]
+    entry, edits, others = hooks["hooks"]["BeforeTool"]
     assert entry["matcher"] == "run_shell_command"
     [h] = entry["hooks"]
     assert h["command"] == '"${extensionPath}${/}hooks${/}aegis-hook.sh" gemini'
     assert h["timeout"] == 30000
     budget_only = '"${extensionPath}${/}hooks${/}aegis-hook.sh" gemini --budget-only'
-    assert others["matcher"] == "^(?!run_shell_command$).*"
+    assert edits["matcher"] == "^(write_file|replace)$"
+    assert edits["hooks"][0]["command"] == budget_only.replace("--budget-only", "--edits")
+    assert others["matcher"] == "^(?!(run_shell_command|write_file|replace)$).*"
     assert others["hooks"][0]["command"] == budget_only
     assert not re.search(others["matcher"], "run_shell_command")
     [prompt] = hooks["hooks"]["BeforeAgent"]
@@ -251,3 +257,26 @@ def test_a_relative_cwd_still_finds_a_budget_above_it(tmp_path):
                    capture_output=True, text=True, cwd=project, timeout=10, check=False,
                    env={"HOME": str(home), "PATH": "/usr/bin:/bin", "AEGIS_BIN": str(fake)})
     assert marker.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="bash wrapper")
+@pytest.mark.parametrize("opted_in,aegis_ok,started", [
+    (True, True, True), (False, True, False), (True, False, False)])
+def test_edits_reach_aegis_only_in_opted_in_projects(tmp_path, opted_in, aegis_ok, started):
+    """Without aegis an edit is allowed, also one whose text names a tool."""
+    home, project = tmp_path / "home", tmp_path / "project"
+    home.mkdir()
+    project.mkdir()
+    if opted_in:
+        (project / ".aegis").mkdir()
+    marker, fake = tmp_path / "ran", tmp_path / "aegis"
+    fake.write_text(f"#!/bin/sh\ncat >/dev/null\ntouch '{marker}'\n")
+    fake.chmod(0o755)
+    payload = json.dumps({"tool_name": "Edit", "cwd": str(project),
+                          "tool_input": {"file_path": "a.md", "new_string": "kubectl get pods"}})
+    proc = subprocess.run(
+        ["bash", str(WRAPPER), "claude", "--edits"], input=payload, capture_output=True,
+        text=True, cwd=project, check=False,
+        env={"HOME": str(home), "PATH": "/usr/bin:/bin",
+             **({"AEGIS_BIN": str(fake)} if aegis_ok else {})})
+    assert (proc.returncode, marker.exists()) == (0, started)

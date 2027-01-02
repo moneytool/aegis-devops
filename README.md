@@ -106,13 +106,13 @@ a key everyone has. Replace it with your own:
 ```bash
 aegis keygen --out "$HOME/aegis.key"
 aegis sign --key "file:$HOME/aegis.key" .aegis/*.yaml .aegis/sources
-export AEGIS_SIGNING_KEY="$(cat "$HOME/aegis.key")"
+export AEGIS_SIGNING_KEY="file:$HOME/aegis.key"
 ```
 
 The last line is needed in every shell that runs `aegis`; without it the next check stops with
-`bad signature` (exit 65). `aegis init` prints the first two commands with a key path inside
-`.aegis/`. Use a path outside it, as here, and keep the key out of the repository: `.aegis/` is
-the folder you commit for CI. See [Signing](docs/configuration.md#signing).
+`bad signature` (exit 65). (`file:` there needs a version after 1.7.0; with 1.7.0 or older, use
+`"$(cat "$HOME/aegis.key")"`.) Keep the key out of `.aegis/`, the folder you commit for CI, and out of
+the agent's reach. See [Signing](docs/configuration.md#signing).
 
 The example rules are a demo, not a starting policy; replace `constraints.example.yaml` with your
 own `constraints.yaml` (a real file wins over the `.example` one when both exist).

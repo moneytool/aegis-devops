@@ -1370,10 +1370,12 @@ def _run_init(args: argparse.Namespace) -> int:
     else:
         print(f"aegis: {args.dir} already has every example file; nothing written")
     print("Next steps:")
-    print(f"  1. Generate a real signing key:  aegis keygen --out {args.dir}/aegis-signing.key")
+    # outside args.dir: a project's .aegis/ is committed, and a key in it would be too
+    print('  1. Generate a real signing key:  aegis keygen --out "$HOME/aegis.key"')
     print(
-        f"  2. Sign your policy files:       aegis sign --key file:{args.dir}/aegis-signing.key "
-        f"{args.dir}/*.yaml {args.dir}/sources"
+        '  2. Sign your policy files:       aegis sign --key "file:$HOME/aegis.key" '
+        f"{args.dir}/*.yaml {args.dir}/sources\n"
+        '     and tell aegis where it is:   export AEGIS_SIGNING_KEY="file:$HOME/aegis.key"'
     )
     print(
         f"  3. Replace the *.example.yaml files in {args.dir} with your own constraints.yaml / "

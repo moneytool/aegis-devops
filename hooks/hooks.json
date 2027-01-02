@@ -13,7 +13,18 @@
         ]
       },
       {
-        "matcher": "^(?!run_shell_command$).*",
+        "matcher": "^(write_file|replace)$",
+        "hooks": [
+          {
+            "name": "aegis-devops-edits",
+            "type": "command",
+            "command": "\"${extensionPath}${/}hooks${/}aegis-hook.sh\" gemini --edits",
+            "timeout": 30000
+          }
+        ]
+      },
+      {
+        "matcher": "^(?!(run_shell_command|write_file|replace)$).*",
         "hooks": [
           {
             "name": "aegis-devops-budget",

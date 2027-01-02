@@ -20,6 +20,11 @@ happens to ship a ``data/constraints.yaml`` has not asked to be gated.)
 blocked only when the policy blocks it (or escalates it). Everything the
 policy does not cover runs, exactly as with ``aegis check command``.
 
+**The policy itself.** In an opted-in project an agent may not change the policy
+directory, read its key or sign with it, by command or by file tool, and is asked
+before it changes its own hook settings. A session whose policy directory
+disappears is asked before infrastructure commands (selfguard.py).
+
 **Failures.** When the policy itself cannot be used (missing file, bad
 signature, degraded store) or the command cannot be analysed statically
 (``$(...)``, ``$VAR``, ``eval`` ...), the hook blocks only commands that
@@ -73,6 +78,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from aegis_core import config as config_module
+from aegis_core import selfguard
 from aegis_core.shell import (
     _ASSIGNMENT_RE,
     _KNOWN_BINARIES,
@@ -179,6 +185,7 @@ class HookInputError(ValueError):
 class HookRequest:
     command: str | None  # None: not a shell tool call
     cwd: str | None
+    edits: tuple[str, ...] = ()  # the files a file tool is about to change
 
 
 @dataclass
@@ -229,7 +236,11 @@ def parse_request(agent: str, payload: dict) -> HookRequest:
     if not isinstance(tool, str):
         raise HookInputError("hook payload has no tool name")
     if tool.lower() not in _SHELL_TOOL_NAMES:
-        return HookRequest(None, cwd)
+        edits = ()
+        if tool.lower() in selfguard.EDIT_TOOLS:
+            given = payload.get("tool_input", payload.get("toolArgs"))
+            edits = tuple(selfguard.edited_paths(args or given))
+        return HookRequest(None, cwd, edits)
     command = args.get("command")
     if not isinstance(command, str):
         raise HookInputError(f"{tool} tool call has no 'command' string")
@@ -2578,6 +2589,27 @@ def _log_timed_out(command: str, verdict: HookVerdict, extra_args: list[str] | N
             handle.write(json.dumps(record) + "\n")
 
 
+def _guard(agent: str, request: HookRequest, policy_dir: Path, start: Path,
+           extra_args: list[str] | None) -> HookVerdict:
+    """Whether the call changes the policy, its key or the hook settings."""
+    guard = selfguard.Guard(agent, policy_dir, start, extra_args)
+    found = guard.check_edits(list(request.edits)) if request.edits else None
+    # one that is too long is denied or asks in _decide_once, whatever it holds
+    if request.command and len(request.command) <= _MAX_COMMAND_CHARS:
+        found = guard.check_command(request.command)
+    return HookVerdict(*found) if found else HookVerdict("allow")
+
+
+def _is_infra(command: str) -> bool:
+    return len(command) > _MAX_COMMAND_CHARS or mentions_infra(command) or _is_gated(command)
+
+
+def _missing_reason(missing: Path) -> str:
+    return (f"aegis: {missing} held the policy of this session and is gone, so this command is "
+            "not checked against it. Put it back, or start a new session if you removed it "
+            "on purpose")
+
+
 def run_hook(agent: str, stdin_text: str, *, escalate_as: str = "ask",
              extra_args: list[str] | None = None) -> tuple[int, str, str]:
     """The whole hook: payload text in, ``(exit, stdout, stderr)`` out.
@@ -2603,18 +2635,30 @@ def run_hook(agent: str, stdin_text: str, *, escalate_as: str = "ask",
         else:
             request = parse_request(agent, payload)
         has_command = bool(request.command and request.command.strip())
-        if not has_command and agent not in BUDGET_AGENTS:
+        if not has_command and not request.edits and agent not in BUDGET_AGENTS:
             return _allow(agent)
-        config_dir = find_opt_in_config(_project_dir(request))
-        if config_dir is None:
+        start = _project_dir(request)
+        config_dir = find_opt_in_config(start)
+        missing = selfguard.missing_policy(agent, payload, start, config_dir)
+        if config_dir is None and missing is None:
             return _allow(agent)
-        has_budget = agent in BUDGET_AGENTS and (config_dir / BUDGET_FILE).is_file()
-        if not has_command and not has_budget:
+        if config_dir is not None and config_dir.is_dir():
+            selfguard.remember_policy(agent, payload, config_dir)
+        has_budget = (config_dir is not None and agent in BUDGET_AGENTS
+                      and (config_dir / BUDGET_FILE).is_file())
+        if not has_command and not request.edits and not has_budget:
             return _allow(agent)
 
-        verdict = _decide_in_time(request.command, config_dir, extra_args, request.cwd) \
-            if has_command \
-            else HookVerdict("allow")
+        guarded = _guard(agent, request, missing or config_dir, start, extra_args)
+        if guarded.decision == "deny":
+            return render(agent, guarded, escalate_as=escalate_as)
+        verdict = HookVerdict("allow")
+        if has_command and config_dir is not None:
+            verdict = _decide_in_time(request.command, config_dir, extra_args, request.cwd)
+        if guarded.decision == "ask":
+            verdict = _with_asks(verdict, [guarded.reason])
+        if missing is not None and has_command and _is_infra(request.command):
+            verdict = _with_asks(verdict, [_missing_reason(missing)])
         if verdict.decision == "deny":
             return render(agent, verdict, escalate_as=escalate_as)
         warning = ""
@@ -2735,11 +2779,13 @@ _EVENTS = {
 def _entries(agent: str, command: str, budget: bool) -> list[tuple[str, dict]]:
     """``(event, entry)`` pairs for this agent. With a budget, the tool hook
     sees every tool call (the budget counts all of them, not only shell
-    commands) and a prompt hook is added where the agent has one that can
+    commands); without one it sees shell commands and file edits (selfguard.py).
+    A prompt hook is added where the agent has one that can
     block (design v1.0 §6)."""
     if agent in ("claude", "codex"):
         matcher = ("*" if agent == "claude" else ".*") if budget else (
-            "Bash" if agent == "claude" else "^Bash$")
+            "Bash|Edit|Write|MultiEdit|NotebookEdit" if agent == "claude"
+            else "^(Bash|apply_patch)$")
         hook = {"type": "command", "command": command, "timeout": 30}
         pairs = [("PreToolUse", {"matcher": matcher, "hooks": [hook]})]
         if budget:
@@ -2747,8 +2793,9 @@ def _entries(agent: str, command: str, budget: bool) -> list[tuple[str, dict]]:
         return pairs
     if agent == "gemini":
         hook = {"name": "aegis-devops", "type": "command", "command": command, "timeout": 30000}
-        pairs = [("BeforeTool", {"matcher": ".*" if budget else "run_shell_command",
-                                 "hooks": [hook]})]
+        pairs = [("BeforeTool", {
+            "matcher": ".*" if budget else "^(run_shell_command|write_file|replace)$",
+            "hooks": [hook]})]
         if budget:
             pairs.append(("BeforeAgent", {"hooks": [dict(hook)]}))
         return pairs

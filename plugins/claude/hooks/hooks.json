@@ -12,7 +12,17 @@
         ]
       },
       {
-        "matcher": "^(?!Bash$).*",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/hooks/aegis-hook.sh claude --edits",
+            "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "^(?!(Bash|Edit|Write|MultiEdit|NotebookEdit)$).*",
         "hooks": [
           {
             "type": "command",

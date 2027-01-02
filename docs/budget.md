@@ -40,7 +40,8 @@ aegis budget status
 
 Reinstalling matters: with a `budget.yaml` in the policy directory, `aegis install` widens each
 agent's hook from shell commands to **every tool call** and adds the prompt hook where the
-agent has one (`--budget` / `--no-budget` choose explicitly). The Claude Code plugin and the
+agent has one (`--budget` / `--no-budget` choose explicitly; with `--no-budget` only shell commands and
+file edits, which the hook sees anyway, are counted). The Claude Code plugin and the
 Gemini extension already carry those entries; they start no extra process in projects without
 a budget.
 

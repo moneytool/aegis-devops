@@ -51,7 +51,43 @@ file, too many rules quarantined) or a command cannot be analysed without runnin
 `terraform` and `tofu` — and says why. Everything else still runs: `ls` has nothing to do with
 a broken policy.
 
-**Compound commands** are judged part by part. In `terraform plan 2>&1; echo "exit=$?"` the
+### The policy itself
+
+A policy is no limit on an agent that can move it away or sign another one. So in an opted-in
+project the hook checks each shell command, and each file the agent's own tools write, for three
+things before it asks the policy:
+
+| What | The agent may | Otherwise |
+|---|---|---|
+| The policy directory in force, any `.aegis/` directory, Aegis's state (`~/.local/state/aegis`) | read, `git add`, commit and diff it, run `aegis check` and `aegis verify` | **denied**: `rm`, `mv`, `cp` into it, `sed -i`, a redirection, `git checkout -- .aegis`, a new `.aegis/` in a subdirectory, the Edit and Write tools |
+| The key file (`AEGIS_SIGNING_KEY=file:PATH`) and signing with it | `aegis check`, `aegis verify`, `ls` | **denied**: reading, copying or deleting it, `aegis sign`, `aegis budget reset` |
+| The agent's own hook settings (`.claude/settings.json`, `.codex/hooks.json`, …), `aegis install`, removing the plugin or the package | read them | **asks**: these files hold other settings too |
+
+Any other program given one of these paths (`vim .aegis/constraints.yaml`, `python3 fix.py .aegis/…`)
+asks, since it may write there. Where the agent has no "ask", that is a block. To change the policy,
+edit and sign it yourself, outside the agent; the agent can write a draft somewhere else.
+
+**A policy that goes missing.** The hook remembers which policy directory each session had (in
+`~/.local/state/aegis/policies/`, for 30 days). When it is gone, by whatever means, infrastructure
+commands in that session ask, with the reason, rather than run as in a project that never had a policy. That
+includes `git`, so a switch to a branch without `.aegis/` asks too. Put the directory back, or start a
+new session if you removed it on purpose.
+
+**What this does not stop.** It reads commands and the paths in them, as the rest of the hook does. A
+script or a Makefile the agent writes, a path built when the command runs, an MCP server's file tool, and
+a tool that only reads (Claude Code's Read on the key file: add a `Read(~/aegis.key)` deny rule to your
+settings) get past it. Cursor has no hook for file edits here, only for commands. With the key's hex in
+`AEGIS_SIGNING_KEY`, rather than `file:PATH`, any program the agent starts has the key. The key
+also verifies, so the hook needs it on the same machine. The boundary an agent cannot reach is a check
+that runs elsewhere: [in CI](guides/terraform-plan-ci.md), with the key as a secret, or
+[on the server](server-side.md).
+
+File edits are seen by the plugins (Claude Code, Copilot CLI, Gemini CLI) and by a hook installed or
+reinstalled with a version after 1.7.0. Run `aegis install <agent>` again to add them to an older hook.
+
+### Compound commands
+
+These are judged part by part. In `terraform plan 2>&1; echo "exit=$?"` the
 `terraform plan` is checked against the policy and the `echo` runs. A part with an unknown
 argument passes only when its program treats arguments as data (`echo`, `printf` without
 `-v`, `cat`, `tail`, `head`, `grep`, `wc`, `ls`, `test`, `rm`, `mkdir`, `jq` and similar; not

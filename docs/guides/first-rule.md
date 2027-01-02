@@ -31,15 +31,16 @@ aegis init .aegis
 
 ```bash
 aegis keygen --out "$HOME/aegis.key"
-export AEGIS_SIGNING_KEY="$(cat "$HOME/aegis.key")"
+export AEGIS_SIGNING_KEY="file:$HOME/aegis.key"
 rm .aegis/example-signing.key
 aegis sign .aegis/*.yaml .aegis/sources
 ```
 
-- **Keep the key out of the repository.** `aegis init` prints a path inside `.aegis/`, the folder you commit for CI. A path outside the project, as here, can't be committed by accident.
+- **Keep the key out of the repository.** `.aegis/` is the folder you commit for CI. A path outside the project, as here, can't be committed by accident.
 - **Don't run `keygen` twice on one path.** It replaces the old key without asking, and you then have to sign everything again.
 - **Set `AEGIS_SIGNING_KEY` in every shell that runs `aegis`,** including the one you start your coding agent from. Without it the check stops with exit 65 (`no signing key`, or `bad signature` if the example key is still there), and the agent hook blocks infrastructure commands.
-- The key both signs and verifies, so anything that can read it can sign a rule. That includes an agent started from that shell. See [Signing](../configuration.md#signing).
+- The key both signs and verifies, so anything that can read it can sign a rule. `file:` keeps it out of the environment an agent inherits, and the agent hook refuses commands that read the file, change `.aegis/` or run `aegis sign`. So do the steps in this guide yourself, in your own terminal. A script the agent writes can still read the file. See [The policy itself](../agents.md#the-policy-itself).
+- `file:` in this variable needs a version after 1.7.0. With 1.7.0 or older, use `"$(cat "$HOME/aegis.key")"`.
 
 Now copy the example rules into a file of your own. A `constraints.yaml` replaces `constraints.example.yaml`; the two are not merged.
 

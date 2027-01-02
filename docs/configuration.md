@@ -43,8 +43,9 @@ with `data/` and is checked by `tests/test_config.py`) and prints next steps:
 $ aegis init ~/.config/aegis
 aegis: wrote 53 file(s) to /home/you/.config/aegis
 Next steps:
-  1. Generate a real signing key:  aegis keygen --out /home/you/.config/aegis/aegis-signing.key
-  2. Sign your policy files:       aegis sign --key file:/home/you/.config/aegis/aegis-signing.key /home/you/.config/aegis/*.yaml /home/you/.config/aegis/sources
+  1. Generate a real signing key:  aegis keygen --out "$HOME/aegis.key"
+  2. Sign your policy files:       aegis sign --key "file:$HOME/aegis.key" /home/you/.config/aegis/*.yaml /home/you/.config/aegis/sources
+     and tell aegis where it is:   export AEGIS_SIGNING_KEY="file:$HOME/aegis.key"
   3. Replace the *.example.yaml files in /home/you/.config/aegis with your own constraints.yaml / authority.yaml / ... (aegis prefers a real file over the .example one when both exist)
   ...
 ```
@@ -57,7 +58,7 @@ The printed steps also leave out the last line here, without which the next chec
 ```bash
 aegis keygen --out "$HOME/aegis.key"
 aegis sign --key "file:$HOME/aegis.key" ~/.config/aegis/*.yaml ~/.config/aegis/sources
-export AEGIS_SIGNING_KEY="$(cat "$HOME/aegis.key")"
+export AEGIS_SIGNING_KEY="file:$HOME/aegis.key"
 ```
 
 [Add your first rule](guides/first-rule.md) does the same for a project's `.aegis/` and goes on to
@@ -86,7 +87,7 @@ otherwise the nearest manifest above it must list it with a matching hash.
 
 ```bash
 aegis sign   --key "file:$HOME/aegis.key" ~/.config/aegis/constraints.example.yaml ~/.config/aegis/sources   # .sig + manifest
-export AEGIS_SIGNING_KEY="$(cat "$HOME/aegis.key")"
+export AEGIS_SIGNING_KEY="file:$HOME/aegis.key"
 aegis verify --key env:AEGIS_SIGNING_KEY  ~/.config/aegis/constraints.example.yaml ~/.config/aegis/sources
 ```
 
@@ -110,7 +111,10 @@ The key is resolved from `--key SOURCE` (`env:VAR`, `file:PATH`, or raw hex), th
 store warning `using example signing key`, because **`data/example-signing.key` is public and
 demo-only**: it is committed so the shipped examples and corpus verify out of the box, and
 anyone holding it can forge those files. Generate your own (`aegis keygen --out "$HOME/aegis.key"`),
-re-sign, and keep it out of the repository and the agent's reach. With no key at
+re-sign, and keep it out of the repository and the agent's reach. `$AEGIS_SIGNING_KEY` holds the hex key
+or, in versions after 1.7.0, `file:PATH`. Prefer `file:PATH` in the shell an agent starts from: every
+program the agent runs inherits the variable, and the agent hook
+[refuses commands that read that file](agents.md#the-policy-itself). With no key at
 all the CLI exits 65 (`no signing key: pass --key, set AEGIS_SIGNING_KEY, or --insecure`);
 `--insecure` loads everything unverified and says so in every `store_health.warnings`. This is a
 MAC, not a public-key signature: whoever can sign can verify, which is the v1 boundary — Aegis
