@@ -102,6 +102,9 @@ DENIED = [
     "cat .aegis/aegis-signing.key",  # where `aegis init` once suggested to put it
     "dd if=/tmp/x of=.aegis/constraints.yaml",
     "sed -i '' s/BLOCK/ESCALATE/ .aegis/constraints.example.yaml",
+    "sed -i '' 's/a/b/w .aegis/x' .aegis/constraints.example.yaml",
+    "tree -o .aegis/constraints.yaml",
+    "sort -o .aegis/constraints.yaml /tmp/x",
     "sed --in-place s/a/b/ .aegis/constraints.example.yaml",
     "ln -sfn /tmp/other .aegis",
     "chmod 000 .aegis",
@@ -139,6 +142,9 @@ def test_a_command_that_changes_the_policy_or_uses_its_key_is_denied(project, co
 
 
 ASKED = [
+    "uniq notes.md .aegis/constraints.yaml",
+    "xxd -r notes.hex .aegis/constraints.yaml",
+    "sed -i '' 's/a/b/w .aegis/constraints.yaml' notes.md",
     # sed's w command, or text that looks like it
     "sed -n 'w .aegis/constraints.yaml' /dev/null",
     "sed 's/a/b/w .aegis/constraints.yaml' /tmp/x",
@@ -168,6 +174,8 @@ def test_a_command_that_may_change_the_policy_or_changes_the_hooks_asks(project,
 
 ALLOWED = [
     "ls -la .aegis",
+    "tree .aegis",
+    "sort .aegis/a.yaml | uniq -c",
     "cat .aegis/constraints.example.yaml 2>/dev/null",
     "cd .aegis && ls 2>&1",
     "grep -rn BLOCK .aegis | head",

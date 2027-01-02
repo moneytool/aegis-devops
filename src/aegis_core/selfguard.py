@@ -293,9 +293,10 @@ class Guard:
                             if self.kind_of(w, cwd)), None)
             reads = not any(a.startswith("--in-place") or re.match(r"-[a-zA-Z]*[iI]", a)
                             for a in args)
-            if reads and written:
-                return _ask(f"this sed script may write {written}")
-        elif name == "sort":
+            if written:  # the files it is given are still changed by -i: the stricter stands
+                return _worst([_ask(f"this sed script may write {written}"),
+                               *(self._changed(kind, w) for w, kind in named if not reads)])
+        elif name in ("sort", "tree"):
             reads = not any(re.match(r"-[a-zA-Z]*o|--output", a) for a in args)
         else:
             reads = name in _READERS
@@ -303,7 +304,7 @@ class Guard:
             return None
         if here and not named:
             named = [(cwd, here)]
-        if name in _WRITERS or name in ("git", "find", "sed", "sort"):
+        if name in _WRITERS or name in ("git", "find", "sed", "sort", "tree"):
             return _worst(self._changed(kind, w) for w, kind in named)
         return _ask(f"{name} may change {named[0][0]}, which is {_WHAT[named[0][1]]}") \
             if named else None
@@ -381,9 +382,10 @@ _TEXT_PROGRAMS = frozenset({"echo", "printf", ":", "true", "false", "export", "u
 # Programs that take a file's name and not what is in it (for the key file).
 _NAME_PROGRAMS = frozenset({"ls", "stat", "test", "[", "[[", "realpath", "readlink", "dirname",
                             "basename", "chmod", "du"})
+# Programs that never write a file they are given (uniq and xxd do: their second name).
 _READERS = _NAME_PROGRAMS - {"chmod"} | frozenset({
     "cat", "bat", "tac", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "ag",
-    "wc", "file", "diff", "cmp", "comm", "cut", "uniq", "tree", "jq", "nl", "od", "xxd",
+    "wc", "file", "diff", "cmp", "comm", "cut", "jq", "nl", "od",
     "hexdump", "strings", "md5", "md5sum", "shasum", "sha1sum", "sha256sum", "b2sum", "cd",
     "pushd", "pwd", "which", "yamllint", "for", "if", "while", "case",
 })
